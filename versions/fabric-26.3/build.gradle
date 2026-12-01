@@ -1,0 +1,59 @@
+plugins {
+    id 'net.fabricmc.fabric-loom' version '1.17.21'
+}
+
+base { archivesName = 'DirtyShoe-26.3-1.0-Fabric' }
+jar { archiveFileName = 'DirtyShoe-26.3-1.0-Fabric.jar' }
+
+repositories { mavenCentral() }
+
+// Read shared core tests without changing common/; all reports stay in this target.
+sourceSets.test.java.srcDirs = [rootProject.file('common/src/test/java'), rootProject.file('fabric-26/src/test/java')]
+dependencies {
+    testImplementation 'org.junit.jupiter:junit-jupiter:5.13.4'
+    testRuntimeOnly 'org.junit.platform:junit-platform-launcher:1.13.4'
+}
+test { useJUnitPlatform() }
+
+sourceSets {
+    main {
+        java.srcDirs = [
+            rootProject.file('common/src/main/java'),
+            rootProject.file('fabric-26/src/main/java'),
+            file('src/main/java')
+        ]
+        resources.srcDirs = [
+            rootProject.file('common/src/main/resources'),
+            rootProject.file('fabric-26/src/main/resources'),
+            file('src/main/resources')
+        ]
+    }
+}
+
+dependencies {
+    minecraft 'com.mojang:minecraft:26.3'
+    implementation 'net.fabricmc:fabric-loader:0.19.3'
+    implementation 'net.fabricmc.fabric-api:fabric-api:0.160.5+26.3'
+}
+
+java {
+    toolchain { languageVersion = JavaLanguageVersion.of(25) }
+    withSourcesJar()
+}
+
+tasks.withType(JavaCompile).configureEach {
+    options.encoding = 'UTF-8'
+    options.release = 25
+}
+
+processResources {
+    def props = [
+        version: project.version,
+        loader_min: '0.19.3',
+        mc_range: '~26.3',
+        fapi_min: '0.160.5',
+        java_min: '25'
+    ]
+    inputs.properties props
+    filesMatching('fabric.mod.json') { expand props }
+}

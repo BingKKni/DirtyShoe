@@ -1,0 +1,25 @@
+modLoader="javafml"
+loaderVersion="[36,)"
+license="MIT"
+
+[[mods]]
+modId="dirtyshoe"
+version="${version}"
+displayName="物理灰尘 · DirtyShoe"
+authors="BingKKni"
+logoFile="assets/dirtyshoe/icon.png"
+description='''在脚下与腿部装备上模拟灰尘与水雪清洗效果。输入 /dirtyshoe 查看指令。'''
+
+[[dependencies.dirtyshoe]]
+modId="forge"
+mandatory=true
+versionRange="[36.2,)"
+ordering="NONE"
+side="BOTH"
+
+[[dependencies.dirtyshoe]]
+modId="minecraft"
+mandatory=true
+versionRange="[1.16.5,1.17)"
+ordering="NONE"
+side="BOTH"

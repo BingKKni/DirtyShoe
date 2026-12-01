@@ -1,0 +1,23 @@
+{
+  "required": true,
+  "minVersion": "0.8",
+  "package": "io.github.bingkkni.dirtyshoe.mixin",
+  "compatibilityLevel": "JAVA_17",
+  "refmap": "dirtyshoe.refmap.json",
+  "client": [
+    "PlayerRendererAccess",
+    "PlayerRendererMixin",
+    "ClientDisconnectMixin",
+    "LevelDisconnectMixin",
+    "EquipmentFlushMixin",
+    "HttpTextureAccess",
+    "HumanoidArmorLayerMixin",
+    "HudEffectsMixin",
+    "InventoryEffectsMixin",
+    "MobEffectTextureManagerMixin",
+    "JumpMixin",
+    "PositionMixin",
+    "TextureReloadMixin"
+  ],
+  "injectors": { "defaultRequire": 1 }
+}

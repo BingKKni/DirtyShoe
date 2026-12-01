@@ -1,0 +1,76 @@
+plugins {
+    id 'net.minecraftforge.gradle' version '6.0.54'
+    id 'org.spongepowered.mixin' version '0.7.+'
+}
+
+base { archivesName = 'DirtyShoe-forge-1.16.5' }
+
+repositories {
+    mavenCentral()
+    maven { url = 'https://repo.spongepowered.org/repository/maven-public/' }
+}
+
+sourceSets {
+    main {
+        java.srcDirs = [
+            rootProject.file('../common/src/main/java'),
+            file('src/main/java')
+        ]
+        resources.srcDirs = [
+            rootProject.file('../common/src/main/resources'),
+            file('src/main/resources')
+        ]
+    }
+}
+
+minecraft {
+    mappings channel: 'official', version: '1.16.5'
+
+    runs {
+        client {
+            workingDirectory project.file('run')
+            property 'forge.logging.console.level', 'info'
+            mods {
+                dirtyshoe {
+                    source sourceSets.main
+                }
+            }
+        }
+    }
+}
+
+mixin {
+    add sourceSets.main, 'dirtyshoe.refmap.json'
+    config 'dirtyshoe.mixins.json'
+}
+
+dependencies {
+    testImplementation 'junit:junit:4.13.2'
+    minecraft 'net.minecraftforge:forge:1.16.5-36.2.42'
+    annotationProcessor 'org.spongepowered:mixin:0.8.5:processor'
+}
+
+java {
+    toolchain { languageVersion = JavaLanguageVersion.of(8) }
+    withSourcesJar()
+}
+
+tasks.withType(JavaCompile).configureEach {
+    options.encoding = 'UTF-8'
+}
+
+processResources {
+    def props = [version: project.version]
+    inputs.properties props
+    filesMatching('META-INF/mods.toml') { expand props }
+}
+
+jar {
+    archiveFileName = 'DirtyShoe-1.16.5-1.0-Forge.jar'
+    manifest {
+        attributes(
+            'MixinConfigs': 'dirtyshoe.mixins.json'
+        )
+    }
+    finalizedBy 'reobfJar'
+}

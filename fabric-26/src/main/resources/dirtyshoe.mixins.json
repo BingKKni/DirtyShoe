@@ -1,0 +1,19 @@
+{
+  "required": true,
+  "package": "io.github.bingkkni.dirtyshoe.mixin",
+  "compatibilityLevel": "JAVA_25",
+  "client": [
+    "ClientDisconnectMixin",
+    "LevelDisconnectMixin",
+    "EquipmentFlushMixin",
+    "AvatarRendererAccess",
+    "AvatarRendererMixin",
+    "EquipmentLayerMixin",
+    "HudEffectsMixin",
+    "InventoryEffectsMixin",
+    "JumpMixin",
+    "PositionMixin",
+    "TextureReloadMixin"
+  ],
+  "injectors": { "defaultRequire": 1 }
+}

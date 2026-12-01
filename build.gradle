@@ -1,0 +1,5 @@
+// Root multi-version build coordinator for modern targets (Gradle 9.x).
+allprojects {
+    version = '1.0.0'
+    group = 'io.github.bingkkni.dirtyshoe'
+}

@@ -1,0 +1,55 @@
+plugins {
+    id 'net.neoforged.moddev' version '2.0.149'
+}
+
+base { archivesName = 'DirtyShoe-1.21.11-1.0-NeoForge' }
+
+tasks.named('jar', Jar) { archiveFileName = 'DirtyShoe-1.21.11-1.0-NeoForge.jar' }
+
+repositories { mavenCentral() }
+
+sourceSets {
+    main {
+        java.srcDirs = [
+            rootProject.file('common/src/main/java'),
+            file('src/main/java')
+        ]
+        resources.srcDirs = [
+            rootProject.file('common/src/main/resources'),
+            file('src/main/resources')
+        ]
+    }
+}
+
+neoForge {
+    version = '21.11.45'
+
+    runs {
+        client {
+            client()
+            programArguments.addAll('--username', 'DirtyShoeTest')
+        }
+    }
+
+    mods {
+        dirtyshoe {
+            sourceSet sourceSets.main
+        }
+    }
+}
+
+java {
+    toolchain { languageVersion = JavaLanguageVersion.of(21) }
+    withSourcesJar()
+}
+
+tasks.withType(JavaCompile).configureEach {
+    options.encoding = 'UTF-8'
+    options.release = 21
+}
+
+processResources {
+    def props = [version: project.version]
+    inputs.properties props
+    filesMatching('META-INF/neoforge.mods.toml') { expand props }
+}

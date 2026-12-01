@@ -1,0 +1,28 @@
+modLoader = "javafml"
+loaderVersion = "[1,)"
+license = "MIT"
+
+[[mods]]
+modId = "dirtyshoe"
+version = "${version}"
+displayName = "物理灰尘 · DirtyShoe"
+authors = "BingKKni"
+logoFile = "assets/dirtyshoe/icon.png"
+description = '''在脚下与腿部装备上模拟灰尘与水雪清洗效果。输入 /dirtyshoe 查看指令。'''
+
+[[mixins]]
+config = "dirtyshoe.mixins.json"
+
+[[dependencies.dirtyshoe]]
+modId = "neoforge"
+type = "required"
+versionRange = "[21.11.45,)"
+ordering = "NONE"
+side = "BOTH"
+
+[[dependencies.dirtyshoe]]
+modId = "minecraft"
+type = "required"
+versionRange = "[1.21.11,1.21.12)"
+ordering = "NONE"
+side = "BOTH"

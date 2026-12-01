@@ -1,0 +1,11 @@
+[
+  {
+    "modid": "dirtyshoe",
+    "name": "物理灰尘 · DirtyShoe",
+    "description": "在脚下与腿部装备上模拟灰尘与水雪清洗效果。输入 /dirtyshoe 查看指令。",
+    "version": "${version}",
+    "mcversion": "1.8.9",
+    "authorList": ["BingKKni"],
+    "logoFile": "assets/dirtyshoe/icon.png"
+  }
+]

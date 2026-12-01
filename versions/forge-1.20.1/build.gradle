@@ -1,0 +1,83 @@
+plugins {
+    id 'net.neoforged.moddev.legacyforge' version '2.0.149'
+}
+
+base { archivesName = 'DirtyShoe-1.20.1-1.0-Forge' }
+
+repositories {
+    mavenCentral()
+    maven { url = 'https://repo.spongepowered.org/repository/maven-public/' }
+}
+
+sourceSets {
+    main {
+        java.srcDirs = [
+            rootProject.file('common/src/main/java'),
+            file('src/main/java')
+        ]
+        resources.srcDirs = [
+            rootProject.file('common/src/main/resources'),
+            file('src/main/resources')
+        ]
+    }
+}
+
+legacyForge {
+    version = '1.20.1-47.3.0'
+
+    runs {
+        client {
+            client()
+            programArguments.addAll('--username', 'DirtyShoeTest')
+        }
+    }
+
+    mods {
+        dirtyshoe {
+            sourceSet sourceSets.main
+        }
+    }
+}
+
+mixin {
+    add sourceSets.main, 'dirtyshoe.refmap.json'
+    config 'dirtyshoe.mixins.json'
+}
+
+dependencies {
+    annotationProcessor 'org.spongepowered:mixin:0.8.5:processor'
+}
+
+java {
+    toolchain { languageVersion = JavaLanguageVersion.of(17) }
+    withSourcesJar()
+}
+
+tasks.withType(JavaCompile).configureEach {
+    options.encoding = 'UTF-8'
+    options.release = 17
+}
+
+processResources {
+    def props = [version: project.version]
+    inputs.properties props
+    filesMatching('META-INF/mods.toml') { expand props }
+}
+
+// LegacyForge keeps the named input in devlibs; only reobfJar publishes to libs.
+tasks.named('jar', Jar) {
+    archiveFileName = 'DirtyShoe-1.20.1-1.0-Forge-dev.jar'
+    destinationDirectory = layout.buildDirectory.dir('devlibs')
+}
+tasks.named('reobfJar') {
+    archiveFileName = 'DirtyShoe-1.20.1-1.0-Forge.jar'
+    destinationDirectory = layout.buildDirectory.dir('libs')
+}
+
+jar {
+    manifest {
+        attributes(
+            'MixinConfigs': 'dirtyshoe.mixins.json'
+        )
+    }
+}

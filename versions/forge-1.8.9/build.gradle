@@ -1,0 +1,67 @@
+plugins {
+    id 'gg.essential.loom' version '1.15.53'
+}
+
+base { archivesName = 'DirtyShoe-forge-1.8.9' }
+
+// Keep Loom's development input and remapped distribution strictly separate.
+jar { archiveFileName = 'DirtyShoe-1.8.9-1.0-Forge-dev.jar' }
+remapJar { archiveFileName = 'DirtyShoe-1.8.9-1.0-Forge.jar' }
+
+repositories {
+    mavenCentral()
+    maven { url = 'https://maven.minecraftforge.net/' }
+    maven { url = 'https://repo.essential.gg/repository/maven-public' }
+}
+
+sourceSets {
+    main {
+        java.srcDirs = [
+            rootProject.file('../common/src/main/java'),
+            file('src/main/java')
+        ]
+        resources.srcDirs = [
+            file('src/main/resources')
+        ]
+    }
+}
+
+loom {
+    runConfigs {
+        client {
+            ideConfigGenerated = false
+        }
+    }
+    forge {
+        pack200Provider = new dev.architectury.pack200.java.Pack200Adapter()
+    }
+}
+
+dependencies {
+    testImplementation 'junit:junit:4.13.2'
+    minecraft 'com.mojang:minecraft:1.8.9'
+    mappings 'de.oceanlabs.mcp:mcp_stable:22-1.8.9@zip'
+    forge 'net.minecraftforge:forge:1.8.9-11.15.1.2318-1.8.9'
+}
+
+java {
+    toolchain { languageVersion = JavaLanguageVersion.of(8) }
+    withSourcesJar()
+}
+
+tasks.withType(JavaExec).configureEach {
+    javaLauncher = javaToolchains.launcherFor { languageVersion = JavaLanguageVersion.of(8) }
+}
+
+tasks.withType(JavaCompile).configureEach {
+    options.encoding = 'UTF-8'
+}
+
+processResources {
+    def props = [version: project.version]
+    inputs.properties props
+    filesMatching('mcmod.info') { expand props }
+    from(rootProject.file('../common/src/main/resources/assets/dirtyshoe/icon.png')) {
+        into 'assets/dirtyshoe'
+    }
+}

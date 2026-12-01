@@ -1,0 +1,65 @@
+plugins {
+    id 'net.minecraftforge.gradle' version '6.0.54'
+}
+
+base { archivesName = 'DirtyShoe-forge-1.12.2' }
+
+repositories {
+    mavenCentral()
+}
+
+sourceSets {
+    main {
+        java.srcDirs = [
+            rootProject.file('../common/src/main/java'),
+            file('src/main/java')
+        ]
+        resources.srcDirs = [
+            file('src/main/resources')
+        ]
+    }
+}
+
+minecraft {
+    mappings channel: 'stable', version: '39-1.12'
+
+    runs {
+        client {
+            workingDirectory project.file('run')
+            property 'forge.logging.console.level', 'info'
+            mods {
+                dirtyshoe {
+                    source sourceSets.main
+                }
+            }
+        }
+    }
+}
+
+dependencies {
+    testImplementation 'junit:junit:4.13.2'
+    minecraft 'net.minecraftforge:forge:1.12.2-14.23.5.2864'
+}
+
+java {
+    toolchain { languageVersion = JavaLanguageVersion.of(8) }
+    withSourcesJar()
+}
+
+tasks.withType(JavaCompile).configureEach {
+    options.encoding = 'UTF-8'
+}
+
+processResources {
+    def props = [version: project.version]
+    inputs.properties props
+    filesMatching('mcmod.info') { expand props }
+    from(rootProject.file('../common/src/main/resources/assets/dirtyshoe/icon.png')) {
+        into 'assets/dirtyshoe'
+    }
+}
+
+jar {
+    archiveFileName = 'DirtyShoe-1.12.2-1.0-Forge.jar'
+    finalizedBy 'reobfJar'
+}
