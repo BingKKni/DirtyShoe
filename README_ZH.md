@@ -1,4 +1,4 @@
-<p align="center"><img src="banner.png" alt="DirtyShoe" width="100%" /></p>
+<p align="center"><img src="images/banner_zh.png" alt="物理灰尘 · DirtyShoe" width="100%" /></p>
 
 <h1 align="center">物理灰尘 · DirtyShoe</h1>
 

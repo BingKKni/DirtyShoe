@@ -13,21 +13,30 @@ from PIL import Image, ImageDraw, ImageFilter, ImageFont
 
 ROOT = Path(__file__).resolve().parents[1]
 SKIN_PATH = ROOT / ".work" / "role_skin.png"
-OUT_PATH = ROOT / "banner.png"
+IMAGES_DIR = ROOT / "images"
+OUT_EN_PATH = IMAGES_DIR / "banner.png"
+OUT_ZH_PATH = IMAGES_DIR / "banner_zh.png"
 
 WIDTH, HEIGHT = 1280, 400
 SSAA = 2
 
-FONT_CANDIDATES = [
+FONT_CANDIDATES_EN = [
     Path(r"C:\Windows\Fonts\SF-Pro-Display-Black.otf"),
     Path(r"C:\Windows\Fonts\NotoSans-Black.ttf"),
     Path(r"C:\Windows\Fonts\ariblk.ttf"),
     Path(r"C:\Windows\Fonts\arialbd.ttf"),
 ]
 
+FONT_CANDIDATES_ZH = [
+    Path(r"C:\Users\22309\AppData\Local\Microsoft\Windows\Fonts\SourceHanSansSC-Heavy.otf"),
+    Path(r"C:\Users\22309\AppData\Local\Microsoft\Windows\Fonts\SourceHanSansSC-Bold.otf"),
+    Path(r"C:\Windows\Fonts\msyhbd.ttc"),
+    Path(r"C:\Windows\Fonts\simhei.ttf"),
+]
 
-def _pick_font(size: int) -> ImageFont.FreeTypeFont:
-    for path in FONT_CANDIDATES:
+
+def _pick_font(size: int, candidates=None) -> ImageFont.FreeTypeFont:
+    for path in (candidates or FONT_CANDIDATES_EN):
         if path.is_file():
             return ImageFont.truetype(str(path), size)
     return ImageFont.load_default()
@@ -366,32 +375,27 @@ def render_layers(boxes: list[OrientedBox]):
     return bg_im, fg_im
 
 
-def render_gradient_word(text: str, font_size: int, top_rgba, mid_rgba, bot_rgba, tracking: int = -4):
+def render_gradient_word(text: str, font_size: int, top_rgba, mid_rgba, bot_rgba, tracking: int = -4, font_candidates=None):
     """Render super-crisp 2x supersampled gradient typography with custom tracking."""
     s = 2
-    font = _pick_font(font_size * s)
-    # Measure glyphs with tracking
+    font = _pick_font(font_size * s, font_candidates)
     advances = []
-    max_h = 0
     for ch in text:
         bb = font.getbbox(ch)
         advances.append((ch, bb[0], bb[1], bb[2], bb[3]))
-        max_h = max(max_h, bb[3] - bb[1])
 
     pad = 12 * s
     total_w = sum((x2 - x1) for _, x1, _, x2, _ in advances) + tracking * s * (len(text) - 1) + pad * 2
-    # Use full string bbox height for consistent baseline alignment
     full_bb = font.getbbox(text)
     h = (full_bb[3] - full_bb[1]) + pad * 2
     mask = Image.new("L", (total_w, h), 0)
     md = ImageDraw.Draw(mask)
     cx = pad
     base_y = pad - full_bb[1]
-    for i, (ch, x1, y1, x2, y2) in enumerate(advances):
+    for ch, x1, y1, x2, y2 in advances:
         md.text((cx - x1, base_y), ch, font=font, fill=255)
         cx += (x2 - x1) + tracking * s
 
-    # Vertical 3-stop RGBA gradient across the rendered glyph bounds
     m_arr = np.array(mask, dtype=np.float32) / 255.0
     ys = np.nonzero(m_arr > 0.02)[0]
     y_min, y_max = (int(ys.min()), int(ys.max())) if len(ys) else (0, h - 1)
@@ -422,42 +426,32 @@ def add_radial_glow(canvas_rgb: np.ndarray, cx, cy, rx, ry, color_rgb, strength,
     return np.clip(canvas_rgb * (1.0 - falloff[:, :, None]) + col * falloff[:, :, None], 0, 255)
 
 
-def main():
-    with Image.open(SKIN_PATH) as raw:
-        skin_arr = np.array(raw.convert("RGBA"))
-
-    boxes = build_scene(skin_arr)
-    bg_im, fg_im = render_layers(boxes)
-
+def compose_variant(bg_im: Image.Image, fg_im: Image.Image, shadow_layer: Image.Image, left_word: str, right_word: str, font_size: int, tracking: int, left_xy, right_y: int, right_margin: int, font_candidates, out_path: Path):
     canvas = bg_im.convert("RGBA")
 
-    # Depth-interlocked giant cinema title sitting BEHIND the striding legs (English-only!)
-    dirty_im = render_gradient_word(
-        "DIRTY", 146,
+    left_im = render_gradient_word(
+        left_word, font_size,
         top_rgba=(255, 253, 247, 248),
         mid_rgba=(252, 228, 184, 232),
         bot_rgba=(217, 163, 100, 178),
-        tracking=-4,
+        tracking=tracking,
+        font_candidates=font_candidates,
     )
-    shoe_im = render_gradient_word(
-        "SHOE", 146,
+    right_im = render_gradient_word(
+        right_word, font_size,
         top_rgba=(255, 253, 247, 244),
         mid_rgba=(255, 240, 206, 226),
         bot_rgba=(232, 184, 114, 170),
-        tracking=-4,
+        tracking=tracking,
+        font_candidates=font_candidates,
     )
-    canvas.alpha_composite(dirty_im, (42, 102))
-    canvas.alpha_composite(shoe_im, (WIDTH - 42 - shoe_im.width, 148))
+    canvas.alpha_composite(left_im, left_xy)
+    canvas.alpha_composite(right_im, (WIDTH - right_margin - right_im.width, right_y))
 
     # Soft shadow cast by foreground legs directly onto the background title
-    fg_alpha = fg_im.getchannel("A")
-    shadow_layer = Image.new("RGBA", (WIDTH, HEIGHT), (24, 12, 6, 0))
-    shadow_alpha = fg_alpha.filter(ImageFilter.GaussianBlur(radius=14))
-    shadow_alpha = shadow_alpha.point(lambda a: int(a * 0.30))
-    shadow_layer.putalpha(shadow_alpha)
     canvas.alpha_composite(shadow_layer, (-14, 8))
 
-    # Crisp close-up striding legs & 3D dust cubes stepping IN FRONT OF the title!
+    # Crisp close-up striding legs & 3D dust cubes stepping IN FRONT OF the title
     canvas.alpha_composite(fg_im, (0, 0))
 
     # Post-processing: volumetric golden ankle dust haze + warm top-right sunset bloom + subtle cinema grain
@@ -465,14 +459,47 @@ def main():
     arr = add_radial_glow(arr, cx=740, cy=362, rx=285, ry=108, color_rgb=(246, 200, 128), strength=0.46, power=1.75)
     arr = add_radial_glow(arr, cx=1260, cy=10, rx=460, ry=320, color_rgb=(255, 240, 198), strength=0.38, power=1.85)
 
-    # Subtle 1.5% photographic film grain
     rng = np.random.default_rng(2026)
     noise = rng.normal(0.0, 3.2, arr.shape).astype(np.float32)
     arr = np.clip(arr + noise, 0, 255).astype(np.uint8)
 
+    out_path.parent.mkdir(parents=True, exist_ok=True)
     final = Image.fromarray(arr, "RGB")
-    final.save(OUT_PATH)
-    print(f"Saved final banner to {OUT_PATH} ({final.size[0]}x{final.size[1]})")
+    final.save(out_path)
+    print(f"Saved banner to {out_path} ({final.size[0]}x{final.size[1]})")
+
+
+def main():
+    with Image.open(SKIN_PATH) as raw:
+        skin_arr = np.array(raw.convert("RGBA"))
+
+    boxes = build_scene(skin_arr)
+    bg_im, fg_im = render_layers(boxes)
+
+    fg_alpha = fg_im.getchannel("A")
+    shadow_layer = Image.new("RGBA", (WIDTH, HEIGHT), (24, 12, 6, 0))
+    shadow_alpha = fg_alpha.filter(ImageFilter.GaussianBlur(radius=14)).point(lambda a: int(a * 0.30))
+    shadow_layer.putalpha(shadow_alpha)
+
+    # English banner: DIRTY / SHOE
+    compose_variant(
+        bg_im, fg_im, shadow_layer,
+        left_word="DIRTY", right_word="SHOE",
+        font_size=146, tracking=-4,
+        left_xy=(42, 102), right_y=148, right_margin=42,
+        font_candidates=FONT_CANDIDATES_EN,
+        out_path=OUT_EN_PATH,
+    )
+
+    # Chinese banner: 物理 / 灰尘 (exact same scene, only replacing the title text!)
+    compose_variant(
+        bg_im, fg_im, shadow_layer,
+        left_word="物理", right_word="灰尘",
+        font_size=172, tracking=16,
+        left_xy=(76, 86), right_y=130, right_margin=64,
+        font_candidates=FONT_CANDIDATES_ZH,
+        out_path=OUT_ZH_PATH,
+    )
 
 
 if __name__ == "__main__":

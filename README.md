@@ -1,4 +1,4 @@
-<p align="center"><img src="banner.png" alt="DirtyShoe" width="100%" /></p>
+<p align="center"><img src="images/banner.png" alt="DirtyShoe" width="100%" /></p>
 
 <h1 align="center">DirtyShoe</h1>
 
