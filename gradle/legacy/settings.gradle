@@ -24,10 +24,10 @@ plugins {
 rootProject.name = 'DirtyShoe-legacy'
 
 include ':forge-1.16.5'
-project(':forge-1.16.5').projectDir = file('../versions/forge-1.16.5')
+project(':forge-1.16.5').projectDir = file('../../versions/forge-1.16.5')
 
 include ':forge-1.12.2'
-project(':forge-1.12.2').projectDir = file('../versions/forge-1.12.2')
+project(':forge-1.12.2').projectDir = file('../../versions/forge-1.12.2')
 
 include ':forge-1.8.9'
-project(':forge-1.8.9').projectDir = file('../versions/forge-1.8.9')
+project(':forge-1.8.9').projectDir = file('../../versions/forge-1.8.9')

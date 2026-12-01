@@ -8,7 +8,7 @@ jar { archiveFileName = 'DirtyShoe-26.2-1.0-Fabric.jar' }
 repositories { mavenCentral() }
 
 // Read shared core tests without changing common/; all reports stay in this target.
-sourceSets.test.java.srcDirs = [rootProject.file('common/src/test/java'), rootProject.file('fabric-26/src/test/java')]
+sourceSets.test.java.srcDirs = [rootProject.file('common/src/test/java'), rootProject.file('versions/fabric-26-common/src/test/java')]
 dependencies {
     testImplementation 'org.junit.jupiter:junit-jupiter:5.13.4'
     testRuntimeOnly 'org.junit.platform:junit-platform-launcher:1.13.4'
@@ -19,12 +19,12 @@ sourceSets {
     main {
         java.srcDirs = [
             rootProject.file('common/src/main/java'),
-            rootProject.file('fabric-26/src/main/java'),
+            rootProject.file('versions/fabric-26-common/src/main/java'),
             file('src/main/java')
         ]
         resources.srcDirs = [
             rootProject.file('common/src/main/resources'),
-            rootProject.file('fabric-26/src/main/resources'),
+            rootProject.file('versions/fabric-26-common/src/main/resources'),
             file('src/main/resources')
         ]
     }

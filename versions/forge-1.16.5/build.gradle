@@ -13,11 +13,11 @@ repositories {
 sourceSets {
     main {
         java.srcDirs = [
-            rootProject.file('../common/src/main/java'),
+            file('../../common/src/main/java'),
             file('src/main/java')
         ]
         resources.srcDirs = [
-            rootProject.file('../common/src/main/resources'),
+            file('../../common/src/main/resources'),
             file('src/main/resources')
         ]
     }

@@ -11,7 +11,7 @@ repositories {
 sourceSets {
     main {
         java.srcDirs = [
-            rootProject.file('../common/src/main/java'),
+            file('../../common/src/main/java'),
             file('src/main/java')
         ]
         resources.srcDirs = [
@@ -54,7 +54,7 @@ processResources {
     def props = [version: project.version]
     inputs.properties props
     filesMatching('mcmod.info') { expand props }
-    from(rootProject.file('../common/src/main/resources/assets/dirtyshoe/icon.png')) {
+    from(file('../../common/src/main/resources/assets/dirtyshoe/icon.png')) {
         into 'assets/dirtyshoe'
     }
 }
