@@ -14,6 +14,7 @@
     "JumpMixin",
     "PositionMixin",
     "RenderTypeAccess",
+    "TextureManagerAccess",
     "TextureReloadMixin"
   ],
   "injectors": { "defaultRequire": 1 }

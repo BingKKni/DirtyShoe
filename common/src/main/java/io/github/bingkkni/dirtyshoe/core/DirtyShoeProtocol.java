@@ -9,7 +9,8 @@ public final class DirtyShoeProtocol {
     public static final int PROTOCOL_VERSION = 1;
     public static final String CHANNEL_ID = "dirtyshoe:sync", CHANNEL_NAMESPACE = "dirtyshoe", CHANNEL_PATH = "sync";
     public static final byte ACTION_SET_COVERAGE = 1, ACTION_SET_CONCENTRATION = 2,
-        ACTION_EFFECT_WET = 3, ACTION_EFFECT_DRY = 4, ACTION_ARMOR_CHECK = 5;
+        ACTION_EFFECT_WET = 3, ACTION_EFFECT_DRY = 4, ACTION_ARMOR_CHECK = 5,
+        ACTION_HELP = 6, ACTION_CURRENT = 7;
     private DirtyShoeProtocol() {}
     public interface Message {}
     public static final class ServerHello implements Message {
@@ -106,11 +107,16 @@ public final class DirtyShoeProtocol {
             opcode = 9; CommandResult m = (CommandResult) message; out.writeBoolean(m.success);
             action(out, m.actionType, m.doubleValue, m.intValue, m.boolValue); writeString(out, m.message);
         } else throw new IOException("Unknown message");
-        out.flush(); byte[] raw = bytes.toByteArray(), compressed = compress(raw);
+        out.flush();
+        byte[] raw = bytes.toByteArray();
+        // Zlib header (2B) + empty deflate block (2B) + Adler32 (4B) = 8B minimum; <= 8B can never shrink.
+        byte[] compressed = raw.length > 8 ? compress(raw) : raw;
         boolean useCompression = compressed.length < raw.length;
         byte[] body = useCompression ? compressed : raw;
-        ByteArrayOutputStream framed = new ByteArrayOutputStream(); framed.write(opcode); framed.write(useCompression ? 1 : 0); framed.write(body);
-        byte[] result = framed.toByteArray();
+        byte[] result = new byte[2 + body.length];
+        result[0] = (byte) opcode;
+        result[1] = (byte) (useCompression ? 1 : 0);
+        System.arraycopy(body, 0, result, 2, body.length);
         if ((opcode == 2 || opcode == 4 || opcode == 8) && result.length >= 32768) throw new IOException("C2S payload exceeds limit");
         return result;
     }
@@ -122,10 +128,16 @@ public final class DirtyShoeProtocol {
         int opcode = payload[0] & 255, flag = payload[1] & 255;
         if (flag > 1) throw new IOException("Invalid compression flag");
         if ((opcode == 2 || opcode == 4 || opcode == 8) && payload.length >= 32768) throw new IOException("C2S payload exceeds limit");
-        byte[] body = Arrays.copyOfRange(payload, 2, payload.length);
-        if (flag == 1) body = decompress(body);
-        else if (body.length > MAX_DECOMPRESSED_BYTES) throw new IOException("Body exceeds limit");
-        DataInputStream in = new DataInputStream(new ByteArrayInputStream(body)); Message result;
+        InputStream bodyStream;
+        if (flag == 1) {
+            byte[] inflated = decompress(payload, 2, payload.length - 2);
+            bodyStream = new ByteArrayInputStream(inflated);
+        } else {
+            int rawLen = payload.length - 2;
+            if (rawLen > MAX_DECOMPRESSED_BYTES) throw new IOException("Body exceeds limit");
+            bodyStream = new ByteArrayInputStream(payload, 2, rawLen);
+        }
+        DataInputStream in = new DataInputStream(bodyStream); Message result;
         switch (opcode) {
             case 1: result = new ServerHello(in.readInt(), in.readBoolean(), in.readBoolean()); break;
             case 2: result = new ClientHello(in.readInt()); break;

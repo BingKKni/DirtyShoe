@@ -1,25 +1,42 @@
 package io.github.bingkkni.dirtyshoe;
 
+import java.nio.file.Path;
 import net.minecraft.client.Minecraft;
 import net.minecraft.network.NetworkManager;
 import net.minecraftforge.client.event.ClientChatEvent;
 import net.minecraftforge.client.event.ClientPlayerNetworkEvent;
 import net.minecraftforge.common.MinecraftForge;
 import net.minecraftforge.event.TickEvent;
+import net.minecraftforge.fml.loading.FMLPaths;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 
 public final class DirtyShoeClient {
     public static final Logger LOG = LogManager.getLogger("DirtyShoe");
-    private static DirtyShoeEngine engine;
+    private static volatile DirtyShoeEngine engine;
     private static GroundRules rules;
     private static NetworkManager sessionConnection;
 
     public static DirtyShoeEngine engine() { return engine; }
+    public static Path configDir() { return FMLPaths.CONFIGDIR.get(); }
+
+    public static DirtyShoeEngine ensureEngine() {
+        if (engine == null) engine = new DirtyShoeEngine(rules);
+        return engine;
+    }
+
+    public static void beforeDisconnect() {
+        DirtyShoeEngine current = engine;
+        if (current != null) current.session.beforeDisconnect();
+    }
+
     public static void reset() { reset("explicit reset"); }
-    public static void reset(String reason) {
+    public static void reset(final String reason) {
         final Minecraft client = Minecraft.getInstance();
-        if (!client.isSameThread()) { client.execute(new Runnable() { @Override public void run() { reset(reason); } }); return; }
+        if (!client.isSameThread()) {
+            client.execute(new Runnable() { @Override public void run() { reset(reason); } });
+            return;
+        }
         if (engine != null) {
             LOG.info("Clearing DirtyShoe state: {}", reason);
             engine.close();
@@ -35,29 +52,26 @@ public final class DirtyShoeClient {
     }
 
     public static void onPayload(byte[] data) {
-        if (engine == null) engine = new DirtyShoeEngine(rules);
-        engine.session.onPayload(data);
+        Minecraft client = Minecraft.getInstance();
+        if (client.getConnection() != null) {
+            NetworkManager connection = client.getConnection().getConnection();
+            if (sessionConnection != connection) {
+                reset("new payload connection");
+                sessionConnection = connection;
+            }
+        }
+        ensureEngine().session.onPayload(data);
+    }
+
+    private static void onJvmShutdown() {
+        DirtyShoeEngine current = engine;
+        if (current != null) current.session.saveLocalOnShutdown();
     }
 
     public static void init() {
         rules = GroundRules.load();
         DirtyShoeNetwork.clientReceiver = DirtyShoeClient::onPayload;
-        // Flush BEFORE inventory clicks/keys and the pause menu disconnect action.
-        MinecraftForge.EVENT_BUS.addListener((net.minecraftforge.client.event.GuiScreenEvent.MouseClickedEvent.Pre event) -> {
-            if (engine != null) engine.session.flush();
-        });
-        MinecraftForge.EVENT_BUS.addListener((net.minecraftforge.client.event.GuiScreenEvent.MouseClickedEvent.Post event) -> {
-            if (engine != null) engine.session.equipmentChanged();
-        });
-        MinecraftForge.EVENT_BUS.addListener((net.minecraftforge.client.event.GuiScreenEvent.KeyboardKeyPressedEvent.Pre event) -> {
-            if (engine != null) engine.session.flush();
-        });
-        MinecraftForge.EVENT_BUS.addListener((net.minecraftforge.client.event.GuiScreenEvent.KeyboardKeyPressedEvent.Post event) -> {
-            if (engine != null) engine.session.equipmentChanged();
-        });
-        MinecraftForge.EVENT_BUS.addListener((net.minecraftforge.client.event.InputEvent.KeyInputEvent event) -> {
-            if (engine != null) engine.session.flush();
-        });
+        Runtime.getRuntime().addShutdownHook(new Thread(DirtyShoeClient::onJvmShutdown, "DirtyShoe-Shutdown"));
         MinecraftForge.EVENT_BUS.addListener((ClientChatEvent event) -> {
             if (DirtyCommands.tryExecute(event.getMessage())) {
                 Minecraft.getInstance().gui.getChat().addRecentChat(event.getMessage());
@@ -74,6 +88,10 @@ public final class DirtyShoeClient {
                 engine.teleport();
                 engine.refreshTextures = true;
             }
+            Minecraft client = Minecraft.getInstance();
+            if (client.getConnection() != null) {
+                DirtyCommands.registerSuggestions(client.getConnection().getCommands());
+            }
         });
         MinecraftForge.EVENT_BUS.addListener((ClientPlayerNetworkEvent.LoggedOutEvent event) -> {
             if (event.getNetworkManager() != null) disconnected(event.getNetworkManager());
@@ -85,10 +103,8 @@ public final class DirtyShoeClient {
             if (sessionConnection != null) disconnected(sessionConnection);
             else if (engine != null && client.getConnection() == null) reset("no active session");
             if (client.getConnection() == null || !client.getConnection().getConnection().isConnected() || client.player == null || client.level == null) return;
-            if (client.player.isDeadOrDying()) { if (engine != null) engine.session.death(); return; }
-            if (engine == null) engine = new DirtyShoeEngine(rules);
-            engine.tick(client);
+            ensureEngine().tick(client);
         });
-        LOG.info("物理灰尘 / DirtyShoe 1.0.0 initialized for Forge 1.16.5");
+        LOG.info("物理灰尘 / DirtyShoe 1.0.1 initialized for Forge 1.16.5");
     }
 }

@@ -1,10 +1,14 @@
 package io.github.bingkkni.dirtyshoe;
 
+import io.github.bingkkni.dirtyshoe.core.DirtyPermission;
 import io.github.bingkkni.dirtyshoe.core.DirtyShoeServerCore;
+import io.github.bingkkni.dirtyshoe.core.PermissionBridge;
 import io.github.bingkkni.dirtyshoe.core.WorldDirtyStorage;
 import net.fabricmc.fabric.api.networking.v1.ServerPlayNetworking;
+import net.fabricmc.fabric.api.util.TriState;
 import net.minecraft.core.component.DataComponents;
 import net.minecraft.network.chat.Component;
+import net.minecraft.resources.Identifier;
 import net.minecraft.server.MinecraftServer;
 import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.server.permissions.Permissions;
@@ -20,6 +24,25 @@ import java.util.*;
 public final class DirtyShoeServer implements DirtyShoeServerCore.ServerBridge {
     private static final Logger LOG = LoggerFactory.getLogger("DirtyShoe/Server");
     private static final Map<MinecraftServer, DirtyShoeServer> INSTANCES = new IdentityHashMap<>();
+    private static final Map<CustomData, String> ARMOR_ID_CACHE = Collections.synchronizedMap(new WeakHashMap<>());
+    private static final EnumMap<DirtyPermission, Identifier> PERMISSION_IDS = new EnumMap<>(DirtyPermission.class);
+    private static final Identifier WILDCARD_PERMISSION = tryId("dirtyshoe", "all");
+    private static final java.lang.reflect.Method CHECK_PERMISSION_V1;
+    static {
+        for (DirtyPermission perm : DirtyPermission.values()) {
+            PERMISSION_IDS.put(perm, Identifier.fromNamespaceAndPath("dirtyshoe", perm.id));
+        }
+        java.lang.reflect.Method m = null;
+        try {
+            Class<?> owner = Class.forName("net.fabricmc.fabric.api.permission.v1.PermissionContextOwner");
+            m = owner.getMethod("checkPermission", Identifier.class);
+        } catch (Throwable ignored) {}
+        CHECK_PERMISSION_V1 = m;
+    }
+    private static Identifier tryId(String namespace, String path) {
+        try { return Identifier.fromNamespaceAndPath(namespace, path); }
+        catch (RuntimeException ex) { return null; }
+    }
     private final MinecraftServer server;
     public final DirtyShoeServerCore core;
     private final Map<UUID, String> dimensions = new HashMap<>();
@@ -52,15 +75,7 @@ public final class DirtyShoeServer implements DirtyShoeServerCore.ServerBridge {
         UUID uuid = player.getUUID();
         if (!isRealPlayer(uuid) || !core.isAuthenticated(uuid)) return;
         ensureIds();
-        Map<String, io.github.bingkkni.dirtyshoe.core.SoilLayer> armor = new LinkedHashMap<>();
-        for (String id : getEquippedArmorIds(uuid)) {
-            var layer = id == null ? null : core.armorData(id);
-            if (layer != null) armor.put(id, layer);
-        }
-        try {
-            sendToPlayer(uuid, io.github.bingkkni.dirtyshoe.core.DirtyShoeProtocol.encode(
-                new io.github.bingkkni.dirtyshoe.core.DirtyShoeProtocol.RestoreSelf(core.playerData(uuid), armor, isMultiplayer(), !isMultiplayer() || hasOpPermission(uuid))));
-        } catch (java.io.IOException ex) { logWarn("Cannot restore respawn state", ex); }
+        core.onPlayerRespawn(uuid);
     }
     public void tick() {
         ensureIds();
@@ -84,7 +99,8 @@ public final class DirtyShoeServer implements DirtyShoeServerCore.ServerBridge {
     }
     public static String armorId(ItemStack stack) {
         var data = stack.get(DataComponents.CUSTOM_DATA);
-        return data == null ? "" : data.copyTag().getStringOr("dirtyshoe_id", "");
+        if (data == null) return "";
+        return ARMOR_ID_CACHE.computeIfAbsent(data, d -> d.copyTag().getStringOr("dirtyshoe_id", ""));
     }
     private void ensureIds() {
         Set<String> ids = new HashSet<>();
@@ -117,7 +133,32 @@ public final class DirtyShoeServer implements DirtyShoeServerCore.ServerBridge {
     }
     @Override public boolean isMultiplayer() { return server.isDedicatedServer() || server.isPublished(); }
     @Override public boolean hasOpPermission(UUID uuid) {
-        var p = player(uuid); return p != null && p.permissions().hasPermission(Permissions.COMMANDS_GAMEMASTER);
+        var p = player(uuid);
+        return p != null && (server.isSingleplayerOwner(p.nameAndId()) || p.permissions().hasPermission(Permissions.COMMANDS_GAMEMASTER));
+    }
+    @Override public boolean hasPermission(UUID uuid, DirtyPermission perm) {
+        if (perm == null) return false;
+        if (hasOpPermission(uuid)) return true;
+        var p = player(uuid);
+        if (p == null) return false;
+        if (CHECK_PERMISSION_V1 != null) {
+            try {
+                Identifier id = PERMISSION_IDS.get(perm);
+                if (id != null && CHECK_PERMISSION_V1.invoke(p, id) instanceof TriState ts && ts != TriState.DEFAULT) {
+                    return ts.get();
+                }
+                if (WILDCARD_PERMISSION != null && CHECK_PERMISSION_V1.invoke(p, WILDCARD_PERMISSION) instanceof TriState wc && wc != TriState.DEFAULT) {
+                    return wc.get();
+                }
+            } catch (Throwable ignored) {}
+        }
+        Boolean ext = PermissionBridge.queryExternal(uuid, p, perm);
+        if (ext != null) return ext.booleanValue();
+        return perm.defaultAllowInMultiplayer;
+    }
+    @Override public boolean canSend(UUID uuid) {
+        var p = player(uuid);
+        return isRealPlayer(uuid) && ServerPlayNetworking.canSend(p, DirtyShoePayload.TYPE);
     }
     @Override public void disconnectPlayer(UUID uuid, String reason) {
         var p = player(uuid); if (isRealPlayer(uuid)) p.connection.disconnect(Component.literal(reason));

@@ -9,6 +9,7 @@ import static io.github.bingkkni.dirtyshoe.core.DirtyShoeCodec.*;
  */
 public final class PluginArmorMemory {
     public enum SlotType { EQUIPPED_FEET, EQUIPPED_LEGS, PLAYER_INVENTORY, CURSOR, EXTERNAL_CONTAINER }
+    public interface ChunkLoadedPredicate { boolean isLoaded(int chunkX, int chunkZ); }
     public static final class SlotEntry {
         public final String slotKey, signature; public final SlotType type;
         public SlotEntry(String slotKey, SlotType type, String signature) { this.slotKey = slotKey; this.type = type; this.signature = signature; }
@@ -49,15 +50,27 @@ public final class PluginArmorMemory {
     private static double distance(double x, double y, double z, double a, double b, double c) {
         return (x-a)*(x-a) + (y-b)*(y-b) + (z-c)*(z-c);
     }
+    public boolean hasTrackedDrops() { return !drops.isEmpty(); }
+    public double dropSearchRadius() { return drops.isEmpty() ? 5.0 : 96.0; }
     public void tick(List<SlotEntry> entries, boolean externalContainerOpen, int containerId,
                      List<WorldDropSnapshot> worldDrops, List<OtherPlayerPos> otherPlayers,
-                     double selfX, double selfY, double selfZ, Set<Long> loadedChunks) {
+                     double selfX, double selfY, double selfZ, final Set<Long> loadedChunks) {
+        tick(entries, externalContainerOpen, containerId, worldDrops, otherPlayers, selfX, selfY, selfZ,
+            new ChunkLoadedPredicate() {
+                @Override public boolean isLoaded(int cx, int cz) { return loadedChunks.contains(chunkKey(cx, cz)); }
+            });
+    }
+    public void tick(List<SlotEntry> entries, boolean externalContainerOpen, int containerId,
+                     List<WorldDropSnapshot> worldDrops, List<OtherPlayerPos> otherPlayers,
+                     double selfX, double selfY, double selfZ, ChunkLoadedPredicate chunkLoaded) {
         ticks++;
         if (containerOpen && (!externalContainerOpen || this.containerId != containerId)) onContainerClosed();
         containerOpen = externalContainerOpen; this.containerId = containerId;
-        Map<Integer, WorldDropSnapshot> visible = new LinkedHashMap<Integer, WorldDropSnapshot>();
+        Map<Integer, WorldDropSnapshot> visible = worldDrops.isEmpty()
+            ? Collections.<Integer, WorldDropSnapshot>emptyMap()
+            : new LinkedHashMap<Integer, WorldDropSnapshot>(worldDrops.size() * 2);
         for (WorldDropSnapshot s : worldDrops) visible.put(s.entityId, s);
-        List<Piece> candidates = new ArrayList<Piece>();
+        List<Piece> candidates = new ArrayList<Piece>(slots.size() + 2);
         for (Located old : slots.values()) candidates.add(old.piece);
         Map<Piece, Pending> pickups = new IdentityHashMap<Piece, Pending>();
         Iterator<Pending> pendingIterator = history.iterator();
@@ -65,7 +78,7 @@ public final class PluginArmorMemory {
             Pending p = pendingIterator.next();
             if (p.until < ticks) { pendingIterator.remove(); continue; }
             if (p.pickup != null) {
-                if (loadedChunks.contains(chunkKey(p.pickup.chunkX, p.pickup.chunkZ))
+                if (chunkLoaded.isLoaded(p.pickup.chunkX, p.pickup.chunkZ)
                         && ownPickup(p.pickup, selfX, selfY, selfZ, otherPlayers)) {
                     candidates.add(p.piece); pickups.put(p.piece, p);
                 }
@@ -76,7 +89,7 @@ public final class PluginArmorMemory {
         for (Map.Entry<Integer, Drop> e : drops.entrySet()) {
             Drop d = e.getValue(); WorldDropSnapshot now = visible.get(e.getKey());
             WorldDropSnapshot at = now == null ? d.snapshot : now;
-            if (ticks - d.born >= 6000 || !loadedChunks.contains(chunkKey(at.chunkX, at.chunkZ))
+            if (ticks - d.born >= 6000 || !chunkLoaded.isLoaded(at.chunkX, at.chunkZ)
                     || distance(selfX, selfY, selfZ, at.x, at.y, at.z) > 96*96) continue;
             if (now != null && now.signature.equals(d.piece.signature)) { d.snapshot = now; nextDrops.put(e.getKey(), d); }
             else if (now == null) {
@@ -85,7 +98,7 @@ public final class PluginArmorMemory {
                 }
             }
         }
-        Map<String, Located> nextSlots = new LinkedHashMap<String, Located>();
+        Map<String, Located> nextSlots = new LinkedHashMap<String, Located>(entries.size() * 2);
         // Reserve unchanged slots before matching moves and newly spawned drops.
         for (SlotEntry s : entries) {
             if (s.signature == null || (s.type == SlotType.EXTERNAL_CONTAINER && !externalContainerOpen)) continue;
@@ -100,7 +113,7 @@ public final class PluginArmorMemory {
             if (piece != null) nextSlots.put(s.slotKey, new Located(s.type, piece));
         }
         for (WorldDropSnapshot s : worldDrops) {
-            if (nextDrops.containsKey(s.entityId) || !loadedChunks.contains(chunkKey(s.chunkX, s.chunkZ))
+            if (nextDrops.containsKey(s.entityId) || !chunkLoaded.isLoaded(s.chunkX, s.chunkZ)
                     || distance(selfX, selfY, selfZ, s.x, s.y, s.z) > 4*4) continue;
             // A known invalidated entity must never be rebound via history.
             if (drops.containsKey(s.entityId)) continue;

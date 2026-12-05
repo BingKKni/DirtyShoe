@@ -1,6 +1,8 @@
 package io.github.bingkkni.dirtyshoe;
 
+import io.github.bingkkni.dirtyshoe.core.DirtyPermission;
 import io.github.bingkkni.dirtyshoe.core.DirtyShoeServerCore;
+import io.github.bingkkni.dirtyshoe.core.PermissionBridge;
 import io.github.bingkkni.dirtyshoe.core.WorldDirtyStorage;
 import net.fabricmc.fabric.api.networking.v1.ServerPlayNetworking;
 import net.minecraft.core.component.DataComponents;
@@ -20,6 +22,7 @@ import java.util.*;
 public final class DirtyShoeServer implements DirtyShoeServerCore.ServerBridge {
     private static final Logger LOG = LoggerFactory.getLogger("DirtyShoe/Server");
     private static final Map<MinecraftServer, DirtyShoeServer> INSTANCES = new IdentityHashMap<>();
+    private static final Map<CustomData, String> ARMOR_ID_CACHE = Collections.synchronizedMap(new WeakHashMap<>());
     private final MinecraftServer server;
     public final DirtyShoeServerCore core;
     private final Map<UUID, String> dimensions = new HashMap<>();
@@ -52,15 +55,7 @@ public final class DirtyShoeServer implements DirtyShoeServerCore.ServerBridge {
         UUID uuid = player.getUUID();
         if (!isRealPlayer(uuid) || !core.isAuthenticated(uuid)) return;
         ensureIds();
-        Map<String, io.github.bingkkni.dirtyshoe.core.SoilLayer> armor = new LinkedHashMap<>();
-        for (String id : getEquippedArmorIds(uuid)) {
-            var layer = id == null ? null : core.armorData(id);
-            if (layer != null) armor.put(id, layer);
-        }
-        try {
-            sendToPlayer(uuid, io.github.bingkkni.dirtyshoe.core.DirtyShoeProtocol.encode(
-                new io.github.bingkkni.dirtyshoe.core.DirtyShoeProtocol.RestoreSelf(core.playerData(uuid), armor, isMultiplayer(), !isMultiplayer() || hasOpPermission(uuid))));
-        } catch (java.io.IOException ex) { logWarn("Cannot restore respawn state", ex); }
+        core.onPlayerRespawn(uuid);
     }
     public void tick() {
         ensureIds();
@@ -84,7 +79,8 @@ public final class DirtyShoeServer implements DirtyShoeServerCore.ServerBridge {
     }
     public static String armorId(ItemStack stack) {
         var data = stack.get(DataComponents.CUSTOM_DATA);
-        return data == null ? "" : data.copyTag().getStringOr("dirtyshoe_id", "");
+        if (data == null) return "";
+        return ARMOR_ID_CACHE.computeIfAbsent(data, d -> d.copyTag().getStringOr("dirtyshoe_id", ""));
     }
     private void ensureIds() {
         Set<String> ids = new HashSet<>();
@@ -107,6 +103,8 @@ public final class DirtyShoeServer implements DirtyShoeServerCore.ServerBridge {
         if (!id.isEmpty() && ids.add(id)) return false;
         String fresh = UUID.randomUUID().toString(); ids.add(fresh);
         CustomData.update(DataComponents.CUSTOM_DATA, stack, tag -> tag.putString("dirtyshoe_id", fresh));
+        var updated = stack.get(DataComponents.CUSTOM_DATA);
+        if (updated != null) ARMOR_ID_CACHE.put(updated, fresh);
         return true;
     }
     private ServerPlayer player(UUID uuid) { return server.getPlayerList().getPlayer(uuid); }
@@ -117,7 +115,21 @@ public final class DirtyShoeServer implements DirtyShoeServerCore.ServerBridge {
     }
     @Override public boolean isMultiplayer() { return server.isDedicatedServer() || server.isPublished(); }
     @Override public boolean hasOpPermission(UUID uuid) {
-        var p = player(uuid); return p != null && p.permissions().hasPermission(Permissions.COMMANDS_GAMEMASTER);
+        var p = player(uuid);
+        return p != null && (server.isSingleplayerOwner(p.nameAndId()) || p.permissions().hasPermission(Permissions.COMMANDS_GAMEMASTER));
+    }
+    @Override public boolean hasPermission(UUID uuid, DirtyPermission perm) {
+        if (perm == null) return false;
+        if (hasOpPermission(uuid)) return true;
+        var p = player(uuid);
+        if (p == null) return false;
+        Boolean ext = PermissionBridge.queryExternal(uuid, p, perm);
+        if (ext != null) return ext.booleanValue();
+        return perm.defaultAllowInMultiplayer;
+    }
+    @Override public boolean canSend(UUID uuid) {
+        var p = player(uuid);
+        return isRealPlayer(uuid) && ServerPlayNetworking.canSend(p, DirtyShoePayload.TYPE);
     }
     @Override public void disconnectPlayer(UUID uuid, String reason) {
         var p = player(uuid); if (isRealPlayer(uuid)) p.connection.disconnect(Component.literal(reason));

@@ -17,6 +17,7 @@ import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 public abstract class BipedArmorLayerMixin<T extends LivingEntity, M extends BipedModel<T>, A extends BipedModel<T>> {
     @Inject(method = "renderArmorPiece", at = @At("TAIL"))
     private void dirtyshoe$armor(MatrixStack pose, IRenderTypeBuffer buffers, T entity, EquipmentSlotType slot, int light, A model, CallbackInfo ci) {
+        if (slot != EquipmentSlotType.FEET && slot != EquipmentSlotType.LEGS) return;
         DirtyShoeEngine engine = DirtyShoeClient.engine();
         if (engine != null) engine.textures.armor(entity, slot, model, pose, buffers, light);
     }

@@ -1,16 +1,24 @@
 package io.github.bingkkni.dirtyshoe;
 
 import io.github.bingkkni.dirtyshoe.core.*;
+import java.awt.image.BufferedImage;
+import java.io.File;
+import java.io.InputStream;
+import java.lang.reflect.Field;
+import java.util.*;
+import javax.imageio.ImageIO;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.entity.AbstractClientPlayer;
 import net.minecraft.client.model.ModelBiped;
 import net.minecraft.client.renderer.GlStateManager;
+import net.minecraft.client.renderer.ImageBufferDownload;
 import net.minecraft.client.renderer.ThreadDownloadImageData;
 import net.minecraft.client.renderer.entity.RenderPlayer;
 import net.minecraft.client.renderer.entity.layers.LayerRenderer;
 import net.minecraft.client.renderer.texture.DynamicTexture;
 import net.minecraft.client.renderer.texture.ITextureObject;
 import net.minecraft.client.renderer.texture.TextureManager;
+import net.minecraft.client.resources.DefaultPlayerSkin;
 import net.minecraft.entity.Entity;
 import net.minecraft.entity.player.EntityPlayer;
 import net.minecraft.inventory.EntityEquipmentSlot;
@@ -19,58 +27,42 @@ import net.minecraft.item.ItemStack;
 import net.minecraft.util.ResourceLocation;
 import net.minecraftforge.client.ForgeHooksClient;
 import org.lwjgl.opengl.GL11;
-import javax.imageio.ImageIO;
-import java.awt.image.BufferedImage;
-import java.io.File;
-import java.io.InputStream;
-import java.lang.reflect.Field;
-import java.util.*;
 
 public final class DirtyTextures implements AutoCloseable {
     private static Field textureMapField;
-    private final Map<ResourceLocation, BufferedImage> images = new HashMap<ResourceLocation, BufferedImage>();
+    private static Field tdidImageField;
+    private static Field tdidCacheFileField;
+    private static boolean tdidFieldsResolved;
+    private static final Map<ResourceLocation, BufferedImage> ARMOR_IMAGES = new HashMap<ResourceLocation, BufferedImage>();
+    private static final EntityEquipmentSlot[] ARMOR_SLOTS = {EntityEquipmentSlot.FEET, EntityEquipmentSlot.LEGS};
+    private static int serial;
+
     private final Map<String, Generated> generated = new HashMap<String, Generated>();
     private final Map<String, String> preparedEquipment = new HashMap<String, String>();
     private ResourceLocation skinSource;
     private Object sourceTexture;
-    private BufferedImage skin;
+    private int[] baseSkinPixels;
+    private int skinWidth, skinHeight;
+    private boolean usingFallbackSkin;
     private long skinVersion = Long.MIN_VALUE;
-    private static int serial;
     private DirtyTextures swapOwner;
     private final Deque<SkinSwap> swaps = new ArrayDeque<SkinSwap>();
-    private static final class SkinSwap {
-        final ResourceLocation id; final ITextureObject original;
-        SkinSwap(ResourceLocation id, ITextureObject original) { this.id = id; this.original = original; }
-    }
     private boolean remoteEntry;
+    private boolean remoteArmorCheck = true;
     private EquipmentTracker.Piece visualBoots, visualLeggings;
     private final Map<UUID, PlayerRenderEntry> players = new HashMap<UUID, PlayerRenderEntry>();
+
+    private static final class SkinSwap {
+        final ResourceLocation id;
+        final ITextureObject original;
+        SkinSwap(ResourceLocation id, ITextureObject original) { this.id = id; this.original = original; }
+    }
+
     private static final class PlayerRenderEntry {
         final DirtyTextures textures = new DirtyTextures();
         final SoilState soil = new SoilState(0);
         DirtyShoeProtocol.RemoteVisual visual;
         PlayerRenderEntry() { textures.remoteEntry = true; }
-    }
-    public void removePlayer(UUID id) { PlayerRenderEntry e = players.remove(id); if (e != null) e.textures.close(); }
-    public void clearPlayers() { for (PlayerRenderEntry e : players.values()) e.textures.close(); players.clear(); }
-    public void prunePlayers() { for (UUID id : new ArrayList<UUID>(players.keySet())) if (!ClientPlatform.present(id)) removePlayer(id); }
-    private DirtyTextures remoteFor(AbstractClientPlayer player) {
-        DirtyShoeEngine engine = DirtyShoeClient.engine();
-        DirtyShoeProtocol.RemoteVisual visual = engine == null ? null : engine.session.remoteVisuals.get(player.getUniqueID());
-        if (visual == null) { removePlayer(player.getUniqueID()); return null; }
-        PlayerRenderEntry entry = players.computeIfAbsent(player.getUniqueID(), id -> new PlayerRenderEntry());
-        entry.textures.swapOwner = this;
-        if (entry.visual != visual) {
-            entry.visual = visual;
-            entry.soil.inner.copyFrom(visual.innerVisual); entry.soil.outer.copyFrom(visual.outerVisual);
-            entry.soil.armorCheck = visual.armorCheck;
-            entry.textures.preparedEquipment.clear();
-            for (Generated g : entry.textures.generated.values()) g.version = Long.MIN_VALUE;
-            entry.textures.visualBoots = visual.bootsVisual == null ? null : new EquipmentTracker.Piece(visual.bootsId, visual.bootsVisual);
-            entry.textures.visualLeggings = visual.leggingsVisual == null ? null : new EquipmentTracker.Piece(visual.leggingsId, visual.leggingsVisual);
-        }
-        entry.textures.preparePlayer(player, entry.soil, engine.equipment);
-        return entry.textures;
     }
 
     private static final class Generated {
@@ -79,9 +71,64 @@ public final class DirtyTextures implements AutoCloseable {
         final int width, height;
         long version = Long.MIN_VALUE;
         String owner;
+        boolean hasPixels;
         Generated(ResourceLocation id, DynamicTexture texture, int width, int height) {
             this.id = id; this.texture = texture; this.width = width; this.height = height;
         }
+    }
+
+    public void removePlayer(UUID id) {
+        PlayerRenderEntry e = players.remove(id);
+        if (e != null) e.textures.close();
+    }
+
+    public void clearPlayers() {
+        for (PlayerRenderEntry e : players.values()) e.textures.close();
+        players.clear();
+    }
+
+    public void prunePlayers() {
+        for (UUID id : new ArrayList<UUID>(players.keySet())) {
+            if (!ClientPlatform.present(id)) removePlayer(id);
+        }
+    }
+
+    public void drainSwaps() {
+        while (!swaps.isEmpty()) endLocalSkinSwap();
+    }
+
+    private static EquipmentTracker.Piece updateRemotePiece(EquipmentTracker.Piece current, String id, SoilLayer incoming) {
+        if (id == null || incoming == null) return null;
+        if (current != null && id.equals(current.id())) {
+            current.soil().copyVisualIfChanged(incoming);
+            return current;
+        }
+        SoilLayer copy = new SoilLayer();
+        copy.copyVisualIfChanged(incoming);
+        return new EquipmentTracker.Piece(id, copy);
+    }
+
+    private DirtyTextures remoteFor(AbstractClientPlayer player) {
+        DirtyShoeEngine engine = DirtyShoeClient.engine();
+        DirtyShoeProtocol.RemoteVisual visual = engine == null ? null : engine.session.remoteVisuals.get(player.getUniqueID());
+        if (visual == null) { removePlayer(player.getUniqueID()); return null; }
+        PlayerRenderEntry entry = players.get(player.getUniqueID());
+        if (entry == null) {
+            entry = new PlayerRenderEntry();
+            players.put(player.getUniqueID(), entry);
+        }
+        entry.textures.swapOwner = this;
+        if (entry.visual != visual) {
+            entry.visual = visual;
+            entry.soil.inner.copyVisualIfChanged(visual.innerVisual);
+            entry.soil.outer.copyVisualIfChanged(visual.outerVisual);
+            entry.soil.armorCheck = visual.armorCheck;
+            entry.textures.remoteArmorCheck = visual.armorCheck;
+            entry.textures.visualBoots = updateRemotePiece(entry.textures.visualBoots, visual.bootsId, visual.bootsVisual);
+            entry.textures.visualLeggings = updateRemotePiece(entry.textures.visualLeggings, visual.leggingsId, visual.leggingsVisual);
+        }
+        entry.textures.preparePlayer(player, entry.soil, engine.equipment, true);
+        return entry.textures;
     }
 
     @SuppressWarnings("unchecked")
@@ -101,6 +148,127 @@ public final class DirtyTextures implements AutoCloseable {
         return null;
     }
 
+    private static void resolveTdidFields() {
+        if (tdidFieldsResolved) return;
+        tdidFieldsResolved = true;
+        try {
+            for (Field f : ThreadDownloadImageData.class.getDeclaredFields()) {
+                if (tdidImageField == null && f.getType() == BufferedImage.class) {
+                    f.setAccessible(true);
+                    tdidImageField = f;
+                } else if (tdidCacheFileField == null && f.getType() == File.class) {
+                    f.setAccessible(true);
+                    tdidCacheFileField = f;
+                }
+            }
+        } catch (Exception ignored) {}
+    }
+
+    private static boolean hasDownloadedImageReady(ThreadDownloadImageData data) {
+        resolveTdidFields();
+        try {
+            if (tdidImageField != null && tdidImageField.get(data) != null) return true;
+            if (tdidCacheFileField != null) {
+                File file = (File) tdidCacheFileField.get(data);
+                if (file != null && file.isFile()) return true;
+            }
+        } catch (Exception ignored) {}
+        return false;
+    }
+
+    private static BufferedImage readDownloadedSkin(ThreadDownloadImageData data) {
+        resolveTdidFields();
+        try {
+            if (tdidImageField != null) {
+                BufferedImage img = (BufferedImage) tdidImageField.get(data);
+                if (img != null) return img;
+            }
+            if (tdidCacheFileField != null) {
+                File file = (File) tdidCacheFileField.get(data);
+                if (file != null && file.isFile()) return ImageIO.read(file);
+            }
+        } catch (Exception ignored) {}
+        return null;
+    }
+
+    private static boolean isDynamicSkinLocation(ResourceLocation id) {
+        String s = id.toString();
+        int colon = s.indexOf(':');
+        String path = colon >= 0 ? s.substring(colon + 1) : s;
+        return path.startsWith("skins/");
+    }
+
+    private static BufferedImage normalizeSkin(BufferedImage raw) {
+        if (raw == null) return null;
+        int w = raw.getWidth(), h = raw.getHeight();
+        if (w <= 0 || h <= 0) return null;
+        if (w == 64 && h == 32) {
+            BufferedImage parsed = new ImageBufferDownload().parseUserSkin(raw);
+            if (parsed != null) return parsed;
+        }
+        if (w == h * 2) {
+            return convertLegacyHdSkin(raw, w, h);
+        }
+        return raw;
+    }
+
+    private static BufferedImage convertLegacyHdSkin(BufferedImage src, int w, int h) {
+        BufferedImage dst = new BufferedImage(w, w, BufferedImage.TYPE_INT_ARGB);
+        int[] top = new int[w * h];
+        src.getRGB(0, 0, w, h, top, 0, w);
+        boolean opaqueHat = true;
+        int hx0 = 32 * w / 64, hx1 = w, hy0 = 0, hy1 = 16 * h / 32;
+        outer:
+        for (int y = hy0; y < hy1; y++) {
+            for (int x = hx0; x < hx1; x++) {
+                if (((top[y * w + x] >>> 24) & 255) < 128) {
+                    opaqueHat = false;
+                    break outer;
+                }
+            }
+        }
+        if (opaqueHat) {
+            for (int y = hy0; y < hy1; y++) {
+                for (int x = hx0; x < hx1; x++) {
+                    top[y * w + x] &= 0x00ffffff;
+                }
+            }
+        }
+        int[] full = new int[w * w];
+        System.arraycopy(top, 0, full, 0, top.length);
+        // Mirror right leg -> left leg (64x64 UV layout)
+        copyMirrored(full, w, 4, 16, 20, 48, 4, 4);
+        copyMirrored(full, w, 8, 16, 24, 48, 4, 4);
+        copyMirrored(full, w, 0, 20, 24, 52, 4, 12);
+        copyMirrored(full, w, 4, 20, 20, 52, 4, 12);
+        copyMirrored(full, w, 8, 20, 16, 52, 4, 12);
+        copyMirrored(full, w, 12, 20, 28, 52, 4, 12);
+        // Mirror right arm -> left arm (64x64 UV layout)
+        copyMirrored(full, w, 44, 16, 36, 48, 4, 4);
+        copyMirrored(full, w, 48, 16, 40, 48, 4, 4);
+        copyMirrored(full, w, 40, 20, 40, 52, 4, 12);
+        copyMirrored(full, w, 44, 20, 36, 52, 4, 12);
+        copyMirrored(full, w, 48, 20, 32, 52, 4, 12);
+        copyMirrored(full, w, 52, 20, 44, 52, 4, 12);
+        dst.setRGB(0, 0, w, w, full, 0, w);
+        return dst;
+    }
+
+    private static void copyMirrored(int[] pixels, int size, int sx, int sy, int dx, int dy, int bw, int bh) {
+        int x0 = sx * size / 64, x1 = (sx + bw) * size / 64;
+        int y0 = sy * size / 64, y1 = (sy + bh) * size / 64;
+        int dstX0 = dx * size / 64;
+        int dstY0 = dy * size / 64;
+        int rw = x1 - x0, rh = y1 - y0;
+        for (int ry = 0; ry < rh; ry++) {
+            int srcRow = (y0 + ry) * size;
+            int dstRow = (dstY0 + ry) * size;
+            for (int rx = 0; rx < rw; rx++) {
+                pixels[dstRow + dstX0 + (rw - 1 - rx)] = pixels[srcRow + x0 + rx];
+            }
+        }
+    }
+
     public void beginLocalSkinSwap(EntityPlayer player) {
         if (!(player instanceof AbstractClientPlayer)) return;
         DirtyTextures target = player == Minecraft.getMinecraft().player ? this : remoteFor((AbstractClientPlayer) player);
@@ -108,7 +276,17 @@ public final class DirtyTextures implements AutoCloseable {
         ResourceLocation id = ((AbstractClientPlayer) player).getLocationSkin();
         Map<ResourceLocation, ITextureObject> map = textureMap(Minecraft.getMinecraft().getTextureManager());
         if (map == null) return;
-        swaps.push(new SkinSwap(id, map.get(id)));
+        if (swaps.size() >= 8) {
+            drainSwaps();
+        }
+        ITextureObject original = map.get(id);
+        for (SkinSwap existing : swaps) {
+            if (id.equals(existing.id)) {
+                original = existing.original;
+                break;
+            }
+        }
+        swaps.push(new SkinSwap(id, original));
         if (g != null) map.put(id, g.texture);
     }
 
@@ -122,73 +300,72 @@ public final class DirtyTextures implements AutoCloseable {
         }
     }
 
-    public void prepare(SoilState state, EquipmentTracker tracker) {
+    public void prepare(SoilState state, EquipmentTracker tracker) { prepare(state, tracker, true); }
+    public void prepare(SoilState state, EquipmentTracker tracker, boolean rebuild) {
         Minecraft mc = Minecraft.getMinecraft();
-        if (mc.player != null) preparePlayer(mc.player, state, tracker);
+        if (mc.player != null) preparePlayer(mc.player, state, tracker, rebuild);
     }
+    public boolean hasLocalSkin() { return generated.containsKey("skin"); }
+    public void rebuildLocalSkin(SoilState state) { if (baseSkinPixels != null) rebuildSkin(state); }
 
-    private void preparePlayer(AbstractClientPlayer player, SoilState state, EquipmentTracker tracker) {
+    private void preparePlayer(AbstractClientPlayer player, SoilState state, EquipmentTracker tracker, boolean rebuild) {
         Minecraft mc = Minecraft.getMinecraft();
         ResourceLocation id = player.getLocationSkin();
         ITextureObject texture = mc.getTextureManager().getTexture(id);
         DirtyTextures owner = swapOwner == null ? this : swapOwner;
-        for (SkinSwap swap : owner.swaps) if (id.equals(swap.id)) texture = swap.original;
-        if (!id.equals(skinSource) || texture != sourceTexture || skin == null) {
-            skinSource = id; sourceTexture = texture;
-            skin = null;
+        for (SkinSwap swap : owner.swaps) {
+            if (id.equals(swap.id)) { texture = swap.original; break; }
+        }
+        boolean upgradeReady = usingFallbackSkin
+            && texture instanceof ThreadDownloadImageData
+            && hasDownloadedImageReady((ThreadDownloadImageData) texture);
+        if (!id.equals(skinSource) || texture != sourceTexture || baseSkinPixels == null || upgradeReady) {
+            skinSource = id;
+            sourceTexture = texture;
+            BufferedImage loaded = null;
+            boolean fallback = false;
             try {
                 if (texture instanceof ThreadDownloadImageData) {
-                    skin = readDownloadedSkin((ThreadDownloadImageData) texture);
+                    loaded = readDownloadedSkin((ThreadDownloadImageData) texture);
                 }
-                if (skin == null) {
+                if (loaded == null && !isDynamicSkinLocation(id)) {
                     try (InputStream in = mc.getResourceManager().getResource(id).getInputStream()) {
-                        skin = ImageIO.read(in);
+                        loaded = ImageIO.read(in);
+                    } catch (Exception ignored) {}
+                }
+                if (loaded == null) {
+                    fallback = true;
+                    ResourceLocation def = DefaultPlayerSkin.getDefaultSkin(player.getUniqueID());
+                    try (InputStream in = mc.getResourceManager().getResource(def).getInputStream()) {
+                        loaded = ImageIO.read(in);
                     }
                 }
-                if (skin != null) {
-                    boolean legacy32 = skin.getHeight() * 2 == skin.getWidth();
+                loaded = normalizeSkin(loaded);
+                if (loaded != null) {
+                    skinWidth = loaded.getWidth();
+                    skinHeight = loaded.getHeight();
+                    baseSkinPixels = new int[skinWidth * skinHeight];
+                    loaded.getRGB(0, 0, skinWidth, skinHeight, baseSkinPixels, 0, skinWidth);
+                    usingFallbackSkin = fallback;
                     for (int i = 0; i < LegPixel.COUNT; i++) {
                         LegPixel p = LegPixel.ALL.get(i);
-                        if (legacy32) {
-                            state.inner.original[i] = sample(skin, p.u(), p.v() + 16, 64, 32);
-                            state.outer.original[i] = 0;
-                        } else {
-                            state.inner.original[i] = sample(skin, p.skinU(false), p.skinV(false), 64, 64);
-                            state.outer.original[i] = sample(skin, p.skinU(true), p.skinV(true), 64, 64);
-                        }
+                        state.inner.original[i] = samplePixels(baseSkinPixels, skinWidth, skinHeight, p.skinU(false), p.skinV(false), 64, 64);
+                        state.outer.original[i] = samplePixels(baseSkinPixels, skinWidth, skinHeight, p.skinU(true), p.skinV(true), 64, 64);
                     }
                     skinVersion = Long.MIN_VALUE;
                 }
-            } catch (Exception ex) { DirtyShoeClient.LOG.debug("Skin is not available yet: {}", id); }
+            } catch (Exception ex) {
+                DirtyShoeClient.LOG.debug("Skin is not available yet: {}", id);
+            }
         }
-        EntityEquipmentSlot[] slots = new EntityEquipmentSlot[]{EntityEquipmentSlot.FEET, EntityEquipmentSlot.LEGS};
-        for (EntityEquipmentSlot slot : slots) {
+        for (EntityEquipmentSlot slot : ARMOR_SLOTS) {
             ItemStack stack = player.getItemStackFromSlot(slot);
             EquipmentTracker.Piece piece = remoteEntry ? (slot == EntityEquipmentSlot.FEET ? visualBoots : visualLeggings) : tracker.equipped(stack);
-            if (slot == EntityEquipmentSlot.FEET) state.boots = piece == null ? null : piece.soil(); else state.leggings = piece == null ? null : piece.soil();
+            if (slot == EntityEquipmentSlot.FEET) state.boots = piece == null ? null : piece.soil();
+            else state.leggings = piece == null ? null : piece.soil();
             if (piece != null) prepareEquipment(player, stack, piece, slot);
         }
-        if (skin != null) rebuildSkin(state);
-    }
-
-    private static BufferedImage readDownloadedSkin(ThreadDownloadImageData data) {
-        try {
-            for (Field f : ThreadDownloadImageData.class.getDeclaredFields()) {
-                if (f.getType() == BufferedImage.class) {
-                    f.setAccessible(true);
-                    BufferedImage img = (BufferedImage) f.get(data);
-                    if (img != null) return img;
-                }
-            }
-            for (Field f : ThreadDownloadImageData.class.getDeclaredFields()) {
-                if (f.getType() == File.class) {
-                    f.setAccessible(true);
-                    File file = (File) f.get(data);
-                    if (file != null && file.isFile()) return ImageIO.read(file);
-                }
-            }
-        } catch (Exception ignored) {}
-        return null;
+        if (rebuild && baseSkinPixels != null) rebuildSkin(state);
     }
 
     private void prepareEquipment(Entity entity, ItemStack stack, EquipmentTracker.Piece piece, EntityEquipmentSlot slot) {
@@ -199,61 +376,105 @@ public final class DirtyTextures implements AutoCloseable {
         String path = mat;
         int colon = mat.indexOf(':');
         if (colon >= 0) { domain = mat.substring(0, colon); path = mat.substring(colon + 1); }
-        String defaultTex = String.format(Locale.ROOT, "%s:textures/models/armor/%s_layer_%d.png", domain, path, slot == EntityEquipmentSlot.LEGS ? 2 : 1);
+        int layerNum = slot == EntityEquipmentSlot.LEGS ? 2 : 1;
+        String defaultTex = String.format(Locale.ROOT, "%s:textures/models/armor/%s_layer_%d.png", domain, path, Integer.valueOf(layerNum));
         String resolved = ForgeHooksClient.getArmorTexture(entity, stack, defaultTex, slot, null);
-        int dye = armor.getArmorMaterial() == ItemArmor.ArmorMaterial.LEATHER ? armor.getColor(stack) : 0xffffff;
-        String signature = resolved + "/" + dye + "/" + slot;
+        boolean hasOverlay = armor.hasOverlay(stack);
+        int rawDye = hasOverlay || armor.getArmorMaterial() == ItemArmor.ArmorMaterial.LEATHER ? armor.getColor(stack) : 0xffffff;
+        int dye = rawDye < 0 ? 0xffffff : (rawDye & 0xffffff);
+        String overlayResolved = null;
+        if (hasOverlay) {
+            String defaultOverlay = String.format(Locale.ROOT, "%s:textures/models/armor/%s_layer_%d_overlay.png", domain, path, Integer.valueOf(layerNum));
+            overlayResolved = ForgeHooksClient.getArmorTexture(entity, stack, defaultOverlay, slot, "overlay");
+        }
+        String signature = resolved + "/" + (overlayResolved == null ? "" : overlayResolved) + "/" + dye + "/" + slot;
         if (signature.equals(preparedEquipment.get(piece.id()))) return;
         preparedEquipment.put(piece.id(), signature);
         Arrays.fill(piece.soil().original, 0);
         BufferedImage img = image(new ResourceLocation(resolved));
-        if (img != null) {
+        BufferedImage overlayImg = overlayResolved == null ? null : image(new ResourceLocation(overlayResolved));
+        if (img != null || overlayImg != null) {
             for (int i = 0; i < LegPixel.COUNT; i++) {
                 LegPixel p = LegPixel.ALL.get(i);
-                int pixel = sample(img, p.u(), 16 + p.v(), 64, 32);
-                if ((pixel >>> 24) < 16) continue;
-                int r = (pixel >> 16 & 255) * (dye >> 16 & 255) / 255;
-                int g = (pixel >> 8 & 255) * (dye >> 8 & 255) / 255;
-                int b = (pixel & 255) * (dye & 255) / 255;
-                piece.soil().original[i] = pixel & 0xff000000 | r << 16 | g << 8 | b;
+                int u = p.armorU(), v = 16 + p.v();
+                int basePixel = img == null ? 0 : sampleImage(img, u, v, 64, 32);
+                int baseAlpha = basePixel >>> 24;
+                int outArgb = 0;
+                if (baseAlpha >= 16) {
+                    int r = (basePixel >> 16 & 255) * (dye >> 16 & 255) / 255;
+                    int g = (basePixel >> 8 & 255) * (dye >> 8 & 255) / 255;
+                    int b = (basePixel & 255) * (dye & 255) / 255;
+                    outArgb = (baseAlpha << 24) | (r << 16) | (g << 8) | b;
+                }
+                if (overlayImg != null) {
+                    int ovPixel = sampleImage(overlayImg, u, v, 64, 32);
+                    int ovAlpha = ovPixel >>> 24;
+                    if (ovAlpha >= 16) {
+                        if (outArgb == 0) {
+                            outArgb = ovPixel;
+                        } else {
+                            int alpha = Math.max(baseAlpha, ovAlpha);
+                            int mixed = SoilLayer.mix(outArgb, ovPixel, ovAlpha / 255.0f);
+                            outArgb = (alpha << 24) | (mixed & 0xffffff);
+                        }
+                    }
+                }
+                if ((outArgb >>> 24) >= 16) {
+                    piece.soil().original[i] = outArgb;
+                }
             }
         }
         piece.soil().version++;
     }
 
-    private BufferedImage image(ResourceLocation id) {
-        if (images.containsKey(id)) return images.get(id);
+    private static BufferedImage image(ResourceLocation id) {
+        if (ARMOR_IMAGES.containsKey(id)) return ARMOR_IMAGES.get(id);
         try (InputStream in = Minecraft.getMinecraft().getResourceManager().getResource(id).getInputStream()) {
             BufferedImage value = ImageIO.read(in);
-            images.put(id, value);
+            ARMOR_IMAGES.put(id, value);
             return value;
-        } catch (Exception ex) { images.put(id, null); return null; }
+        } catch (Exception ex) {
+            ARMOR_IMAGES.put(id, null);
+            return null;
+        }
     }
 
-    private static int sample(BufferedImage image, int x, int y, int width, int height) {
+    private static int samplePixels(int[] pixels, int imgW, int imgH, int x, int y, int width, int height) {
+        int px = x * imgW / width, py = y * imgH / height;
+        if (px < 0 || py < 0 || px >= imgW || py >= imgH) return 0;
+        return pixels[py * imgW + px];
+    }
+
+    private static int sampleImage(BufferedImage image, int x, int y, int width, int height) {
         int px = x * image.getWidth() / width, py = y * image.getHeight() / height;
         if (px < 0 || py < 0 || px >= image.getWidth() || py >= image.getHeight()) return 0;
         return image.getRGB(px, py);
     }
 
+    private static void deleteGenerated(Generated g) {
+        if (g == null) return;
+        TextureManager tm = Minecraft.getMinecraft().getTextureManager();
+        tm.deleteTexture(g.id);
+        Map<ResourceLocation, ITextureObject> map = textureMap(tm);
+        if (map != null) map.remove(g.id);
+    }
+
     private void rebuildSkin(SoilState state) {
         long version = state.inner.version * 31 + state.outer.version;
-        if (skinVersion == version) return;
-        int w = skin.getWidth(), h = skin.getHeight();
+        if (skinVersion == version || baseSkinPixels == null) return;
+        int w = skinWidth, h = skinHeight;
         Generated g = generated.get("skin");
         if (g != null && (g.width != w || g.height != h)) {
-            Minecraft.getMinecraft().getTextureManager().deleteTexture(g.id);
-            generated.remove("skin"); g = null;
+            deleteGenerated(g);
+            generated.remove("skin");
+            g = null;
         }
         if (g == null) g = make("skin", w, h);
         int[] dst = g.texture.getTextureData();
-        skin.getRGB(0, 0, w, h, dst, 0, w);
-        boolean legacy32 = h * 2 == w;
-        for (int i = 0; i < LegPixel.COUNT; i++) {
-            LegPixel p = LegPixel.ALL.get(i);
-            if (legacy32) {
-                if (p.leg() == 0) blend(dst, w, h, p.u(), p.v() + 16, 64, 32, state.inner, i);
-            } else {
+        System.arraycopy(baseSkinPixels, 0, dst, 0, baseSkinPixels.length);
+        if (!state.inner.isEmpty() || !state.outer.isEmpty()) {
+            for (int i = 0; i < LegPixel.COUNT; i++) {
+                LegPixel p = LegPixel.ALL.get(i);
                 blend(dst, w, h, p.skinU(false), p.skinV(false), 64, 64, state.inner, i);
                 blend(dst, w, h, p.skinU(true), p.skinV(true), 64, 64, state.outer, i);
             }
@@ -266,10 +487,14 @@ public final class DirtyTextures implements AutoCloseable {
         if (!layer.dirty(i) || !layer.exists(i)) return;
         int x0 = u * w / tw, x1 = (u + 1) * w / tw;
         int y0 = v * h / th, y1 = (v + 1) * h / th;
-        for (int y = y0; y < y1; y++) for (int x = x0; x < x1; x++) {
-            int idx = y * w + x;
-            int original = dst[idx];
-            if ((original >>> 24) != 0) dst[idx] = (original & 0xff000000) | SoilLayer.mix(original, layer.tint[i], layer.depth[i]);
+        for (int y = y0; y < y1; y++) {
+            for (int x = x0; x < x1; x++) {
+                int idx = y * w + x;
+                int original = dst[idx];
+                if ((original >>> 24) != 0) {
+                    dst[idx] = (original & 0xff000000) | SoilLayer.mix(original, layer.tint[i], layer.depth[i]);
+                }
+            }
         }
     }
 
@@ -290,45 +515,70 @@ public final class DirtyTextures implements AutoCloseable {
             if (remote != null) remote.renderArmorSlot(renderer, player, slot, model, scale);
             return;
         }
-        EquipmentTracker.Piece piece = remoteEntry ? (slot == EntityEquipmentSlot.FEET ? visualBoots : visualLeggings) : engine.equipment.equipped(player.getItemStackFromSlot(slot));
+        if (!(remoteEntry ? remoteArmorCheck : engine.soil.armorCheck)) return;
+        ItemStack equippedStack = player.getItemStackFromSlot(slot);
+        if (!ArmorIdentity.eligible(equippedStack)) return;
+        EquipmentTracker.Piece piece = remoteEntry
+            ? (slot == EntityEquipmentSlot.FEET ? visualBoots : visualLeggings)
+            : engine.equipment.equipped(equippedStack);
         if (piece == null) return;
         SoilLayer soil = piece.soil();
-        if (soil.concentration() == 0) return;
-        model.setModelAttributes(renderer.getMainModel());
+        if (!soil.hasVisibleSoil()) return;
+
         model.setVisible(false);
-        for (int leg = 0; leg < 2; leg++) {
-            String key = slot.getName() + "/" + leg;
-            Generated g = generated.get(key);
-            if (g == null) g = make(key, 64, 32);
-            long version = soil.version;
-            if (g.version != version || !piece.id().equals(g.owner)) {
-                int[] pixels = g.texture.getTextureData();
-                Arrays.fill(pixels, 0);
-                for (int i = leg * LegPixel.PER_LEG; i < (leg + 1) * LegPixel.PER_LEG; i++) {
-                    LegPixel p = LegPixel.ALL.get(i);
-                    if (soil.exists(i) && soil.dirty(i)) {
-                        pixels[(p.v() + 16) * 64 + p.u()] = (Math.round(soil.depth[i] * 255) << 24) | soil.tint[i];
+        boolean wasBlend = GL11.glIsEnabled(GL11.GL_BLEND);
+        GlStateManager.enableBlend();
+        GlStateManager.tryBlendFuncSeparate(GL11.GL_SRC_ALPHA, GL11.GL_ONE_MINUS_SRC_ALPHA, GL11.GL_ONE, GL11.GL_ZERO);
+        GlStateManager.alphaFunc(GL11.GL_GREATER, 0.0039F);
+        GlStateManager.depthMask(false);
+        GlStateManager.enablePolygonOffset();
+        GlStateManager.doPolygonOffset(-1.0f, -10.0f);
+        GlStateManager.color(1f, 1f, 1f, 1f);
+        try {
+            for (int leg = 0; leg < 2; leg++) {
+                String key = slot.getName() + "/" + leg;
+                Generated g = generated.get(key);
+                if (g == null) g = make(key, 64, 32);
+                long version = soil.version;
+                if (g.version != version || !piece.id().equals(g.owner)) {
+                    int[] pixels = g.texture.getTextureData();
+                    Arrays.fill(pixels, 0);
+                    boolean anyLegDirty = false;
+                    for (int i = leg * LegPixel.PER_LEG; i < (leg + 1) * LegPixel.PER_LEG; i++) {
+                        LegPixel p = LegPixel.ALL.get(i);
+                        if (soil.exists(i) && soil.dirty(i)) {
+                            int alpha = Math.max(1, Math.min(255, Math.round(soil.depth[i] * 255f)));
+                            pixels[(p.v() + 16) * 64 + p.armorU()] = (alpha << 24) | (soil.tint[i] & 0xffffff);
+                            anyLegDirty = true;
+                        }
                     }
+                    g.texture.updateDynamicTexture();
+                    g.version = version;
+                    g.owner = piece.id();
+                    g.hasPixels = anyLegDirty;
                 }
-                g.texture.updateDynamicTexture();
-                g.version = version; g.owner = piece.id();
+                if (!g.hasPixels) continue;
+                Minecraft.getMinecraft().getTextureManager().bindTexture(g.id);
+                GlStateManager.pushMatrix();
+                if (model.isChild) {
+                    GlStateManager.scale(0.5F, 0.5F, 0.5F);
+                    GlStateManager.translate(0.0F, 24.0F * scale, 0.0F);
+                } else if (player.isSneaking()) {
+                    GlStateManager.translate(0.0F, 0.2F, 0.0F);
+                }
+                model.bipedRightLeg.showModel = (leg == 0);
+                model.bipedLeftLeg.showModel = (leg == 1);
+                if (leg == 0) model.bipedRightLeg.render(scale);
+                else model.bipedLeftLeg.render(scale);
+                GlStateManager.popMatrix();
             }
-            Minecraft.getMinecraft().getTextureManager().bindTexture(g.id);
-            GlStateManager.pushMatrix();
-            GlStateManager.enableBlend();
-            GlStateManager.tryBlendFuncSeparate(GL11.GL_SRC_ALPHA, GL11.GL_ONE_MINUS_SRC_ALPHA, GL11.GL_ONE, GL11.GL_ZERO);
-            GlStateManager.depthMask(false);
-            GlStateManager.enablePolygonOffset();
-            GlStateManager.doPolygonOffset(-1.0f, -10.0f);
-            GlStateManager.color(1f, 1f, 1f, 1f);
-            model.bipedRightLeg.showModel = (leg == 0);
-            model.bipedLeftLeg.showModel = (leg == 1);
-            if (leg == 0) model.bipedRightLeg.render(scale);
-            else model.bipedLeftLeg.render(scale);
+        } finally {
             GlStateManager.disablePolygonOffset();
+            GlStateManager.doPolygonOffset(0.0f, 0.0f);
             GlStateManager.depthMask(true);
-            GlStateManager.disableBlend();
-            GlStateManager.popMatrix();
+            GlStateManager.alphaFunc(GL11.GL_GREATER, 0.1F);
+            if (wasBlend) GlStateManager.enableBlend();
+            else GlStateManager.disableBlend();
         }
     }
 
@@ -343,8 +593,10 @@ public final class DirtyTextures implements AutoCloseable {
         public void doRenderLayer(AbstractClientPlayer entity, float limbSwing, float limbSwingAmount, float partialTicks, float ageInTicks, float netHeadYaw, float headPitch, float scale) {
             DirtyShoeEngine engine = DirtyShoeClient.engine();
             if (engine == null) return;
+            leggingsModel.setModelAttributes(renderer.getMainModel());
             leggingsModel.setLivingAnimations(entity, limbSwing, limbSwingAmount, partialTicks);
             leggingsModel.setRotationAngles(limbSwing, limbSwingAmount, ageInTicks, netHeadYaw, headPitch, scale, entity);
+            bootsModel.setModelAttributes(renderer.getMainModel());
             bootsModel.setLivingAnimations(entity, limbSwing, limbSwingAmount, partialTicks);
             bootsModel.setRotationAngles(limbSwing, limbSwingAmount, ageInTicks, netHeadYaw, headPitch, scale, entity);
             engine.textures.renderArmorSlot(renderer, entity, EntityEquipmentSlot.LEGS, leggingsModel, scale);
@@ -354,11 +606,19 @@ public final class DirtyTextures implements AutoCloseable {
         @Override public boolean shouldCombineTextures() { return false; }
     }
 
-    @Override public void close() {
-        while (!swaps.isEmpty()) endLocalSkinSwap();
+    @Override
+    public void close() {
+        drainSwaps();
         clearPlayers();
-        for (Generated g : generated.values()) Minecraft.getMinecraft().getTextureManager().deleteTexture(g.id);
-        generated.clear(); images.clear(); preparedEquipment.clear();
-        skin = null; skinSource = null; sourceTexture = null; skinVersion = Long.MIN_VALUE;
+        for (Generated g : generated.values()) deleteGenerated(g);
+        generated.clear();
+        preparedEquipment.clear();
+        if (!remoteEntry) ARMOR_IMAGES.clear();
+        baseSkinPixels = null;
+        skinWidth = skinHeight = 0;
+        usingFallbackSkin = false;
+        skinSource = null;
+        sourceTexture = null;
+        skinVersion = Long.MIN_VALUE;
     }
 }

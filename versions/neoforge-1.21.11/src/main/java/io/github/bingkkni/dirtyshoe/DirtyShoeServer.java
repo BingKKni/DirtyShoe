@@ -1,7 +1,10 @@
 package io.github.bingkkni.dirtyshoe;
 
+import io.github.bingkkni.dirtyshoe.core.DirtyPermission;
 import io.github.bingkkni.dirtyshoe.core.DirtyShoeServerCore;
+import io.github.bingkkni.dirtyshoe.core.PermissionBridge;
 import io.github.bingkkni.dirtyshoe.core.WorldDirtyStorage;
+import net.neoforged.bus.api.EventPriority;
 import net.neoforged.bus.api.IEventBus;
 import net.neoforged.neoforge.common.util.FakePlayer;
 import net.neoforged.neoforge.event.server.*;
@@ -10,14 +13,20 @@ import net.neoforged.neoforge.event.entity.player.PlayerEvent;
 import net.neoforged.neoforge.event.entity.living.LivingDeathEvent;
 import net.neoforged.neoforge.event.tick.ServerTickEvent;
 import net.neoforged.neoforge.network.PacketDistributor;
+import net.neoforged.neoforge.server.permission.PermissionAPI;
+import net.neoforged.neoforge.server.permission.events.PermissionGatherEvent;
+import net.neoforged.neoforge.server.permission.nodes.PermissionNode;
+import net.neoforged.neoforge.server.permission.nodes.PermissionTypes;
 import net.minecraft.core.component.DataComponents;
 import net.minecraft.network.chat.Component;
 import net.minecraft.server.MinecraftServer;
+import net.minecraft.server.level.ServerLevel;
 import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.server.permissions.Permissions;
 import net.minecraft.world.entity.EquipmentSlot;
 import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.item.component.CustomData;
+import net.minecraft.world.level.Level;
 import net.minecraft.world.level.storage.LevelResource;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -27,6 +36,19 @@ import java.util.*;
 public final class DirtyShoeServer implements DirtyShoeServerCore.ServerBridge {
     private static final Logger LOG = LoggerFactory.getLogger("DirtyShoe/Server");
     private static final Map<MinecraftServer, DirtyShoeServer> INSTANCES = new IdentityHashMap<>();
+    private static final Map<CustomData, String> ARMOR_ID_CACHE = Collections.synchronizedMap(new WeakHashMap<>());
+    private static final Map<DirtyPermission, PermissionNode<Boolean>> PERMISSION_NODES = createPermissionNodes();
+
+    private static Map<DirtyPermission, PermissionNode<Boolean>> createPermissionNodes() {
+        Map<DirtyPermission, PermissionNode<Boolean>> map = new EnumMap<>(DirtyPermission.class);
+        for (DirtyPermission perm : DirtyPermission.values()) {
+            map.put(perm, new PermissionNode<>("dirtyshoe", perm.id, PermissionTypes.BOOLEAN,
+                (player, id, ctx) -> perm.defaultAllowInMultiplayer || (player != null && player.permissions().hasPermission(Permissions.COMMANDS_GAMEMASTER))));
+        }
+        return map;
+    }
+    private static PermissionNode<Boolean> nodeFor(DirtyPermission perm) { return PERMISSION_NODES.get(perm); }
+
     private final MinecraftServer server;
     public final DirtyShoeServerCore core;
     private final Map<UUID, String> dimensions = new HashMap<>();
@@ -35,11 +57,16 @@ public final class DirtyShoeServer implements DirtyShoeServerCore.ServerBridge {
         core = new DirtyShoeServerCore(this, new WorldDirtyStorage(server.getWorldPath(LevelResource.ROOT), this::logWarn));
     }
     public static void register(IEventBus bus) {
+        bus.addListener(PermissionGatherEvent.Nodes.class, event -> {
+            for (PermissionNode<Boolean> node : PERMISSION_NODES.values()) event.addNodes(node);
+        });
         bus.addListener(ServerStartingEvent.class, event -> start(event.getServer()));
         bus.addListener(ServerStoppingEvent.class, event -> stop(event.getServer()));
         bus.addListener(LevelEvent.Save.class, event -> {
-            var adapter = get(event.getLevel().getServer());
-            if (adapter != null) adapter.core.saveAll();
+            if (event.getLevel() instanceof ServerLevel level && level.dimension().equals(Level.OVERWORLD)) {
+                var adapter = get(level.getServer());
+                if (adapter != null) adapter.core.saveDirty();
+            }
         });
         bus.addListener(PlayerEvent.PlayerLoggedInEvent.class, event -> {
             if (event.getEntity() instanceof ServerPlayer p) { var a = get(p.level().getServer()); if (a != null) a.join(p); }
@@ -48,13 +75,23 @@ public final class DirtyShoeServer implements DirtyShoeServerCore.ServerBridge {
             if (event.getEntity() instanceof ServerPlayer p && !(p instanceof FakePlayer)) { var a = get(p.level().getServer()); if (a != null) a.leave(p); }
         });
         bus.addListener(PlayerEvent.PlayerRespawnEvent.class, event -> {
-            if (event.getEntity() instanceof ServerPlayer p) { var a = get(p.level().getServer()); if (a != null) a.respawn(p); }
+            if (!event.isEndConquered() && event.getEntity() instanceof ServerPlayer p) { var a = get(p.level().getServer()); if (a != null) a.respawn(p); }
         });
         bus.addListener(PlayerEvent.PlayerChangedDimensionEvent.class, event -> {
-            if (event.getEntity() instanceof ServerPlayer p) { var a = get(p.level().getServer()); if (a != null && a.isRealPlayer(p.getUUID())) a.core.onDimensionChanged(p.getUUID()); }
+            if (event.getEntity() instanceof ServerPlayer p) {
+                var a = get(p.level().getServer());
+                UUID uuid = p.getUUID();
+                if (a != null && a.isRealPlayer(uuid)) {
+                    a.dimensions.put(uuid, a.getDimensionKey(uuid));
+                    a.core.onDimensionChanged(uuid);
+                }
+            }
         });
-        bus.addListener(LivingDeathEvent.class, event -> {
-            if (event.getEntity() instanceof ServerPlayer p) { var a = get(p.level().getServer()); if (a != null && a.isRealPlayer(p.getUUID())) a.core.onPlayerDeath(p.getUUID()); }
+        bus.addListener(EventPriority.LOWEST, LivingDeathEvent.class, event -> {
+            if (!event.isCanceled() && event.getEntity() instanceof ServerPlayer p) {
+                var a = get(p.level().getServer());
+                if (a != null && a.isRealPlayer(p.getUUID())) a.core.onPlayerDeath(p.getUUID());
+            }
         });
         bus.addListener(ServerTickEvent.Post.class, event -> { var a = get(event.getServer()); if (a != null) a.tick(); });
     }
@@ -82,15 +119,7 @@ public final class DirtyShoeServer implements DirtyShoeServerCore.ServerBridge {
         UUID uuid = player.getUUID();
         if (!isRealPlayer(uuid) || !core.isAuthenticated(uuid)) return;
         ensureIds();
-        Map<String, io.github.bingkkni.dirtyshoe.core.SoilLayer> armor = new LinkedHashMap<>();
-        for (String id : getEquippedArmorIds(uuid)) {
-            var layer = id == null ? null : core.armorData(id);
-            if (layer != null) armor.put(id, layer);
-        }
-        try {
-            sendToPlayer(uuid, io.github.bingkkni.dirtyshoe.core.DirtyShoeProtocol.encode(
-                new io.github.bingkkni.dirtyshoe.core.DirtyShoeProtocol.RestoreSelf(core.playerData(uuid), armor, isMultiplayer(), !isMultiplayer() || hasOpPermission(uuid))));
-        } catch (java.io.IOException ex) { logWarn("Cannot restore respawn state", ex); }
+        core.onPlayerRespawn(uuid);
     }
     public void tick() {
         ensureIds();
@@ -108,7 +137,8 @@ public final class DirtyShoeServer implements DirtyShoeServerCore.ServerBridge {
     }
     public static String armorId(ItemStack stack) {
         var data = stack.get(DataComponents.CUSTOM_DATA);
-        return data == null ? "" : data.copyTag().getStringOr("dirtyshoe_id", "");
+        if (data == null) return "";
+        return ARMOR_ID_CACHE.computeIfAbsent(data, d -> d.copyTag().getStringOr("dirtyshoe_id", ""));
     }
     private void ensureIds() {
         Set<String> ids = new HashSet<>();
@@ -131,6 +161,8 @@ public final class DirtyShoeServer implements DirtyShoeServerCore.ServerBridge {
         if (!id.isEmpty() && ids.add(id)) return false;
         String fresh = UUID.randomUUID().toString(); ids.add(fresh);
         CustomData.update(DataComponents.CUSTOM_DATA, stack, tag -> tag.putString("dirtyshoe_id", fresh));
+        var updated = stack.get(DataComponents.CUSTOM_DATA);
+        if (updated != null) ARMOR_ID_CACHE.put(updated, fresh);
         return true;
     }
     private ServerPlayer player(UUID uuid) { return server.getPlayerList().getPlayer(uuid); }
@@ -142,7 +174,22 @@ public final class DirtyShoeServer implements DirtyShoeServerCore.ServerBridge {
     }
     @Override public boolean isMultiplayer() { return server.isDedicatedServer() || server.isPublished(); }
     @Override public boolean hasOpPermission(UUID uuid) {
-        var p = player(uuid); return p != null && p.permissions().hasPermission(Permissions.COMMANDS_GAMEMASTER);
+        var p = player(uuid);
+        return p != null && (server.isSingleplayerOwner(p.nameAndId()) || p.permissions().hasPermission(Permissions.COMMANDS_GAMEMASTER));
+    }
+    @Override public boolean hasPermission(UUID uuid, DirtyPermission perm) {
+        if (perm == null) return false;
+        if (hasOpPermission(uuid)) return true;
+        var p = player(uuid);
+        if (p == null) return false;
+        Boolean ext = PermissionBridge.queryExternal(uuid, p, perm);
+        if (ext != null) return ext.booleanValue();
+        PermissionNode<Boolean> node = nodeFor(perm);
+        return node != null ? Boolean.TRUE.equals(PermissionAPI.getPermission(p, node)) : perm.defaultAllowInMultiplayer;
+    }
+    @Override public boolean canSend(UUID uuid) {
+        var p = player(uuid);
+        return isRealPlayer(uuid) && p.connection.hasChannel(DirtyShoePayload.TYPE);
     }
     @Override public void disconnectPlayer(UUID uuid, String reason) {
         var p = player(uuid); if (isRealPlayer(uuid)) p.connection.disconnect(Component.literal(reason));

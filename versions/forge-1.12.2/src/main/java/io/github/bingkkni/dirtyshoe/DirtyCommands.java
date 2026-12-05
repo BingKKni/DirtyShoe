@@ -1,17 +1,24 @@
 package io.github.bingkkni.dirtyshoe;
 
 import io.github.bingkkni.dirtyshoe.core.Climate;
+import io.github.bingkkni.dirtyshoe.core.DirtyShoeProtocol;
 import io.github.bingkkni.dirtyshoe.core.SoilLayer;
 import io.github.bingkkni.dirtyshoe.core.SurfaceRules;
+import java.util.*;
+import java.util.function.IntPredicate;
+import net.minecraft.client.Minecraft;
+import net.minecraft.client.entity.EntityPlayerSP;
+import net.minecraft.client.resources.I18n;
 import net.minecraft.command.CommandBase;
 import net.minecraft.command.CommandException;
 import net.minecraft.command.ICommandSender;
 import net.minecraft.server.MinecraftServer;
 import net.minecraft.util.math.BlockPos;
 import net.minecraft.util.text.TextComponentString;
-import java.util.*;
 
 public final class DirtyCommands extends CommandBase {
+    private static final IntPredicate ALL_PIXELS = i -> true;
+
     @Override public String getName() { return "dirtyshoe"; }
     @Override public String getUsage(ICommandSender sender) { return "/dirtyshoe"; }
     @Override public int getRequiredPermissionLevel() { return 0; }
@@ -19,8 +26,9 @@ public final class DirtyCommands extends CommandBase {
 
     @Override
     public void execute(MinecraftServer server, ICommandSender sender, String[] args) throws CommandException {
-        if (args.length == 0) { menu(sender); return; }
+        if (args.length == 0) { help(sender); return; }
         String sub = args[0].toLowerCase(Locale.ROOT);
+        if (sub.equals("help")) { help(sender); return; }
         if (sub.equals("current")) { current(sender); return; }
         if (sub.equals("armorcheck") && args.length >= 2) {
             String mode = args[1].toLowerCase(Locale.ROOT);
@@ -41,12 +49,12 @@ public final class DirtyCommands extends CommandBase {
                 return;
             }
         }
-        menu(sender);
+        help(sender);
     }
 
     @Override
     public List<String> getTabCompletions(MinecraftServer server, ICommandSender sender, String[] args, BlockPos targetPos) {
-        if (args.length == 1) return getListOfStringsMatchingLastWord(args, "current", "armorcheck", "set", "effect");
+        if (args.length == 1) return getListOfStringsMatchingLastWord(args, "help", "current", "armorcheck", "set", "effect");
         if (args.length == 2) {
             if ("armorcheck".equalsIgnoreCase(args[0])) return getListOfStringsMatchingLastWord(args, "enable", "disable");
             if ("set".equalsIgnoreCase(args[0])) return getListOfStringsMatchingLastWord(args, "coverage", "concentration");
@@ -62,9 +70,11 @@ public final class DirtyCommands extends CommandBase {
         return Collections.emptyList();
     }
 
+    public static String tr(String key, Object... args) { return I18n.format(key, args); }
+
     private static DirtyShoeEngine engine() throws CommandException {
         DirtyShoeEngine engine = DirtyShoeClient.engine();
-        if (engine == null) throw new CommandException("请先进入世界。");
+        if (engine == null) throw new CommandException("dirtyshoe.command.not_in_world");
         return engine;
     }
 
@@ -74,18 +84,27 @@ public final class DirtyCommands extends CommandBase {
             double value = Double.parseDouble(number);
             if (!Double.isFinite(value) || value < 0 || value > 100) throw new NumberFormatException();
             return value / 100.0;
-        } catch (NumberFormatException ex) { throw new CommandException("请输入 0%～100% 的数值。"); }
+        } catch (NumberFormatException ex) {
+            throw new CommandException("dirtyshoe.command.invalid_percent", "0%~100%");
+        }
+    }
+
+    private static void help(ICommandSender sender) throws CommandException {
+        DirtyShoeEngine e = engine();
+        if (e.session.request(DirtyShoeProtocol.ACTION_HELP, 0, 0, false)) return;
+        printMenu(sender);
     }
 
     private static void set(ICommandSender sender, String kind, String rawValue) throws CommandException {
         DirtyShoeEngine e = engine();
         double value = percent(rawValue);
-        if (e.session.request(kind.equals("coverage") ? (byte) 1 : (byte) 2, value, 0, false)) return;
+        byte action = kind.equals("coverage") ? DirtyShoeProtocol.ACTION_SET_COVERAGE : DirtyShoeProtocol.ACTION_SET_CONCENTRATION;
+        if (e.session.request(action, value, 0, false)) return;
         if (kind.equals("coverage")) e.soil.setCoverage(value);
-        else if (!e.soil.setConcentration(value)) { tell(sender, "§e当前没有污渍，请先设置面积。"); return; }
+        else if (!e.soil.setConcentration(value)) { tell(sender, tr("dirtyshoe.command.no_stain")); return; }
         e.textures.prepare(e.soil, e.equipment);
         e.session.flush();
-        tell(sender, "§a污渍" + (kind.equals("coverage") ? "面积" : "浓度") + "已设为 §d" + SurfaceRules.pct(value) + "§a。");
+        tell(sender, tr(kind.equals("coverage") ? "dirtyshoe.command.set_coverage" : "dirtyshoe.command.set_concentration", SurfaceRules.pct(value)));
     }
 
     private static void effect(ICommandSender sender, String kind, String levelRaw, String duration) throws CommandException {
@@ -94,60 +113,95 @@ public final class DirtyCommands extends CommandBase {
         try {
             level = Integer.parseInt(levelRaw);
             if (level < 0 || level > 255) throw new NumberFormatException();
-        } catch (NumberFormatException ex) { throw new CommandException("等级需为 0～255 的整数。"); }
+        } catch (NumberFormatException ex) {
+            throw new CommandException("dirtyshoe.command.invalid_level");
+        }
         double seconds;
         try {
             seconds = duration.equals("infinity") ? -1 : Long.parseLong(duration);
             if (seconds != -1 && seconds < 1) throw new NumberFormatException();
             if (seconds == -1 && !duration.equals("infinity")) throw new NumberFormatException();
-        } catch (NumberFormatException ex) { throw new CommandException("时长需为正整数（秒）或 infinity。"); }
-        if (e.session.request(kind.equals("wet") ? (byte) 3 : (byte) 4, seconds, level, false)) return;
-        (kind.equals("wet") ? e.climate.wetCommand : e.climate.dryCommand).set(level, seconds);
+        } catch (NumberFormatException ex) {
+            throw new CommandException("dirtyshoe.command.invalid_duration");
+        }
+        boolean wet = kind.equals("wet");
+        if (e.session.request(wet ? DirtyShoeProtocol.ACTION_EFFECT_WET : DirtyShoeProtocol.ACTION_EFFECT_DRY, seconds, level, false)) return;
+        (wet ? e.climate.wetCommand : e.climate.dryCommand).set(level, seconds);
         e.climate.refresh();
         e.session.flush();
-        String name = kind.equals("wet") ? "潮湿" : "干燥";
-        if (level == 0) tell(sender, "§a已清除手动" + name + "效果。");
-        else tell(sender, "§a已设置 §d" + name + " " + level + "§a（" + (seconds == -1 ? "永久" : duration + " 秒") + "）。");
+        tell(sender, formatEffectMessage(wet, level, seconds));
+    }
+
+    public static String formatEffectMessage(boolean wet, int level, double seconds) {
+        String name = tr(wet ? "effect.dirtyshoe.wet" : "effect.dirtyshoe.dry");
+        if (level == 0) return tr("dirtyshoe.command.effect_cleared", name);
+        String dur = seconds < 0
+            ? tr("dirtyshoe.duration.permanent")
+            : tr("dirtyshoe.duration.seconds", Long.toString(Math.round(seconds)));
+        return tr("dirtyshoe.command.effect_set", name, Integer.valueOf(level), dur);
     }
 
     private static void armorCheck(ICommandSender sender, boolean enabled) throws CommandException {
         DirtyShoeEngine e = engine();
-        if (e.session.request((byte) 5, 0, 0, enabled)) return;
-        try { e.rules.saveArmorCheck(DirtyShoeClient.configDir(), enabled); }
-        catch (Exception ex) {
+        if (e.session.request(DirtyShoeProtocol.ACTION_ARMOR_CHECK, 0, 0, enabled)) return;
+        try {
+            e.rules.saveArmorCheck(DirtyShoeClient.configDir(), enabled);
+        } catch (Exception ex) {
             DirtyShoeClient.LOG.warn("Unable to save armorcheck setting", ex);
-            throw new CommandException("保存配置失败，请检查 config/dirtyshoe.json 写入权限。");
+            throw new CommandException("dirtyshoe.command.save_failed");
         }
         e.setArmorCheck(enabled);
         e.session.flush();
-        tell(sender, enabled ? "§a已开启护甲沾染。" : "§a已关闭护甲沾染。");
+        tell(sender, tr(enabled ? "dirtyshoe.command.armor_enabled" : "dirtyshoe.command.armor_disabled"));
     }
 
     private static void current(ICommandSender sender) throws CommandException {
         DirtyShoeEngine e = engine();
-        tell(sender, "§a沾染倍率 §d" + SurfaceRules.pct(e.currentMultiplier) + "§7（地面 ×" + SurfaceRules.number(e.ground) + " | 潮湿 +" + SurfaceRules.pct(e.climate.wet) + " | 干燥 -" + SurfaceRules.pct(e.climate.dry) + "）");
-        line(sender, "§7护甲沾染：" + (e.soil.armorCheck ? "§a开启" : "§e关闭"));
-        layer(sender, "靴子", e.soil.boots); layer(sender, "护腿", e.soil.leggings);
-        layer(sender, "皮肤外层", e.soil.outer); layer(sender, "皮肤内层", e.soil.inner);
-        manual(sender, "潮湿", e.climate.wetCommand); manual(sender, "干燥", e.climate.dryCommand);
+        if (e.session.request(DirtyShoeProtocol.ACTION_CURRENT, 0, 0, false)) return;
+        printCurrent(sender, e);
+    }
+
+    public static void printCurrent(DirtyShoeEngine e) {
+        EntityPlayerSP player = Minecraft.getMinecraft().player;
+        if (player != null && e != null) printCurrent(player, e);
+    }
+
+    public static void printCurrent(ICommandSender sender, DirtyShoeEngine e) {
+        double effectiveMultiplier = e.currentMultiplier * e.soil.meanColor();
+        tell(sender, tr("dirtyshoe.status.multiplier", SurfaceRules.pct(effectiveMultiplier), SurfaceRules.number(e.ground), SurfaceRules.pct(e.climate.wet), SurfaceRules.pct(e.climate.dry)));
+        line(sender, tr("dirtyshoe.status.armor", tr(e.soil.armorCheck ? "dirtyshoe.status.enabled" : "dirtyshoe.status.disabled")));
+        layer(sender, tr("dirtyshoe.layer.boots"), e.soil.boots);
+        layer(sender, tr("dirtyshoe.layer.leggings"), e.soil.leggings);
+        layer(sender, tr("dirtyshoe.layer.outer"), e.soil.outer);
+        layer(sender, tr("dirtyshoe.layer.inner"), e.soil.inner);
+        manual(sender, tr("effect.dirtyshoe.wet"), e.climate.wetCommand);
+        manual(sender, tr("effect.dirtyshoe.dry"), e.climate.dryCommand);
     }
 
     private static void layer(ICommandSender sender, String name, SoilLayer layer) {
-        if (layer == null || layer.count(i -> true) == 0) return;
-        line(sender, "§a" + name + "：面积 §d" + SurfaceRules.pct(layer.coverage(i -> true)) + "§a，浓度 §d" + SurfaceRules.pct(layer.concentration()));
+        if (layer == null || layer.count(ALL_PIXELS) == 0) return;
+        line(sender, tr("dirtyshoe.status.layer", name, SurfaceRules.pct(layer.coverage(ALL_PIXELS)), SurfaceRules.pct(layer.concentration())));
     }
 
     private static void manual(ICommandSender sender, String name, Climate.Manual m) {
-        if (m.level != 0) line(sender, "§7手动" + name + " " + m.level + "（" + (m.remaining < 0 ? "永久" : "剩余 " + (long) Math.ceil(m.remaining) + " 秒") + "）");
+        if (m.level != 0) {
+            String rem = m.remaining < 0 ? tr("dirtyshoe.duration.permanent") : tr("dirtyshoe.duration.remaining_seconds", Long.valueOf((long) Math.ceil(m.remaining)));
+            line(sender, tr("dirtyshoe.status.manual", name, Integer.valueOf(m.level), rem));
+        }
     }
 
-    private static void menu(ICommandSender sender) {
-        tell(sender, "§a物理灰尘");
-        line(sender, "§d/dirtyshoe current §7- 查看当前状态");
-        line(sender, "§d/dirtyshoe armorcheck <enable|disable> §7- 开关护甲沾染");
-        line(sender, "§d/dirtyshoe set coverage <0%~100%> §7- 设置污渍面积");
-        line(sender, "§d/dirtyshoe set concentration <0%~100%> §7- 设置污渍浓度");
-        line(sender, "§d/dirtyshoe effect <wet|dry> <0~255> <秒数|infinity> §7- 设置潮湿/干燥（0 清除）");
+    public static void printMenu() {
+        EntityPlayerSP player = Minecraft.getMinecraft().player;
+        if (player != null) printMenu(player);
+    }
+
+    public static void printMenu(ICommandSender sender) {
+        tell(sender, tr("dirtyshoe.menu.title"));
+        line(sender, "§d/dirtyshoe current §7- " + tr("dirtyshoe.menu.current"));
+        line(sender, "§d/dirtyshoe armorcheck <enable|disable> §7- " + tr("dirtyshoe.menu.armorcheck"));
+        line(sender, "§d/dirtyshoe set coverage <0%~100%> §7- " + tr("dirtyshoe.menu.coverage"));
+        line(sender, "§d/dirtyshoe set concentration <0%~100%> §7- " + tr("dirtyshoe.menu.concentration"));
+        line(sender, "§d/dirtyshoe effect <wet|dry> <0~255> " + tr("dirtyshoe.menu.effect_arg") + " §7- " + tr("dirtyshoe.menu.effect"));
     }
 
     private static void tell(ICommandSender sender, String message) { line(sender, "§6[DirtyShoe] " + message); }

@@ -10,7 +10,7 @@
     "ClientDisconnectMixin",
     "LevelDisconnectMixin",
     "EquipmentFlushMixin",
-    "HttpTextureAccess",
+    "HttpTextureMixin",
     "HumanoidArmorLayerMixin",
     "HudEffectsMixin",
     "InventoryEffectsMixin",

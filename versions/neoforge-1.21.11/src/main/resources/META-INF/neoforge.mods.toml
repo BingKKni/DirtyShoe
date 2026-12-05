@@ -5,10 +5,10 @@ license = "MIT"
 [[mods]]
 modId = "dirtyshoe"
 version = "${version}"
-displayName = "物理灰尘 · DirtyShoe"
+displayName = "DirtyShoe"
 authors = "BingKKni"
 logoFile = "assets/dirtyshoe/icon.png"
-description = '''在脚下与腿部装备上模拟灰尘与水雪清洗效果。输入 /dirtyshoe 查看指令。'''
+description = '''Simulates natural dust and stain buildup on feet, legs, and armor, washed away by water and snow. Type /dirtyshoe for commands.'''
 
 [[mixins]]
 config = "dirtyshoe.mixins.json"

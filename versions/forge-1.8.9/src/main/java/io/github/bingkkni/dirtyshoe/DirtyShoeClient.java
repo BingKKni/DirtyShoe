@@ -64,6 +64,15 @@ public final class DirtyShoeClient {
     public void preInit(FMLPreInitializationEvent event) {
         configDir = event.getModConfigurationDirectory();
         rules = GroundRules.load(configDir);
+        Runtime.getRuntime().addShutdownHook(new Thread(new Runnable() {
+            @Override public void run() {
+                DirtyShoeEngine current = engine;
+                if (current != null) {
+                    try { current.session.saveLocal(); }
+                    catch (Throwable ignored) {}
+                }
+            }
+        }, "DirtyShoe-LocalSave"));
     }
 
     public void init(FMLInitializationEvent event) {
@@ -74,6 +83,7 @@ public final class DirtyShoeClient {
         if (Minecraft.getMinecraft().getResourceManager() instanceof IReloadableResourceManager) {
             ((IReloadableResourceManager) Minecraft.getMinecraft().getResourceManager()).registerReloadListener(new IResourceManagerReloadListener() {
                 @Override public void onResourceManagerReload(IResourceManager resourceManager) {
+                    if (rules != null) rules.clearCache();
                     if (engine != null) engine.refreshTextures = true;
                 }
             });
@@ -84,7 +94,7 @@ public final class DirtyShoeClient {
         for (RenderPlayer renderer : Minecraft.getMinecraft().getRenderManager().getSkinMap().values()) {
             renderer.addLayer(new DirtyTextures.ArmorLayer(renderer));
         }
-        LOG.info("物理灰尘 / DirtyShoe 1.0.0 initialized for Forge 1.8.9");
+        LOG.info("物理灰尘 / DirtyShoe 1.0.1 initialized for Forge 1.8.9");
     }
 
     @SubscribeEvent
@@ -131,8 +141,18 @@ public final class DirtyShoeClient {
         engine.tick(client);
     }
 
-    @SubscribeEvent public void beforeMouse(GuiScreenEvent.MouseInputEvent.Pre event) { if (engine != null) engine.session.flush(); }
-    @SubscribeEvent public void afterMouse(GuiScreenEvent.MouseInputEvent.Post event) { if (engine != null) engine.session.equipmentChanged(); }
+    @SubscribeEvent
+    public void beforeMouse(GuiScreenEvent.MouseInputEvent.Pre event) {
+        if (org.lwjgl.input.Mouse.getEventButton() == -1 && org.lwjgl.input.Mouse.getEventDWheel() == 0) return;
+        if (engine != null) engine.session.flush();
+    }
+
+    @SubscribeEvent
+    public void afterMouse(GuiScreenEvent.MouseInputEvent.Post event) {
+        if (org.lwjgl.input.Mouse.getEventButton() == -1 && org.lwjgl.input.Mouse.getEventDWheel() == 0) return;
+        if (engine != null) engine.session.equipmentChanged();
+    }
+
     @SubscribeEvent public void beforeKey(GuiScreenEvent.KeyboardInputEvent.Pre event) { if (engine != null) engine.session.flush(); }
     @SubscribeEvent public void afterKey(GuiScreenEvent.KeyboardInputEvent.Post event) { if (engine != null) engine.session.equipmentChanged(); }
     @SubscribeEvent public void key(net.minecraftforge.fml.common.gameevent.InputEvent.KeyInputEvent event) { if (engine != null) engine.session.flush(); }
@@ -149,10 +169,17 @@ public final class DirtyShoeClient {
         }
     }
 
-    @SubscribeEvent
+    @SubscribeEvent(priority = net.minecraftforge.fml.common.eventhandler.EventPriority.HIGHEST)
     public void onRenderPlayerPost(RenderPlayerEvent.Post event) {
         if (engine != null) {
             engine.textures.endLocalSkinSwap();
+        }
+    }
+
+    @SubscribeEvent
+    public void onRenderTick(TickEvent.RenderTickEvent event) {
+        if (event.phase == TickEvent.Phase.END && engine != null) {
+            engine.textures.drainSkinSwaps();
         }
     }
 
@@ -163,8 +190,15 @@ public final class DirtyShoeClient {
         }
     }
 
+    @SubscribeEvent(priority = net.minecraftforge.fml.common.eventhandler.EventPriority.HIGHEST)
+    public void onInitGuiPost(GuiScreenEvent.InitGuiEvent.Post event) {
+        if (engine != null) {
+            LocalEffects.onInitGuiPost(event.gui, event.buttonList);
+        }
+    }
+
     @SubscribeEvent
-    public void onDrawScreen(GuiScreenEvent.DrawScreenEvent.Post event) {
+    public void onBackgroundDrawn(GuiScreenEvent.BackgroundDrawnEvent event) {
         if (engine != null) {
             LocalEffects.renderInventory(event.gui);
         }

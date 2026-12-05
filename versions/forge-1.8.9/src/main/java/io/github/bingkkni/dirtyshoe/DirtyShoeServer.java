@@ -2,10 +2,12 @@ package io.github.bingkkni.dirtyshoe;
 
 import io.github.bingkkni.dirtyshoe.core.*;
 import java.io.File;
+import java.lang.reflect.Method;
 import java.nio.file.Path;
 import java.util.*;
 import net.minecraft.entity.player.*;
 import net.minecraft.item.ItemStack;
+import net.minecraft.network.NetworkManager;
 import net.minecraft.server.MinecraftServer;
 import net.minecraftforge.common.util.FakePlayer;
 import net.minecraftforge.event.entity.living.LivingDeathEvent;
@@ -18,23 +20,35 @@ import net.minecraftforge.fml.common.eventhandler.SubscribeEvent;
 /** All state and world IO run on the server thread, including integrated/LAN servers. */
 public final class DirtyShoeServer implements DirtyShoeServerCore.ServerBridge {
     private static final Logger LOG = LogManager.getLogger("DirtyShoe");
+    private static final SoilLayer CLEAN_ARMOR_LAYER = new SoilLayer();
     private static DirtyShoeServer active;
     // Forge 1.8.9's EventBus does not support Class/static subscribers.
     public static final class Events {
         @SubscribeEvent public void login(PlayerEvent.PlayerLoggedInEvent event) { DirtyShoeServer.login(event); }
         @SubscribeEvent public void logout(PlayerEvent.PlayerLoggedOutEvent event) { DirtyShoeServer.logout(event); }
+        @SubscribeEvent public void respawn(PlayerEvent.PlayerRespawnEvent event) { DirtyShoeServer.respawn(event); }
         @SubscribeEvent public void death(LivingDeathEvent event) { DirtyShoeServer.death(event); }
         @SubscribeEvent public void dimension(PlayerEvent.PlayerChangedDimensionEvent event) { DirtyShoeServer.dimension(event); }
         @SubscribeEvent public void save(WorldEvent.Save event) { DirtyShoeServer.save(event); }
         @SubscribeEvent public void tick(TickEvent.ServerTickEvent event) { DirtyShoeServer.tick(event); }
     }
     private final MinecraftServer server;
+    private final Method getPublicMethod;
     private final DirtyShoeServerCore core;
     private final Set<UUID> joined = new HashSet<UUID>();
     private final Map<UUID, String[]> hydrated = new HashMap<UUID, String[]>();
+    private final Set<String> seenArmorIds = new HashSet<String>();
     private DirtyShoeServer(MinecraftServer server) {
         this.server = server;
+        this.getPublicMethod = resolveGetPublicMethod(server.getClass());
         core = new DirtyShoeServerCore(this, new WorldDirtyStorage(worldRoot(), this::logWarn));
+    }
+    private static Method resolveGetPublicMethod(Class<?> serverClass) {
+        for (String name : new String[] {"getPublic", "func_71344_c"}) {
+            try { return serverClass.getMethod(name); }
+            catch (NoSuchMethodException ignored) {}
+        }
+        return null;
     }
     private Path worldRoot() { try {
             if (server.worldServers != null && server.worldServers.length > 0 && server.worldServers[0] != null)
@@ -44,9 +58,10 @@ public final class DirtyShoeServer implements DirtyShoeServerCore.ServerBridge {
         return (fallback == null ? new File(".", server.getFolderName()) : fallback).toPath(); }
     public static void start(MinecraftServer server) { stop(); active = new DirtyShoeServer(server); }
     public static void stop() { if (active != null) { active.core.saveAll(); active = null; } }
-    
+
     public static void onPayload(EntityPlayerMP player, byte[] data) {
-        if (active == null || !real(player)) return;
+        if (active == null || !real(player) || data == null) return;
+        if ((player.isDead || player.getHealth() <= 0f) && data.length > 0 && data[0] == 4) return;
         UUID uuid = player.getUniqueID();
         try {
             DirtyShoeProtocol.Message message = DirtyShoeProtocol.decode(data);
@@ -54,12 +69,24 @@ public final class DirtyShoeServer implements DirtyShoeServerCore.ServerBridge {
                 DirtyShoeProtocol.SyncSelf sync = (DirtyShoeProtocol.SyncSelf) message;
                 String[] equipped = active.getEquippedArmorIds(uuid);
                 String[] supplied = {sync.bootsId, sync.leggingsId};
-                for (int i = 0; i < 2; i++) if (equipped[i] != null && !equipped[i].equals(supplied[i])) active.hydrateSnapshot(uuid, equipped[i]);
+                for (int i = 0; i < 2; i++) {
+                    if (equipped[i] != null && !equipped[i].equals(supplied[i])) {
+                        active.hydrateCleanSlot(uuid, i, equipped[i]);
+                    }
+                }
             }
             active.core.onMessage(uuid, message);
         } catch (java.io.IOException | RuntimeException ex) { LOG.warn("Invalid DirtyShoe packet from " + uuid, ex); }
     }
-    private static boolean real(EntityPlayerMP player) { return player != null && !(player instanceof FakePlayer) && player.playerNetServerHandler != null; }
+    private static boolean real(EntityPlayerMP player) {
+        if (player == null || player instanceof FakePlayer || player.playerNetServerHandler == null) return false;
+        if (player.getClass() != EntityPlayerMP.class) {
+            String cls = player.getClass().getName().toLowerCase(Locale.ROOT);
+            if (cls.contains("fake") || cls.contains("npc")) return false;
+        }
+        NetworkManager netManager = player.playerNetServerHandler.netManager;
+        return netManager != null && netManager.isChannelOpen() && netManager.getRemoteAddress() != null;
+    }
     private EntityPlayerMP player(UUID uuid) { return server.getConfigurationManager().getPlayerByUUID(uuid); }
     @SubscribeEvent public static void login(PlayerEvent.PlayerLoggedInEvent event) {
         if (active != null && event.player instanceof EntityPlayerMP) active.join((EntityPlayerMP) event.player);
@@ -68,8 +95,18 @@ public final class DirtyShoeServer implements DirtyShoeServerCore.ServerBridge {
         if (real(player) && joined.add(player.getUniqueID())) core.onPlayerJoin(player.getUniqueID());
     }
     @SubscribeEvent public static void logout(PlayerEvent.PlayerLoggedOutEvent event) {
-        if (active == null || !(event.player instanceof EntityPlayerMP) || !real((EntityPlayerMP) event.player)) return;
-        UUID uuid = event.player.getUniqueID(); active.joined.remove(uuid); active.hydrated.remove(uuid); active.core.onPlayerLogout(uuid);
+        if (active == null || !(event.player instanceof EntityPlayerMP) || event.player instanceof FakePlayer) return;
+        UUID uuid = event.player.getUniqueID();
+        if (uuid == null) return;
+        active.joined.remove(uuid);
+        active.hydrated.remove(uuid);
+        active.core.onPlayerLogout(uuid);
+    }
+    @SubscribeEvent public static void respawn(PlayerEvent.PlayerRespawnEvent event) {
+        if (active != null && event.player instanceof EntityPlayerMP) {
+            EntityPlayerMP player = (EntityPlayerMP) event.player;
+            if (real(player)) active.core.onPlayerRespawn(player.getUniqueID());
+        }
     }
     @SubscribeEvent public static void death(LivingDeathEvent event) {
         if (active != null && event.entityLiving instanceof EntityPlayerMP) {
@@ -81,40 +118,82 @@ public final class DirtyShoeServer implements DirtyShoeServerCore.ServerBridge {
         if (active != null && event.player instanceof EntityPlayerMP && real((EntityPlayerMP) event.player)) active.core.onDimensionChanged(event.player.getUniqueID());
     }
     @SubscribeEvent public static void save(WorldEvent.Save event) {
-        if (active != null && !event.world.isRemote) active.core.saveAll();
+        if (active != null && !event.world.isRemote && event.world.provider != null && event.world.provider.getDimensionId() == 0) {
+            active.core.saveDirty();
+        }
     }
     @SubscribeEvent public static void tick(TickEvent.ServerTickEvent event) {
         if (active == null || event.phase != TickEvent.Phase.END) return;
         active.tickServer();
     }
+    private static boolean ensureStackId(ItemStack stack, Set<String> ids) {
+        if (!ArmorIdentity.eligible(stack)) return false;
+        String before = ArmorIdentity.id(stack);
+        ArmorIdentity.ensureId(stack, ids);
+        return !Objects.equals(before, ArmorIdentity.id(stack));
+    }
     private void tickServer() {
-        Set<String> ids = new HashSet<String>();
-        for (EntityPlayerMP player : server.getConfigurationManager().playerEntityList) {
+        seenArmorIds.clear();
+        List<EntityPlayerMP> playerList = server.getConfigurationManager().playerEntityList;
+        for (int pIdx = 0, pLen = playerList.size(); pIdx < pLen; pIdx++) {
+            EntityPlayerMP player = playerList.get(pIdx);
             if (!real(player)) continue;
-            Set<ItemStack> objects = Collections.newSetFromMap(new IdentityHashMap<ItemStack, Boolean>());
-            List<ItemStack> stacks = new ArrayList<ItemStack>();
-            stacks.add(player.getCurrentArmor(0)); stacks.add(player.getCurrentArmor(1));
-            for (int i = 0; i < player.inventory.getSizeInventory(); i++) stacks.add(player.inventory.getStackInSlot(i));
-            for (ItemStack stack : stacks) if (stack != null && objects.add(stack)) {
-                String before = ArmorIdentity.id(stack); ArmorIdentity.ensureId(stack, ids);
-                if (!Objects.equals(before, ArmorIdentity.id(stack))) player.inventory.markDirty();
+            boolean modified = false;
+            ItemStack boots = player.getCurrentArmor(0);
+            ItemStack legs = player.getCurrentArmor(1);
+            if (boots != null) modified |= ensureStackId(boots, seenArmorIds);
+            if (legs != null && legs != boots) modified |= ensureStackId(legs, seenArmorIds);
+            ItemStack[] main = player.inventory.mainInventory;
+            for (int i = 0; i < main.length; i++) {
+                ItemStack stack = main[i];
+                if (stack != null && stack != boots && stack != legs) {
+                    modified |= ensureStackId(stack, seenArmorIds);
+                }
+            }
+            ItemStack cursor = player.inventory.getItemStack();
+            if (cursor != null && cursor != boots && cursor != legs) {
+                modified |= ensureStackId(cursor, seenArmorIds);
+            }
+            if (modified) {
+                player.inventory.markDirty();
+                if (player.inventoryContainer != null) player.inventoryContainer.detectAndSendChanges();
             }
             join(player);
         }
         core.tick();
-        // The shared core hydrates stored dirty armor; also acknowledge NEW clean IDs explicitly.
-        for (UUID uuid : getOnlinePlayers()) {
+        // The shared core hydrates stored dirty armor; only acknowledge NEW clean IDs explicitly.
+        for (int pIdx = 0, pLen = playerList.size(); pIdx < pLen; pIdx++) {
+            EntityPlayerMP p = playerList.get(pIdx);
+            if (!real(p)) continue;
+            UUID uuid = p.getUniqueID();
             if (!core.isAuthenticated(uuid)) continue;
-            String[] idsNow = getEquippedArmorIds(uuid), old = hydrated.get(uuid);
-            for (int i = 0; i < 2; i++) if (idsNow[i] != null && (old == null || !Objects.equals(old[i], idsNow[i]))) {
-                hydrateSnapshot(uuid, idsNow[i]);
+            String bId = ArmorIdentity.id(p.getCurrentArmor(0));
+            String lId = ArmorIdentity.id(p.getCurrentArmor(1));
+            String[] old = hydrated.get(uuid);
+            if (old == null) {
+                old = new String[2];
+                hydrated.put(uuid, old);
             }
-            hydrated.put(uuid, idsNow);
+            if (bId != null && !bId.equals(old[0])) hydrateCleanIfNeeded(uuid, bId);
+            if (lId != null && !lId.equals(old[1])) hydrateCleanIfNeeded(uuid, lId);
+            old[0] = bId;
+            old[1] = lId;
         }
     }
-    private void hydrateSnapshot(UUID uuid, String id) {
-        SoilLayer layer = core.armorData(id);
-        try { sendToPlayer(uuid, DirtyShoeProtocol.encode(new DirtyShoeProtocol.ArmorData(id, layer == null ? new SoilLayer() : layer))); }
+    private void hydrateCleanSlot(UUID uuid, int slot, String id) {
+        String[] old = hydrated.get(uuid);
+        if (old == null) {
+            old = new String[2];
+            hydrated.put(uuid, old);
+        }
+        if (!id.equals(old[slot])) {
+            hydrateCleanIfNeeded(uuid, id);
+            old[slot] = id;
+        }
+    }
+    private void hydrateCleanIfNeeded(UUID uuid, String id) {
+        if (core.armorData(id) != null) return;
+        try { sendToPlayer(uuid, DirtyShoeProtocol.encode(new DirtyShoeProtocol.ArmorData(id, CLEAN_ARMOR_LAYER))); }
         catch (java.io.IOException ex) { logWarn("Cannot hydrate armor", ex); }
     }
     @Override public void sendToPlayer(UUID uuid, byte[] payload) { EntityPlayerMP p = player(uuid); if (real(p)) DirtyShoeNetwork.sendToPlayer(p, payload); }
@@ -123,13 +202,26 @@ public final class DirtyShoeServer implements DirtyShoeServerCore.ServerBridge {
     }
     @Override public boolean isMultiplayer() { return !server.isSinglePlayer() || isLanPublished(); }
     private boolean isLanPublished() {
-        for (String method : new String[] {"getPublic", "func_71344_c"}) {
-            try { return Boolean.TRUE.equals(server.getClass().getMethod(method).invoke(server)); }
-            catch (ReflectiveOperationException ignored) {}
-        }
-        return false;
+        if (getPublicMethod == null) return false;
+        try { return Boolean.TRUE.equals(getPublicMethod.invoke(server)); }
+        catch (ReflectiveOperationException ignored) { return false; }
     }
-    @Override public boolean hasOpPermission(UUID uuid) { EntityPlayerMP p = player(uuid); return real(p) && p.canCommandSenderUseCommand(2, "dirtyshoe"); }
+    @Override public boolean hasOpPermission(UUID uuid) {
+        EntityPlayerMP p = player(uuid);
+        if (!real(p)) return false;
+        if (server.isSinglePlayer() && server.getServerOwner() != null && p.getName().equalsIgnoreCase(server.getServerOwner())) {
+            return true;
+        }
+        return p.canCommandSenderUseCommand(2, "dirtyshoe");
+    }
+    @Override public boolean hasPermission(UUID uuid, DirtyPermission perm) {
+        if (hasOpPermission(uuid)) return true;
+        EntityPlayerMP p = player(uuid);
+        if (!real(p)) return false;
+        Boolean ext = PermissionBridge.queryExternal(uuid, p, perm);
+        if (ext != null) return ext.booleanValue();
+        return perm != null && perm.defaultAllowInMultiplayer;
+    }
     @Override public boolean isRealPlayer(UUID uuid) { return real(player(uuid)); }
     @Override public Collection<UUID> getOnlinePlayers() {
         List<UUID> result = new ArrayList<UUID>();

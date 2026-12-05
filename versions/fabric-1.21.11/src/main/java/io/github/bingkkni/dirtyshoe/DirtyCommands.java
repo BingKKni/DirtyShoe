@@ -8,19 +8,22 @@ import com.mojang.brigadier.exceptions.SimpleCommandExceptionType;
 import io.github.bingkkni.dirtyshoe.core.Climate;
 import static io.github.bingkkni.dirtyshoe.core.DirtyShoeProtocol.*;
 import io.github.bingkkni.dirtyshoe.core.SoilLayer;
+import io.github.bingkkni.dirtyshoe.core.SurfaceRules;
 import net.fabricmc.fabric.api.client.command.v2.ClientCommandRegistrationCallback;
 import net.fabricmc.fabric.api.client.command.v2.FabricClientCommandSource;
 import net.minecraft.ChatFormatting;
+import net.minecraft.client.Minecraft;
+import net.minecraft.client.resources.language.I18n;
 import net.minecraft.network.chat.Component;
 import net.minecraft.network.chat.MutableComponent;
 import net.minecraft.network.chat.Style;
-import java.util.Locale;
 import static net.fabricmc.fabric.api.client.command.v2.ClientCommandManager.*;
 
 public final class DirtyCommands {
     public static void register() {
         ClientCommandRegistrationCallback.EVENT.register((dispatcher, registry) -> {
             var root = literal("dirtyshoe").executes(DirtyCommands::menu);
+            root.then(literal("help").executes(DirtyCommands::menu));
             root.then(literal("current").executes(DirtyCommands::current));
             root.then(literal("armorcheck")
                 .then(literal("disable").executes(ctx -> armorCheck(ctx, false)))
@@ -45,9 +48,10 @@ public final class DirtyCommands {
             root.then(effect); dispatcher.register(root);
         });
     }
+    public static String tr(String key, Object... args) { return I18n.get(key, args); }
     private static DirtyShoeEngine engine() throws CommandSyntaxException {
         var engine = DirtyShoeClient.engine();
-        if (engine == null) throw error("请先进入世界。");
+        if (engine == null) throw error(tr("dirtyshoe.command.not_in_world"));
         return engine;
     }
     private static CommandSyntaxException error(String message) { return new SimpleCommandExceptionType(Component.literal(message)).create(); }
@@ -57,7 +61,7 @@ public final class DirtyCommands {
             double value = Double.parseDouble(number);
             if (!Double.isFinite(value) || value < 0 || value > 100) throw new NumberFormatException();
             return value / 100;
-        } catch (NumberFormatException ex) { throw error("请输入 0%～100% 的数值。"); }
+        } catch (NumberFormatException ex) { throw error(tr("dirtyshoe.command.invalid_percent", "0%~100%")); }
     }
     private static int set(CommandContext<FabricClientCommandSource> ctx, String kind) throws CommandSyntaxException {
         var e = engine(); double value = percent(StringArgumentType.getString(ctx, "value"));
@@ -68,7 +72,7 @@ public final class DirtyCommands {
         var e = engine(); int level = IntegerArgumentType.getInteger(ctx, "level");
         String duration = StringArgumentType.getString(ctx, "seconds"); double seconds;
         try { seconds = duration.equals("infinity") ? -1 : Long.parseLong(duration); if (seconds != -1 && seconds < 1) throw new NumberFormatException(); if (seconds == -1 && !duration.equals("infinity")) throw new NumberFormatException(); }
-        catch (NumberFormatException ex) { throw error("时长需为正整数（秒）或 infinity。"); }
+        catch (NumberFormatException ex) { throw error(tr("dirtyshoe.command.invalid_duration")); }
         e.session.command(kind.equals("wet") ? ACTION_EFFECT_WET : ACTION_EFFECT_DRY, seconds, level, false);
         return 1;
     }
@@ -78,34 +82,46 @@ public final class DirtyCommands {
         return 1;
     }
     private static int current(CommandContext<FabricClientCommandSource> ctx) throws CommandSyntaxException {
-        var e = engine();
-        tell(ctx, "§a沾染倍率 §d" + pct(e.currentMultiplier) + "§7（地面 ×" + number(e.ground) + " | 潮湿 +" + pct(e.climate.wet) + " | 干燥 -" + pct(e.climate.dry) + "）");
-        line(ctx, "§7护甲沾染：" + (e.soil.armorCheck ? "§a开启" : "§e关闭"));
-        layer(ctx, "靴子", e.soil.boots); layer(ctx, "护腿", e.soil.leggings);
-        layer(ctx, "皮肤外层", e.soil.outer); layer(ctx, "皮肤内层", e.soil.inner);
-        manual(ctx, "潮湿", e.climate.wetCommand); manual(ctx, "干燥", e.climate.dryCommand);
+        engine().session.command(ACTION_CURRENT, 0, 0, false);
         return 1;
     }
-    private static void layer(CommandContext<FabricClientCommandSource> ctx, String name, SoilLayer layer) {
+    private static int menu(CommandContext<FabricClientCommandSource> ctx) throws CommandSyntaxException {
+        engine().session.command(ACTION_HELP, 0, 0, false);
+        return 1;
+    }
+    public static void printCurrent(DirtyShoeEngine e) {
+        double effectiveMultiplier = e.currentMultiplier * e.soil.meanColor();
+        tell(tr("dirtyshoe.status.multiplier", pct(effectiveMultiplier), number(e.ground), pct(e.climate.wet), pct(e.climate.dry)));
+        line(tr("dirtyshoe.status.armor", tr(e.soil.armorCheck ? "dirtyshoe.status.enabled" : "dirtyshoe.status.disabled")));
+        layer(tr("dirtyshoe.layer.boots"), e.soil.boots); layer(tr("dirtyshoe.layer.leggings"), e.soil.leggings);
+        layer(tr("dirtyshoe.layer.outer"), e.soil.outer); layer(tr("dirtyshoe.layer.inner"), e.soil.inner);
+        manual(tr("effect.dirtyshoe.wet"), e.climate.wetCommand); manual(tr("effect.dirtyshoe.dry"), e.climate.dryCommand);
+    }
+    private static void layer(String name, SoilLayer layer) {
         if (layer == null || layer.count(i -> true) == 0) return;
-        line(ctx, "§a" + name + "：面积 §d" + pct(layer.coverage(i -> true)) + "§a，浓度 §d" + pct(layer.concentration()));
+        line(tr("dirtyshoe.status.layer", name, pct(layer.coverage(i -> true)), pct(layer.concentration())));
     }
-    private static void manual(CommandContext<FabricClientCommandSource> ctx, String name, Climate.Manual m) {
-        if (m.level != 0) line(ctx, "§7手动" + name + " " + m.level + "（" + (m.remaining < 0 ? "永久" : "剩余 " + (long) Math.ceil(m.remaining) + " 秒") + "）");
+    private static void manual(String name, Climate.Manual m) {
+        if (m.level != 0) {
+            String rem = m.remaining < 0 ? tr("dirtyshoe.duration.permanent") : tr("dirtyshoe.duration.remaining_seconds", (long) Math.ceil(m.remaining));
+            line(tr("dirtyshoe.status.manual", name, m.level, rem));
+        }
     }
-    private static int menu(CommandContext<FabricClientCommandSource> ctx) {
-        tell(ctx, "§a物理灰尘");
-        line(ctx, "§d/dirtyshoe current §7- 查看当前状态");
-        line(ctx, "§d/dirtyshoe armorcheck <enable|disable> §7- 开关护甲沾染");
-        line(ctx, "§d/dirtyshoe set coverage <0%~100%> §7- 设置污渍面积");
-        line(ctx, "§d/dirtyshoe set concentration <0%~100%> §7- 设置污渍浓度");
-        line(ctx, "§d/dirtyshoe effect <wet|dry> <0~255> <秒数|infinity> §7- 设置潮湿/干燥（0 清除）");
-        return 1;
+    public static void printHelp() {
+        tell(tr("dirtyshoe.menu.title"));
+        line("§d/dirtyshoe current §7- " + tr("dirtyshoe.menu.current"));
+        line("§d/dirtyshoe armorcheck <enable|disable> §7- " + tr("dirtyshoe.menu.armorcheck"));
+        line("§d/dirtyshoe set coverage <0%~100%> §7- " + tr("dirtyshoe.menu.coverage"));
+        line("§d/dirtyshoe set concentration <0%~100%> §7- " + tr("dirtyshoe.menu.concentration"));
+        line("§d/dirtyshoe effect <wet|dry> <0~255> " + tr("dirtyshoe.menu.effect_arg") + " §7- " + tr("dirtyshoe.menu.effect"));
     }
-    public static String number(double value) { return String.format(Locale.ROOT, "%.2f", value).replaceAll("0+$", "").replaceAll("\\.$", ""); }
-    public static String pct(double value) { return number(value * 100) + "%"; }
-    private static void tell(CommandContext<FabricClientCommandSource> ctx, String message) { line(ctx, "§6[DirtyShoe] " + message); }
-    private static void line(CommandContext<FabricClientCommandSource> ctx, String message) { ctx.getSource().sendFeedback(legacy(message)); }
+    public static String number(double value) { return SurfaceRules.number(value); }
+    public static String pct(double value) { return SurfaceRules.pct(value); }
+    private static void tell(String message) { line("§6[DirtyShoe] " + message); }
+    private static void line(String message) {
+        var mc = Minecraft.getInstance();
+        if (mc.player != null) mc.player.displayClientMessage(legacy(message), false);
+    }
     public static Component legacy(String text) {
         MutableComponent result = Component.empty(); Style style = Style.EMPTY; StringBuilder chunk = new StringBuilder();
         for (int i = 0; i < text.length(); i++) {

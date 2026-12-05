@@ -2,11 +2,14 @@ plugins {
     id 'gg.essential.loom' version '1.15.53'
 }
 
+version = '1.0.1'
+group = 'io.github.bingkkni.dirtyshoe'
+
 base { archivesName = 'DirtyShoe-forge-1.8.9' }
 
 // Keep Loom's development input and remapped distribution strictly separate.
-jar { archiveFileName = 'DirtyShoe-1.8.9-1.0-Forge-dev.jar' }
-remapJar { archiveFileName = 'DirtyShoe-1.8.9-1.0-Forge.jar' }
+jar { archiveFileName = "DirtyShoe-1.8.9-${project.version}-Forge-dev.jar" }
+remapJar { archiveFileName = "DirtyShoe-1.8.9-${project.version}-Forge.jar" }
 
 repositories {
     mavenCentral()

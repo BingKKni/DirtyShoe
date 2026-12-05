@@ -4,10 +4,12 @@ import com.google.gson.GsonBuilder;
 import com.google.gson.JsonObject;
 import com.google.gson.JsonParser;
 import io.github.bingkkni.dirtyshoe.core.SurfaceRules;
+import it.unimi.dsi.fastutil.objects.Reference2DoubleOpenHashMap;
 import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.core.registries.Registries;
 import net.minecraft.resources.ResourceLocation;
 import net.minecraft.tags.TagKey;
+import net.minecraft.world.level.block.Block;
 import net.minecraft.world.level.block.state.BlockState;
 import net.minecraftforge.fml.loading.FMLPaths;
 import java.io.IOException;
@@ -17,9 +19,19 @@ import java.nio.file.StandardCopyOption;
 import java.util.*;
 
 public final class GroundRules {
+    private static final TagKey<Block> TAG_TRANSPARENT = TagKey.create(Registries.BLOCK, new ResourceLocation("dirtyshoe", "transparent"));
+    private static final TagKey<Block> TAG_FORGE_GLASS = TagKey.create(Registries.BLOCK, new ResourceLocation("forge", "glass"));
+    private static final TagKey<Block> TAG_FORGE_GLASS_PANES = TagKey.create(Registries.BLOCK, new ResourceLocation("forge", "glass_panes"));
+    private static final TagKey<Block> TAG_C_GLASS_BLOCKS = TagKey.create(Registries.BLOCK, new ResourceLocation("c", "glass_blocks"));
+    private static final TagKey<Block> TAG_C_GLASS_PANES = TagKey.create(Registries.BLOCK, new ResourceLocation("c", "glass_panes"));
+    private static final TagKey<Block> TAG_SMOOTH = TagKey.create(Registries.BLOCK, new ResourceLocation("dirtyshoe", "smooth"));
+    private static final TagKey<Block> TAG_VERY_DIRTY = TagKey.create(Registries.BLOCK, new ResourceLocation("dirtyshoe", "very_dirty"));
+    private static final TagKey<Block> TAG_ROUGH = TagKey.create(Registries.BLOCK, new ResourceLocation("dirtyshoe", "rough"));
+
     public boolean armorCheck = true;
     public Map<String, Double> blocks = new LinkedHashMap<>();
     public Set<String> dirtyWaterBiomes = new LinkedHashSet<>(List.of("minecraft:swamp", "minecraft:mangrove_swamp"));
+    private transient Reference2DoubleOpenHashMap<Block> factorCache;
 
     public static GroundRules load() {
         var path = FMLPaths.CONFIGDIR.get().resolve("dirtyshoe.json");
@@ -39,6 +51,10 @@ public final class GroundRules {
         }
     }
 
+    public void clearCache() {
+        if (factorCache != null) factorCache.clear();
+    }
+
     public void saveArmorCheck(boolean enabled) throws IOException {
         var path = FMLPaths.CONFIGDIR.get().resolve("dirtyshoe.json");
         var gson = new GsonBuilder().setPrettyPrinting().create();
@@ -50,22 +66,43 @@ public final class GroundRules {
         var temp = Files.createTempFile(path.getParent(), "dirtyshoe-", ".tmp");
         try {
             Files.writeString(temp, gson.toJson(config));
-            try { Files.move(temp, path, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING); }
-            catch (AtomicMoveNotSupportedException ex) { Files.move(temp, path, StandardCopyOption.REPLACE_EXISTING); }
+            try {
+                Files.move(temp, path, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
+            } catch (AtomicMoveNotSupportedException ex) {
+                Files.move(temp, path, StandardCopyOption.REPLACE_EXISTING);
+            }
             armorCheck = enabled;
-        } finally { Files.deleteIfExists(temp); }
+        } finally {
+            Files.deleteIfExists(temp);
+        }
     }
 
     public double factor(BlockState state) {
-        String id = BuiltInRegistries.BLOCK.getKey(state.getBlock()).toString();
-        Double explicit = blocks.get(id);
-        if (explicit != null && Double.isFinite(explicit)) return SurfaceRules.clampFactor(explicit);
-        if (tag(state, "dirtyshoe:transparent") || tag(state, "forge:glass") || tag(state, "forge:glass_panes") || tag(state, "c:glass_blocks") || tag(state, "c:glass_panes")) return .02;
-        if (tag(state, "dirtyshoe:smooth")) return .5;
-        if (tag(state, "dirtyshoe:very_dirty")) return 1.6;
-        if (tag(state, "dirtyshoe:rough")) return 1.2;
-        return SurfaceRules.factorByBlockName(id);
+        Block block = state.getBlock();
+        Reference2DoubleOpenHashMap<Block> cache = factorCache;
+        if (cache == null) {
+            cache = new Reference2DoubleOpenHashMap<>();
+            cache.defaultReturnValue(Double.NaN);
+            factorCache = cache;
+        }
+        double cached = cache.getDouble(block);
+        if (!Double.isNaN(cached)) return cached;
+        double computed = computeFactor(state, block);
+        cache.put(block, computed);
+        return computed;
     }
 
-    private boolean tag(BlockState state, String id) { return state.is(TagKey.create(Registries.BLOCK, new ResourceLocation(id))); }
+    private double computeFactor(BlockState state, Block block) {
+        String id = BuiltInRegistries.BLOCK.getKey(block).toString();
+        Double explicit = blocks.get(id);
+        if (explicit != null && Double.isFinite(explicit)) return SurfaceRules.clampFactor(explicit);
+        if (state.is(TAG_TRANSPARENT) || state.is(TAG_FORGE_GLASS) || state.is(TAG_FORGE_GLASS_PANES)
+                || state.is(TAG_C_GLASS_BLOCKS) || state.is(TAG_C_GLASS_PANES)) {
+            return .02;
+        }
+        if (state.is(TAG_SMOOTH)) return .5;
+        if (state.is(TAG_VERY_DIRTY)) return 1.6;
+        if (state.is(TAG_ROUGH)) return 1.2;
+        return SurfaceRules.factorByBlockName(id);
+    }
 }

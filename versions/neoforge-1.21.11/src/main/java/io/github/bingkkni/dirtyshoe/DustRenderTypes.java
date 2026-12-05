@@ -9,7 +9,7 @@ import net.minecraft.client.renderer.rendertype.RenderType;
 import net.minecraft.resources.Identifier;
 
 final class DustRenderTypes {
-    private static final RenderPipeline PIPELINE = pipeline();
+    static final RenderPipeline PIPELINE = pipeline();
     private static RenderPipeline pipeline() {
         RenderPipeline base = RenderPipelines.ARMOR_TRANSLUCENT;
         var builder = RenderPipeline.builder().withLocation(Identifier.parse("dirtyshoe:pipeline/armor_dust"))
@@ -23,6 +23,15 @@ final class DustRenderTypes {
             .withDepthBias(base.getDepthBiasScaleFactor(), base.getDepthBiasConstant())
             .withVertexFormat(base.getVertexFormat(), base.getVertexFormatMode());
         base.getBlendFunction().ifPresentOrElse(builder::withBlend, builder::withoutBlend);
+        base.getShaderDefines().values().forEach((k, v) -> {
+            if (!"ALPHA_CUTOUT".equals(k)) {
+                try { builder.withShaderDefine(k, Integer.parseInt(v)); }
+                catch (NumberFormatException ex) {
+                    try { builder.withShaderDefine(k, Float.parseFloat(v)); }
+                    catch (NumberFormatException ignored) {}
+                }
+            }
+        });
         base.getShaderDefines().flags().forEach(builder::withShaderDefine);
         base.getSamplers().forEach(builder::withSampler);
         base.getUniforms().forEach(u -> {

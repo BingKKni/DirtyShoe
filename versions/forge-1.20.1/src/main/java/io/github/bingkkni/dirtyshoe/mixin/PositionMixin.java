@@ -15,7 +15,7 @@ public abstract class PositionMixin {
     private void dirtyshoe$respawn(ClientboundRespawnPacket packet, CallbackInfo ci) {
         Minecraft mc = Minecraft.getInstance();
         if (mc.isSameThread() && mc.player != null && mc.player.isDeadOrDying()) {
-            DirtyShoeClient.reset("respawn after death");
+            DirtyShoeClient.onRespawnAfterDeath();
         }
     }
 

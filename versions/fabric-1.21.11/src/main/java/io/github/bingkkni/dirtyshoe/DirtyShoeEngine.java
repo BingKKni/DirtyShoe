@@ -15,6 +15,7 @@ public final class DirtyShoeEngine implements AutoCloseable {
     public final java.util.Map<java.util.UUID, RemotePlayerState> remoteVisuals = new java.util.HashMap<>();
     public final DirtyShoeSession session = new DirtyShoeSession(this);
     public final GroundRules rules;
+    private final boolean[] cleanScratch = new boolean[LegPixel.COUNT];
     private Vec3 previous;
     private Object previousDimension;
     private boolean jumping, jumpDry;
@@ -24,11 +25,12 @@ public final class DirtyShoeEngine implements AutoCloseable {
     private int tick;
     public double ground = 1, dimension = 1, rain, currentMultiplier = 1;
     public boolean inWater, inLava;
-    public FluidContact contact = new FluidContact();
+    public FluidContact contact = FluidContact.EMPTY;
     public volatile boolean refreshTextures;
 
     public DirtyShoeEngine(GroundRules rules) {
         this.rules = rules;
+        rules.invalidateCache();
         soil.armorCheck = rules.armorCheck;
     }
     public void setArmorCheck(boolean enabled) {
@@ -46,6 +48,7 @@ public final class DirtyShoeEngine implements AutoCloseable {
     }
     public void jump() { jumping = true; jumpDistance = 0; jumpDry = !climate.moist(inWater, rain) && !inLava; }
     public void tick(Minecraft mc) {
+        if (refreshTextures) { textures.close(); refreshTextures = false; }
         var p = mc.player;
         if (p == null || mc.level == null || mc.isPaused()) return;
         if (previousDimension != mc.level.dimension()) {
@@ -54,8 +57,7 @@ public final class DirtyShoeEngine implements AutoCloseable {
         }
         equipment.tick(mc);
         if (!session.beforeTick(mc)) { session.afterTick(mc); return; }
-        if (refreshTextures) { textures.close(); refreshTextures = false; }
-        textures.prepare(soil, equipment);
+        textures.prepare(soil, equipment, false);
         soil.leftOuter = p.isModelPartShown(PlayerModelPart.LEFT_PANTS_LEG);
         soil.rightOuter = p.isModelPartShown(PlayerModelPart.RIGHT_PANTS_LEG);
         Vec3 now = p.position();
@@ -76,7 +78,7 @@ public final class DirtyShoeEngine implements AutoCloseable {
         double locomotion = p.isSprinting() ? 1.05 : 1;
         double cleanFactor = inWater && !contact.hasDirty ? .5 : 1;
         double multiplier = climate.ordinaryMultiplier(ground) * cleanFactor * locomotion;
-        currentMultiplier = multiplier * soil.meanColor(i -> true);
+        currentMultiplier = multiplier;
         if (canMove) {
             if (jumping) {
                 jumpDistance += horizontal;
@@ -93,11 +95,11 @@ public final class DirtyShoeEngine implements AutoCloseable {
             wash.observe(soil.layers(), contact.lava);
             if (!p.isSpectator()) wash.wash(soil.layers(), contact.lava, distance, .30);
         } else if (contact.hasWater) {
-            boolean[] clean = new boolean[LegPixel.COUNT]; boolean any = false;
-            for (int i = 0; i < clean.length; i++) { clean[i] = contact.water[i] && !contact.dirty[i]; any |= clean[i]; }
+            boolean any = false;
+            for (int i = 0; i < cleanScratch.length; i++) { cleanScratch[i] = contact.water[i] && !contact.dirty[i]; any |= cleanScratch[i]; }
             if (any) {
-                beginWash(1); wash.observe(soil.layers(), clean);
-                if (!p.isSpectator() && horizontal > .0001) wash.wash(soil.layers(), clean, p.isSwimming() ? distance : horizontal, p.isSwimming() ? .01 : .05);
+                beginWash(1); wash.observe(soil.layers(), cleanScratch);
+                if (!p.isSpectator() && horizontal > .0001) wash.wash(soil.layers(), cleanScratch, p.isSwimming() ? distance : horizontal, p.isSwimming() ? .01 : .05);
             } else { wash = null; washKind = 0; }
         } else { wash = null; washKind = 0; }
         if (contact.hasSnow) {
@@ -118,7 +120,7 @@ public final class DirtyShoeEngine implements AutoCloseable {
                 soil.stain(contact.dirty, (p.isSwimming() ? .006 : .004) * walked / .5 * modifier, .8, contact.waterColor);
             }
         }
-        if (++tick % 2 == 0) textures.prepare(soil, equipment);
+        if ((++tick & 1) == 0 || !textures.hasLocalSkin()) textures.rebuildLocalSkin(soil);
         session.afterTick(mc);
     }
     private void beginWash(int kind) {

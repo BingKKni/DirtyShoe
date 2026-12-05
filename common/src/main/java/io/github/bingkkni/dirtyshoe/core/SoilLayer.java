@@ -9,16 +9,22 @@ public final class SoilLayer {
     public final int[] tint = new int[LegPixel.COUNT];
     public final int[] original = new int[LegPixel.COUNT];
     private final byte[] hits = new byte[LegPixel.COUNT];
+    private int dirtyCount;
     public long version;
 
     public SoilLayer() { Arrays.fill(original, 0xffb6a58d); Arrays.fill(tint, 0x171719); }
     public int hits(int i) { return i >= 0 && i < hits.length ? hits[i] & 255 : 0; }
+    public int dirtyCount() { return dirtyCount; }
     public void restorePixel(int i, float d, float l, int rgb, int h) {
         if (i < 0 || i >= depth.length) return;
+        boolean wasDirty = dirty(i);
         depth[i] = clamp(d);
         loose[i] = Math.min(depth[i], clamp(l));
         tint[i] = rgb & 0xffffff;
         hits[i] = (byte) Math.max(0, Math.min(255, h));
+        boolean nowDirty = dirty(i);
+        if (!wasDirty && nowDirty) dirtyCount++;
+        else if (wasDirty && !nowDirty) dirtyCount--;
         version++;
     }
     private static float clamp(float value) { return Float.isNaN(value) ? 0 : Math.max(0, Math.min(1, value)); }
@@ -27,11 +33,43 @@ public final class SoilLayer {
         System.arraycopy(other.loose, 0, loose, 0, loose.length);
         System.arraycopy(other.tint, 0, tint, 0, tint.length);
         System.arraycopy(other.hits, 0, hits, 0, hits.length);
+        dirtyCount = other.dirtyCount;
         version++;
     }
-    public boolean isEmpty() {
-        for (int i = 0; i < depth.length; i++) if (dirty(i)) return false;
+    /** Updates visual pixels in-place; bumps version only if any dirty state, depth, or tint actually changed. */
+    public boolean copyVisualIfChanged(SoilLayer incoming) {
+        if (incoming == null) {
+            if (dirtyCount == 0) return false;
+            clear();
+            return true;
+        }
+        boolean changed = dirtyCount != incoming.dirtyCount;
+        if (!changed) {
+            for (int i = 0; i < depth.length; i++) {
+                boolean d1 = dirty(i), d2 = incoming.dirty(i);
+                if (d1 != d2 || (d2 && (depth[i] != incoming.depth[i] || tint[i] != incoming.tint[i]))) {
+                    changed = true;
+                    break;
+                }
+            }
+        }
+        if (!changed) return false;
+        System.arraycopy(incoming.depth, 0, depth, 0, depth.length);
+        Arrays.fill(loose, 0);
+        System.arraycopy(incoming.tint, 0, tint, 0, tint.length);
+        Arrays.fill(hits, (byte) 0);
+        dirtyCount = incoming.dirtyCount;
+        for (int i = 0; i < depth.length; i++) {
+            if (dirty(i) && !exists(i)) original[i] = 0xffb6a58d;
+        }
+        version++;
         return true;
+    }
+    public boolean isEmpty() { return dirtyCount == 0; }
+    public boolean hasVisibleSoil() {
+        if (dirtyCount == 0) return false;
+        for (int i = 0; i < depth.length; i++) if (exists(i) && dirty(i)) return true;
+        return false;
     }
     /** Remote skin AND armor texels must remain renderable even before texture sampling. */
     public void applyVisualPixel(int i, float d, int rgb) {
@@ -47,6 +85,7 @@ public final class SoilLayer {
         return total == 0 ? 0 : (double) dirty / total;
     }
     public double concentration() {
+        if (dirtyCount == 0) return 0;
         double sum = 0; int n = 0;
         for (int i = 0; i < depth.length; i++) if (exists(i) && dirty(i)) { sum += depth[i]; n++; }
         return n == 0 ? 0 : sum / n;
@@ -64,10 +103,12 @@ public final class SoilLayer {
         float before = depth[i];
         float after = Math.min(.95f, before + increment);
         if (after <= before) return;
+        boolean wasDirty = dirty(i);
         float f = (after - before) / after;
         tint[i] = mix(tint[i], color, f);
         depth[i] = after;
         if (floating) loose[i] += (after - before) * .3f;
+        if (!wasDirty && dirty(i)) dirtyCount++;
         version++;
     }
     /** Remove deposited material while preserving its loose/adhered proportion. */
@@ -76,25 +117,36 @@ public final class SoilLayer {
         if (amount <= 0 || !dirty(i)) return 0;
         if (amount >= before - 1e-7) { clear(i); return before; }
         depth[i] = (float) (before - amount);
+        if (!dirty(i)) { clear(i); return before; }
         loose[i] *= depth[i] / before;
         hits[i] = (byte) (depth[i] < .3 ? 1 : depth[i] < .5 ? 2 : depth[i] < .7 ? 3 : 4);
         version++;
         return before - depth[i];
     }
-    public void clear(int i) { depth[i] = 0; loose[i] = 0; hits[i] = 0; version++; }
-    public void clear() { Arrays.fill(depth, 0); Arrays.fill(loose, 0); Arrays.fill(hits, (byte) 0); version++; }
+    public void clear(int i) {
+        if (dirty(i)) dirtyCount--;
+        depth[i] = 0; loose[i] = 0; hits[i] = 0; version++;
+    }
+    public void clear() {
+        Arrays.fill(depth, 0); Arrays.fill(loose, 0); Arrays.fill(hits, (byte) 0);
+        dirtyCount = 0; version++;
+    }
     public void shake() {
+        if (dirtyCount == 0) return;
         for (int i = 0; i < depth.length; i++) if (loose[i] > 0) {
+            boolean wasDirty = dirty(i);
             float loss = loose[i] * .005f;
-            loose[i] -= loss; depth[i] -= loss; version++;
+            loose[i] -= loss; depth[i] -= loss;
+            if (wasDirty && !dirty(i)) dirtyCount--;
+            version++;
         }
     }
     public void setDepth(float value) {
         for (int i = 0; i < depth.length; i++) if (dirty(i)) {
+            if (value <= 0.00001f) { clear(i); continue; }
             depth[i] = value;
             loose[i] = Math.min(loose[i], value * .3f);
             hits[i] = (byte) (value < .3 ? 1 : value < .5 ? 2 : value < .7 ? 3 : 4);
-            if (value == 0) clear(i);
         }
         version++;
     }

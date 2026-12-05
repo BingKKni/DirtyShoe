@@ -3,6 +3,7 @@ package io.github.bingkkni.dirtyshoe;
 import io.netty.channel.ChannelHandler;
 import io.netty.channel.ChannelHandlerContext;
 import io.netty.channel.ChannelInboundHandlerAdapter;
+import java.io.File;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.renderer.entity.RenderPlayer;
 import net.minecraft.client.resources.IReloadableResourceManager;
@@ -12,6 +13,7 @@ import net.minecraft.network.NetworkManager;
 import net.minecraft.network.play.server.SPacketPlayerPosLook;
 import net.minecraft.network.play.server.SPacketRespawn;
 import net.minecraftforge.client.ClientCommandHandler;
+import net.minecraftforge.client.event.GuiContainerEvent;
 import net.minecraftforge.client.event.GuiScreenEvent;
 import net.minecraftforge.client.event.RenderGameOverlayEvent;
 import net.minecraftforge.client.event.RenderPlayerEvent;
@@ -25,14 +27,15 @@ import net.minecraftforge.fml.common.gameevent.TickEvent;
 import net.minecraftforge.fml.common.network.FMLNetworkEvent;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
-import java.io.File;
+import org.lwjgl.input.Mouse;
 
 public final class DirtyShoeClient {
     public static final Logger LOG = LogManager.getLogger("DirtyShoe");
-    private static DirtyShoeEngine engine;
+    private static volatile DirtyShoeEngine engine;
     private static GroundRules rules;
     private static File configDir;
     private static NetworkManager sessionConnection;
+    private static boolean shutdownHookRegistered;
 
     public static DirtyShoeEngine engine() { return engine; }
     public static File configDir() { return configDir; }
@@ -70,6 +73,19 @@ public final class DirtyShoeClient {
         MinecraftForge.EVENT_BUS.register(this);
         DirtyShoeNetwork.clientReceiver = bytes -> Minecraft.getMinecraft().addScheduledTask(() -> onPayload(bytes));
         ClientCommandHandler.instance.registerCommand(new DirtyCommands());
+        if (!shutdownHookRegistered) {
+            shutdownHookRegistered = true;
+            Runtime.getRuntime().addShutdownHook(new Thread(new Runnable() {
+                @Override
+                public void run() {
+                    DirtyShoeEngine current = engine;
+                    if (current != null) {
+                        try { current.session.saveLocal(); }
+                        catch (Throwable ignored) {}
+                    }
+                }
+            }, "DirtyShoe-ShutdownSave"));
+        }
         if (Minecraft.getMinecraft().getResourceManager() instanceof IReloadableResourceManager) {
             ((IReloadableResourceManager) Minecraft.getMinecraft().getResourceManager()).registerReloadListener(new IResourceManagerReloadListener() {
                 @Override public void onResourceManagerReload(IResourceManager resourceManager) {
@@ -83,7 +99,7 @@ public final class DirtyShoeClient {
         for (RenderPlayer renderer : Minecraft.getMinecraft().getRenderManager().getSkinMap().values()) {
             renderer.addLayer(new DirtyTextures.ArmorLayer(renderer));
         }
-        LOG.info("物理灰尘 / DirtyShoe 1.0.0 initialized for Forge 1.12.2");
+        LOG.info("物理灰尘 / DirtyShoe 1.0.1 initialized for Forge 1.12.2");
     }
 
     @SubscribeEvent
@@ -130,8 +146,18 @@ public final class DirtyShoeClient {
         engine.tick(client);
     }
 
-    @SubscribeEvent public void beforeMouse(GuiScreenEvent.MouseInputEvent.Pre event) { if (engine != null) engine.session.flush(); }
-    @SubscribeEvent public void afterMouse(GuiScreenEvent.MouseInputEvent.Post event) { if (engine != null) engine.session.equipmentChanged(); }
+    @SubscribeEvent
+    public void beforeMouse(GuiScreenEvent.MouseInputEvent.Pre event) {
+        if (engine == null || (Mouse.getEventButton() < 0 && Mouse.getEventDWheel() == 0)) return;
+        engine.session.flush();
+    }
+
+    @SubscribeEvent
+    public void afterMouse(GuiScreenEvent.MouseInputEvent.Post event) {
+        if (engine == null || (Mouse.getEventButton() < 0 && Mouse.getEventDWheel() == 0)) return;
+        engine.session.equipmentChanged();
+    }
+
     @SubscribeEvent public void beforeKey(GuiScreenEvent.KeyboardInputEvent.Pre event) { if (engine != null) engine.session.flush(); }
     @SubscribeEvent public void afterKey(GuiScreenEvent.KeyboardInputEvent.Post event) { if (engine != null) engine.session.equipmentChanged(); }
     @SubscribeEvent public void key(net.minecraftforge.fml.common.gameevent.InputEvent.KeyInputEvent event) { if (engine != null) engine.session.flush(); }
@@ -163,9 +189,23 @@ public final class DirtyShoeClient {
     }
 
     @SubscribeEvent
-    public void onDrawScreen(GuiScreenEvent.DrawScreenEvent.Post event) {
+    public void onInitGui(GuiScreenEvent.InitGuiEvent.Post event) {
         if (engine != null) {
-            LocalEffects.renderInventory(event.getGui());
+            LocalEffects.onInitGui(event.getGui(), event.getButtonList());
+        }
+    }
+
+    @SubscribeEvent
+    public void onActionPerformed(GuiScreenEvent.ActionPerformedEvent.Post event) {
+        if (engine != null && event.getButton() != null && event.getButton().id == 10) {
+            LocalEffects.onInitGui(event.getGui(), event.getButtonList());
+        }
+    }
+
+    @SubscribeEvent
+    public void onDrawContainerForeground(GuiContainerEvent.DrawForeground event) {
+        if (engine != null) {
+            LocalEffects.renderInventory(event.getGuiContainer());
         }
     }
 

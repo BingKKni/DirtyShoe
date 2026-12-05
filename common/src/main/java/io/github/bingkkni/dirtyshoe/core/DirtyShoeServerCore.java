@@ -12,6 +12,10 @@ public final class DirtyShoeServerCore {
         void disconnectPlayer(UUID player, String reason);
         boolean isMultiplayer();
         boolean hasOpPermission(UUID player);
+        default boolean hasPermission(UUID player, DirtyPermission permission) {
+            return hasOpPermission(player) || (permission != null && permission.defaultAllowInMultiplayer);
+        }
+        default boolean canSend(UUID player) { return true; }
         boolean isRealPlayer(UUID player);
         Collection<UUID> getOnlinePlayers();
         String getDimensionKey(UUID player);
@@ -21,13 +25,28 @@ public final class DirtyShoeServerCore {
         void logWarn(String message, Throwable error);
     }
     public static final String REQUIRED_MOD_REASON = "This server requires DirtyShoe mod (protocol v1). / 此服务器需要安装对应版本的 DirtyShoe（物理灰尘）模组才能加入。";
-    private static final String DENIED = "§c需要管理员权限（OP 等级 2）才能使用此指令。";
+    public static final String DENIED = "§c需要管理员权限（OP 等级 2）才能使用此指令。";
     private static final class Session {
         int pending = 100; boolean authenticated, dead;
         long revision;
         String bootsId, leggingsId;
         final Set<String> hydratedArmorIds = new HashSet<String>();
         final Map<UUID, Long> seen = new HashMap<UUID, Long>();
+        long cachedVisualRevision = -1;
+        byte[] cachedVisualBytes;
+    }
+    private static final class PlayerSnapshot {
+        final String dimension;
+        final double x, y, z;
+        final boolean validPos;
+        PlayerSnapshot(String dimension, double[] pos) {
+            this.dimension = dimension;
+            if (pos != null && pos.length >= 3) {
+                this.x = pos[0]; this.y = pos[1]; this.z = pos[2]; this.validPos = true;
+            } else {
+                this.x = 0; this.y = 0; this.z = 0; this.validPos = false;
+            }
+        }
     }
     private final ServerBridge bridge;
     private final WorldDirtyStorage storage;
@@ -48,17 +67,39 @@ public final class DirtyShoeServerCore {
         if (uuid == null || !bridge.isRealPlayer(uuid)) return;
         if (sessions.containsKey(uuid)) onPlayerLeave(uuid);
         sessions.put(uuid, new Session());
-        send(uuid, new ServerHello(PROTOCOL_VERSION, bridge.isMultiplayer(), canAdmin(uuid)));
+        if (bridge.canSend(uuid)) {
+            send(uuid, new ServerHello(PROTOCOL_VERSION, bridge.isMultiplayer(), canAdmin(uuid)));
+        }
     }
-    private boolean canAdmin(UUID uuid) { return !bridge.isMultiplayer() || bridge.hasOpPermission(uuid); }
+    private boolean canUse(UUID uuid, DirtyPermission permission) {
+        if (permission == null) return false;
+        if (!bridge.isMultiplayer() || bridge.hasOpPermission(uuid)) return true;
+        return bridge.hasPermission(uuid, permission);
+    }
+    private boolean canAdmin(UUID uuid) {
+        return canUse(uuid, DirtyPermission.SET) && canUse(uuid, DirtyPermission.EFFECT) && canUse(uuid, DirtyPermission.ARMOR_CHECK);
+    }
     private boolean send(UUID uuid, Message message) {
-        try { bridge.sendToPlayer(uuid, DirtyShoeProtocol.encode(message)); return true; }
+        try { return sendRaw(uuid, DirtyShoeProtocol.encode(message)); }
         catch (IOException | RuntimeException ex) { bridge.logWarn("Cannot send DirtyShoe message to " + uuid, ex); return false; }
+    }
+    private boolean sendRaw(UUID uuid, byte[] encoded) {
+        try { bridge.sendToPlayer(uuid, encoded); return true; }
+        catch (RuntimeException ex) { bridge.logWarn("Cannot send DirtyShoe message to " + uuid, ex); return false; }
     }
     public void onPayload(UUID uuid, byte[] payload) {
         if (uuid == null || !bridge.isRealPlayer(uuid) || !sessions.containsKey(uuid)) return;
         try { onMessage(uuid, DirtyShoeProtocol.decode(payload)); }
         catch (IOException | RuntimeException ex) { bridge.logWarn("Invalid DirtyShoe packet from " + uuid, ex); }
+    }
+    /** Accepts a final closing SyncSelf from an integrated-server local player whose Netty channel just closed. */
+    public void onFinalPlayerSync(UUID uuid, byte[] payload) {
+        Session s = uuid == null ? null : sessions.get(uuid);
+        if (s == null || !s.authenticated) return;
+        try {
+            Message msg = DirtyShoeProtocol.decode(payload);
+            if (msg instanceof SyncSelf) applySyncSelf(uuid, s, (SyncSelf) msg, false);
+        } catch (IOException | RuntimeException ex) { bridge.logWarn("Invalid final DirtyShoe packet from " + uuid, ex); }
     }
     public void onMessage(UUID uuid, Message message) {
         Session s = sessions.get(uuid);
@@ -79,18 +120,12 @@ public final class DirtyShoeServerCore {
             bridge.logInfo("DirtyShoe handshake complete: " + uuid);
             reconcileVisuals();
         } else if (s.authenticated && message instanceof SyncSelf) {
-            SyncSelf sync = (SyncSelf) message;
-            // Round-trip detaches caller-owned mutable pixel arrays and validates scalar data.
-            try { players.put(uuid, decodePlayerData(encodePlayerData(sync.playerData))); }
-            catch (IOException ex) { bridge.logWarn("Invalid player state from " + uuid, ex); return; }
-            dirtyPlayers.add(uuid); s.dead = false; s.revision = ++version; updateEquipment(uuid, s);
-            acceptArmor(uuid, s, s.bootsId, sync.bootsId, sync.boots);
-            acceptArmor(uuid, s, s.leggingsId, sync.leggingsId, sync.leggings);
-            reconcileVisuals();
+            applySyncSelf(uuid, s, (SyncSelf) message, true);
         } else if (s.authenticated && message instanceof CommandAction) {
             CommandAction a = (CommandAction) message;
-            boolean known = a.actionType >= ACTION_SET_COVERAGE && a.actionType <= ACTION_ARMOR_CHECK;
-            boolean allowed = known && (a.actionType == ACTION_ARMOR_CHECK || canAdmin(uuid));
+            DirtyPermission perm = DirtyPermission.forAction(a.actionType);
+            boolean known = perm != null;
+            boolean allowed = known && canUse(uuid, perm);
             if (allowed && a.actionType == ACTION_ARMOR_CHECK) {
                 PlayerPersistenceData p = players.get(uuid);
                 players.put(uuid, new PlayerPersistenceData(p.inner, p.outer, p.climate, a.boolValue, p.contacts, p.dustBudget, p.stain0, p.stain1));
@@ -98,8 +133,16 @@ public final class DirtyShoeServerCore {
             }
             send(uuid, new CommandResult(allowed, a.actionType, a.doubleValue, a.intValue, a.boolValue,
                 allowed ? "" : known ? DENIED : "Unknown DirtyShoe action"));
-            reconcileVisuals();
+            if (allowed && a.actionType == ACTION_ARMOR_CHECK) reconcileVisuals();
         }
+    }
+    private void applySyncSelf(UUID uuid, Session s, SyncSelf sync, boolean broadcast) {
+        try { players.put(uuid, PlayerPersistenceData.copyAndValidate(sync.playerData)); }
+        catch (IOException ex) { bridge.logWarn("Invalid player state from " + uuid, ex); return; }
+        dirtyPlayers.add(uuid); s.dead = false; s.revision = ++version; updateEquipment(uuid, s);
+        acceptArmor(uuid, s, s.bootsId, sync.bootsId, sync.boots);
+        acceptArmor(uuid, s, s.leggingsId, sync.leggingsId, sync.leggings);
+        if (broadcast) reconcileVisuals();
     }
     private void restoreSelf(UUID uuid, Session s) {
         updateEquipment(uuid, s);
@@ -156,37 +199,66 @@ public final class DirtyShoeServerCore {
         reconcileVisuals();
         if (ticks % 600 == 0) saveDirty();
     }
-    private boolean nearby(UUID a, UUID b) {
-        String dimension = bridge.getDimensionKey(a);
-        if (dimension == null || !dimension.equals(bridge.getDimensionKey(b))) return false;
-        double[] p = bridge.getPlayerPos(a), q = bridge.getPlayerPos(b);
-        if (p == null || q == null || p.length < 3 || q.length < 3) return false;
-        double dx = p[0]-q[0], dy = p[1]-q[1], dz = p[2]-q[2];
-        return dx*dx + dy*dy + dz*dz <= 96*96;
+    private static boolean nearby(PlayerSnapshot a, PlayerSnapshot b) {
+        if (a == null || b == null || !a.validPos || !b.validPos || a.dimension == null || !a.dimension.equals(b.dimension)) return false;
+        double dx = a.x - b.x, dy = a.y - b.y, dz = a.z - b.z;
+        return dx * dx + dy * dy + dz * dz <= 96 * 96;
     }
-    private RemoteVisual visual(UUID uuid, Session s) {
+    private byte[] encodedVisual(UUID uuid, Session s) throws IOException {
+        if (s.cachedVisualBytes != null && s.cachedVisualRevision == s.revision) return s.cachedVisualBytes;
         PlayerPersistenceData p = players.get(uuid);
-        return new RemoteVisual(uuid, p.armorCheck, p.inner, p.outer,
+        RemoteVisual v = new RemoteVisual(uuid, p.armorCheck, p.inner, p.outer,
             s.bootsId, s.bootsId == null ? null : armorSoil.get(s.bootsId),
             s.leggingsId, s.leggingsId == null ? null : armorSoil.get(s.leggingsId));
+        byte[] bytes = DirtyShoeProtocol.encode(v);
+        s.cachedVisualRevision = s.revision;
+        s.cachedVisualBytes = bytes;
+        return bytes;
     }
     private void reconcileVisuals() {
+        int authCount = 0;
+        for (Session s : sessions.values()) if (s.authenticated) authCount++;
+        if (authCount <= 1) {
+            if (authCount == 1) {
+                for (Map.Entry<UUID, Session> viewer : sessions.entrySet()) {
+                    if (!viewer.getValue().authenticated || viewer.getValue().seen.isEmpty()) continue;
+                    Map<UUID, Long> seen = viewer.getValue().seen;
+                    for (UUID old : new ArrayList<UUID>(seen.keySet())) {
+                        if (send(viewer.getKey(), new RemoteClear(old))) seen.remove(old);
+                    }
+                }
+            }
+            return;
+        }
+        Map<UUID, PlayerSnapshot> snapshots = new HashMap<UUID, PlayerSnapshot>(authCount * 2);
+        for (Map.Entry<UUID, Session> e : sessions.entrySet()) {
+            if (e.getValue().authenticated) {
+                snapshots.put(e.getKey(), new PlayerSnapshot(bridge.getDimensionKey(e.getKey()), bridge.getPlayerPos(e.getKey())));
+            }
+        }
         for (Map.Entry<UUID, Session> viewer : sessions.entrySet()) {
             if (!viewer.getValue().authenticated) continue;
+            PlayerSnapshot viewerSnap = snapshots.get(viewer.getKey());
             Map<UUID, Long> seen = viewer.getValue().seen;
-            for (UUID old : new ArrayList<UUID>(seen.keySet())) {
-                Session target = sessions.get(old);
-                if (target == null || !target.authenticated || target.dead || !nearby(viewer.getKey(), old)) {
-                    if (send(viewer.getKey(), new RemoteClear(old))) seen.remove(old);
+            if (!seen.isEmpty()) {
+                for (UUID old : new ArrayList<UUID>(seen.keySet())) {
+                    Session target = sessions.get(old);
+                    if (target == null || !target.authenticated || target.dead || !nearby(viewerSnap, snapshots.get(old))) {
+                        if (send(viewer.getKey(), new RemoteClear(old))) seen.remove(old);
+                    }
                 }
             }
             for (Map.Entry<UUID, Session> target : sessions.entrySet()) {
                 if (viewer.getKey().equals(target.getKey()) || !target.getValue().authenticated || target.getValue().dead
-                        || !nearby(viewer.getKey(), target.getKey())) continue;
+                        || !nearby(viewerSnap, snapshots.get(target.getKey()))) continue;
                 Long sent = seen.get(target.getKey());
                 if (sent == null || sent.longValue() != target.getValue().revision) {
-                    if (send(viewer.getKey(), visual(target.getKey(), target.getValue())))
-                        seen.put(target.getKey(), target.getValue().revision);
+                    try {
+                        if (sendRaw(viewer.getKey(), encodedVisual(target.getKey(), target.getValue())))
+                            seen.put(target.getKey(), target.getValue().revision);
+                    } catch (IOException ex) {
+                        bridge.logWarn("Cannot encode RemoteVisual for " + target.getKey(), ex);
+                    }
                 }
             }
         }
@@ -197,11 +269,24 @@ public final class DirtyShoeServerCore {
         players.put(uuid, new PlayerPersistenceData(new SoilLayer(), new SoilLayer(), new Climate().snapshot(), old.armorCheck, 0, 0, 0, 0));
         s.dead = true; s.revision = ++version; dirtyPlayers.add(uuid); reconcileVisuals();
     }
+    public void onPlayerRespawn(UUID uuid) {
+        Session s = sessions.get(uuid);
+        if (s == null || !s.authenticated || !bridge.isRealPlayer(uuid)) return;
+        s.dead = false; s.revision = ++version;
+        restoreSelf(uuid, s);
+        reconcileVisuals();
+    }
     public void onDimensionChanged(UUID uuid) {
         Session s = sessions.get(uuid); if (s != null) { s.revision = ++version; reconcileVisuals(); }
     }
     public void onPlayerLeave(UUID uuid) {
-        sessions.remove(uuid); reconcileVisuals(); saveAll();
+        sessions.remove(uuid);
+        reconcileVisuals();
+        if (dirtyPlayers.contains(uuid)) {
+            PlayerPersistenceData p = players.get(uuid);
+            if (p != null && storage.savePlayer(uuid, p)) dirtyPlayers.remove(uuid);
+        }
+        if (armorDirty && storage.saveArmor(armorSoil)) armorDirty = false;
         // Retain a failed write for the next autosave rather than losing data on logout.
         if (!dirtyPlayers.contains(uuid)) players.remove(uuid);
     }

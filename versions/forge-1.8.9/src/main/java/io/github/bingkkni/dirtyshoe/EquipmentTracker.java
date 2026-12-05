@@ -19,21 +19,46 @@ public final class EquipmentTracker {
     private final Set<String> hydrated = new HashSet<String>();
     private boolean synced;
     private Piece boots, leggings;
-    public void serverMode() { synced = true; memory.clearAll(); boots = leggings = null; }
+    private PluginArmorMemory.Piece lastLocalBoots, lastLocalLeggings;
+
+    public void serverMode() {
+        synced = true;
+        memory.clearAll();
+        boots = leggings = null;
+        lastLocalBoots = lastLocalLeggings = null;
+    }
+
+    public void refreshSynced() {
+        if (!synced) return;
+        // Re-equipping an ID may inherit changes made by another wearer in the meantime.
+        if (boots != null && !Objects.equals(boots.id(), ArmorIdentity.id(ClientPlatform.boots()))) hydrated.remove(boots.id());
+        if (leggings != null && !Objects.equals(leggings.id(), ArmorIdentity.id(ClientPlatform.leggings()))) hydrated.remove(leggings.id());
+        boots = serverPiece(ClientPlatform.boots());
+        leggings = serverPiece(ClientPlatform.leggings());
+        if (serverPieces.size() > 256) {
+            Set<String> keep = new HashSet<String>();
+            if (boots != null) keep.add(boots.id());
+            if (leggings != null) keep.add(leggings.id());
+            serverPieces.keySet().retainAll(keep);
+            hydrated.retainAll(keep);
+        }
+    }
+
     public void tick(Minecraft mc) {
         if (synced) {
-            // Re-equipping an ID may inherit changes made by another wearer in the meantime.
-            if (boots != null && !Objects.equals(boots.id(), ArmorIdentity.id(ClientPlatform.boots()))) hydrated.remove(boots.id());
-            if (leggings != null && !Objects.equals(leggings.id(), ArmorIdentity.id(ClientPlatform.leggings()))) hydrated.remove(leggings.id());
-            boots = serverPiece(ClientPlatform.boots()); leggings = serverPiece(ClientPlatform.leggings());
-            if (serverPieces.size() > 256) {
-                Set<String> keep = new HashSet<String>();
-                if (boots != null) keep.add(boots.id()); if (leggings != null) keep.add(leggings.id());
-                serverPieces.keySet().retainAll(keep); hydrated.retainAll(keep);
-            }
+            refreshSynced();
         } else {
             ClientPlatform.tickMemory(memory);
-            boots = local(memory.equippedBoots()); leggings = local(memory.equippedLeggings());
+            PluginArmorMemory.Piece mb = memory.equippedBoots();
+            if (mb != lastLocalBoots) {
+                lastLocalBoots = mb;
+                boots = local(mb);
+            }
+            PluginArmorMemory.Piece ml = memory.equippedLeggings();
+            if (ml != lastLocalLeggings) {
+                lastLocalLeggings = ml;
+                leggings = local(ml);
+            }
         }
     }
     private static Piece local(PluginArmorMemory.Piece p) { return p == null ? null : new Piece("local/" + System.identityHashCode(p), p.soil); }

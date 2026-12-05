@@ -4,6 +4,7 @@ import java.io.*;
 import java.util.*;
 import java.util.zip.Deflater;
 import java.util.zip.DeflaterOutputStream;
+import java.util.zip.Inflater;
 import java.util.zip.InflaterInputStream;
 
 /** Versioned, bounded binary storage. Texture originals are intentionally never persisted. */
@@ -13,6 +14,12 @@ public final class DirtyShoeCodec {
     public static final int MAX_ENCODED_BYTES = MAX_DECOMPRESSED_BYTES + 65536;
     // Sparse layers still allocate fixed-size texel arrays; bound decoded heap use as well as wire size.
     public static final int MAX_ARMOR_ENTRIES = 4096;
+    private static final ThreadLocal<Deflater> DEFLATER = new ThreadLocal<Deflater>() {
+        @Override protected Deflater initialValue() { return new Deflater(Deflater.BEST_SPEED); }
+    };
+    private static final ThreadLocal<Inflater> INFLATER = new ThreadLocal<Inflater>() {
+        @Override protected Inflater initialValue() { return new Inflater(); }
+    };
     private DirtyShoeCodec() {}
 
     public static final class PlayerPersistenceData {
@@ -31,6 +38,33 @@ public final class DirtyShoeCodec {
                 state.armorCheck, state.contacts(), state.dustBudget(), state.stainBudget(0), state.stainBudget(1));
         }
         public static PlayerPersistenceData empty() { return capture(new SoilState(0), new Climate()); }
+        /** Detaches caller-owned mutable pixel arrays and validates finite scalars without zlib round-tripping. */
+        public static PlayerPersistenceData copyAndValidate(PlayerPersistenceData p) throws IOException {
+            if (p == null || p.inner == null || p.outer == null || p.climate == null) throw new IOException("Null player data");
+            Climate.Snapshot s = p.climate;
+            requireFinite(s.waterAge); requireFinite(s.rainBonus); requireFinite(s.snowBonus);
+            requireFinite(s.lavaProtection); requireFinite(s.interval); requireFinite(s.activity);
+            requireFinite(s.automaticWet); requireFinite(s.automaticDry); requireFinite(s.wet); requireFinite(s.dry);
+            requireFinite(s.wetManualRemaining); requireFinite(s.dryManualRemaining);
+            requireFinite(p.dustBudget); requireFinite(p.stain0); requireFinite(p.stain1);
+            return new PlayerPersistenceData(sanitizeLayer(p.inner), sanitizeLayer(p.outer), s,
+                p.armorCheck, p.contacts, p.dustBudget, p.stain0, p.stain1);
+        }
+        private static void requireFinite(double v) throws IOException {
+            if (!Double.isFinite(v)) throw new IOException("Non-finite scalar");
+        }
+        private static SoilLayer sanitizeLayer(SoilLayer src) {
+            SoilLayer out = new SoilLayer();
+            if (src.isEmpty()) return out;
+            for (int i = 0; i < LegPixel.COUNT; i++) {
+                if (src.dirty(i)) {
+                    float d = Math.max(1, quantize(src.depth[i], 65535)) / 65535f;
+                    float l = quantize(src.loose[i], 65535) / 65535f;
+                    out.restorePixel(i, d, l, src.tint[i], src.hits(i));
+                }
+            }
+            return out;
+        }
         public void applyTo(SoilState state, Climate targetClimate) {
             state.inner.copyFrom(inner); state.outer.copyFrom(outer); targetClimate.restore(climate);
             state.restoreScalars(armorCheck, contacts, dustBudget, stain0, stain1);
@@ -52,26 +86,33 @@ public final class DirtyShoeCodec {
 
     public static byte[] compress(byte[] raw) throws IOException {
         if (raw.length > MAX_DECOMPRESSED_BYTES) throw new IOException("Data exceeds limit");
-        ByteArrayOutputStream bytes = new ByteArrayOutputStream();
-        Deflater deflater = new Deflater(Deflater.BEST_SPEED);
+        ByteArrayOutputStream bytes = new ByteArrayOutputStream(Math.min(raw.length + 16, 4096));
+        Deflater deflater = DEFLATER.get();
+        deflater.reset();
         try {
             try (DeflaterOutputStream out = new DeflaterOutputStream(bytes, deflater)) { out.write(raw); }
-        } finally { deflater.end(); }
+        } finally { deflater.reset(); }
         return bytes.toByteArray();
     }
     public static byte[] decompress(byte[] compressed) throws IOException {
-        if (compressed.length > MAX_ENCODED_BYTES) throw new IOException("Compressed data exceeds limit");
-        ByteArrayOutputStream bytes = new ByteArrayOutputStream();
-        try (InflaterInputStream in = new InflaterInputStream(new ByteArrayInputStream(compressed))) {
+        if (compressed == null) throw new IOException("Null compressed data");
+        return decompress(compressed, 0, compressed.length);
+    }
+    static byte[] decompress(byte[] compressed, int offset, int length) throws IOException {
+        if (length > MAX_ENCODED_BYTES) throw new IOException("Compressed data exceeds limit");
+        ByteArrayOutputStream bytes = new ByteArrayOutputStream(Math.min(Math.max(64, length * 2), 8192));
+        Inflater inflater = INFLATER.get();
+        inflater.reset();
+        try (InflaterInputStream in = new InflaterInputStream(new ByteArrayInputStream(compressed, offset, length), inflater)) {
             byte[] buffer = new byte[4096]; int n;
             while ((n = in.read(buffer)) != -1) {
                 if (bytes.size() > MAX_DECOMPRESSED_BYTES - n) throw new IOException("Inflated data exceeds limit");
                 bytes.write(buffer, 0, n);
             }
-        }
+        } finally { inflater.reset(); }
         return bytes.toByteArray();
     }
-    private static int quantize(float value, int scale) {
+    static int quantize(float value, int scale) {
         return Float.isNaN(value) ? 0 : Math.max(0, Math.min(scale, Math.round(value * scale)));
     }
     private static void rgb(DataOutput out, int color) throws IOException { out.writeByte(color >> 16); out.writeByte(color >> 8); out.writeByte(color); }
@@ -79,9 +120,9 @@ public final class DirtyShoeCodec {
     public static void writeLayerFull(DataOutput out, SoilLayer layer) throws IOException { writeLayer(out, layer, false); }
     public static void writeLayerVisual(DataOutput out, SoilLayer layer) throws IOException { writeLayer(out, layer, true); }
     private static void writeLayer(DataOutput out, SoilLayer layer, boolean visual) throws IOException {
-        int count = 0;
-        for (int i = 0; i < LegPixel.COUNT; i++) if (layer.dirty(i)) count++;
+        int count = layer.dirtyCount();
         out.writeShort(count);
+        if (count == 0) return;
         for (int i = 0; i < LegPixel.COUNT; i++) if (layer.dirty(i)) {
             out.writeShort(i);
             // Never quantize a dirty texel down to zero.
@@ -97,6 +138,7 @@ public final class DirtyShoeCodec {
         SoilLayer layer = new SoilLayer();
         int count = in.readUnsignedShort();
         if (count > LegPixel.COUNT) throw new IOException("Invalid pixel count");
+        if (count == 0) return layer;
         boolean[] seen = new boolean[LegPixel.COUNT];
         for (int n = 0; n < count; n++) {
             int i = in.readUnsignedShort();
@@ -156,6 +198,15 @@ public final class DirtyShoeCodec {
         int count = 0; for (SoilLayer soil : armor.values()) if (soil != null && !soil.isEmpty()) count++;
         if (count > MAX_ARMOR_ENTRIES) throw new IOException("Too many armor pieces");
         out.writeInt(count);
+        if (count == 0) return;
+        if (count == 1) {
+            for (Map.Entry<String, SoilLayer> e : armor.entrySet()) {
+                if (e.getValue() != null && !e.getValue().isEmpty()) {
+                    writeString(out, e.getKey()); writeLayerFull(out, e.getValue()); break;
+                }
+            }
+            return;
+        }
         for (Map.Entry<String, SoilLayer> e : new TreeMap<String, SoilLayer>(armor).entrySet()) {
             if (e.getValue() == null || e.getValue().isEmpty()) continue;
             writeString(out, e.getKey()); writeLayerFull(out, e.getValue());

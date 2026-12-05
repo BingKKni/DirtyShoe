@@ -2,7 +2,7 @@ package io.github.bingkkni.dirtyshoe;
 
 import java.util.function.Consumer;
 import net.minecraft.entity.player.ServerPlayerEntity;
-import net.minecraft.network.PacketBuffer;
+import net.minecraft.network.NetworkManager;
 import net.minecraft.util.ResourceLocation;
 import net.minecraftforge.fml.network.*;
 import net.minecraftforge.fml.network.simple.SimpleChannel;
@@ -24,6 +24,9 @@ public final class DirtyShoeNetwork {
                 });
                 ctx.setPacketHandled(true);
             });
+    }
+    public static boolean available(NetworkManager connection) {
+        return connection != null && CHANNEL.isRemotePresent(connection);
     }
     public static void sendToServer(byte[] data) { CHANNEL.sendToServer(new SyncPacket(data)); }
     public static void sendToPlayer(ServerPlayerEntity player, byte[] data) {

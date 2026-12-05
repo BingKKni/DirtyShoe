@@ -1,6 +1,7 @@
 package io.github.bingkkni.dirtyshoe.mixin;
 
 import io.github.bingkkni.dirtyshoe.DirtyShoeClient;
+import io.github.bingkkni.dirtyshoe.LocalEffects;
 import net.minecraft.client.renderer.texture.TextureManager;
 import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.injection.At;
@@ -13,6 +14,7 @@ public abstract class TextureReloadMixin {
     @Inject(method = "reload", at = @At("RETURN"))
     private void dirtyshoe$reload(CallbackInfoReturnable<CompletableFuture<Void>> cir) {
         cir.getReturnValue().thenRun(() -> {
+            LocalEffects.invalidateResourceCache();
             var engine = DirtyShoeClient.engine();
             if (engine != null) engine.refreshTextures = true;
         });

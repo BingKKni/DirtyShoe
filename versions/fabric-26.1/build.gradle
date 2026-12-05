@@ -2,8 +2,8 @@ plugins {
     id 'net.fabricmc.fabric-loom' version '1.17.21'
 }
 
-base { archivesName = 'DirtyShoe-26.1-1.0-Fabric' }
-jar { archiveFileName = 'DirtyShoe-26.1-1.0-Fabric.jar' }
+base { archivesName = "DirtyShoe-26.1-${project.version}-Fabric" }
+jar { archiveFileName = "DirtyShoe-26.1-${project.version}-Fabric.jar" }
 
 repositories { mavenCentral() }
 

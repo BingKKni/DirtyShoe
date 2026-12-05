@@ -16,6 +16,8 @@ public final class DirtyShoeEngine implements AutoCloseable {
     public final Climate climate = new Climate();
     public final GroundRules rules;
     public final ClientSession session = new ClientSession(this);
+    private final BlockPos.Mutable posScratch = new BlockPos.Mutable();
+    private final boolean[] cleanScratch = new boolean[LegPixel.COUNT];
     private Vector3d previous;
     private Object previousDimension;
     private boolean jumping, jumpDry;
@@ -25,7 +27,7 @@ public final class DirtyShoeEngine implements AutoCloseable {
     private int tick;
     public double ground = 1, dimension = 1, rain, currentMultiplier = 1;
     public boolean inWater, inLava;
-    public FluidContact contact = new FluidContact();
+    public FluidContact contact = FluidContact.EMPTY;
     public volatile boolean refreshTextures;
 
     public DirtyShoeEngine(GroundRules rules) {
@@ -45,10 +47,11 @@ public final class DirtyShoeEngine implements AutoCloseable {
 
     public void tick(Minecraft mc) {
         ClientPlayerEntity p = mc.player;
-        if (p == null || mc.level == null || mc.isPaused()) return;
+        if (p == null || mc.level == null) return;
         if (refreshTextures) { textures.close(); refreshTextures = false; }
+        if (mc.isPaused()) return;
         if (!session.beforeTick()) return;
-        textures.prepare(soil, equipment);
+        textures.prepare(soil, equipment, false);
         soil.leftOuter = p.isModelPartShown(PlayerModelPart.LEFT_PANTS_LEG);
         soil.rightOuter = p.isModelPartShown(PlayerModelPart.RIGHT_PANTS_LEG);
         Vector3d now = p.position();
@@ -60,19 +63,19 @@ public final class DirtyShoeEngine implements AutoCloseable {
         boolean moving = distance > .0001;
         contact = FluidContact.sample(mc, rules, moving);
         inWater = contact.hasWater; inLava = contact.hasLava;
-        BlockPos headPos = new BlockPos(MathHelper.floor(p.getX()), MathHelper.floor(p.getBoundingBox().maxY), MathHelper.floor(p.getZ()));
-        boolean exposed = mc.level.isRainingAt(headPos);
+        posScratch.set(MathHelper.floor(p.getX()), MathHelper.floor(p.getBoundingBox().maxY), MathHelper.floor(p.getZ()));
+        boolean exposed = mc.level.isRainingAt(posScratch);
         rain = exposed ? (mc.level.isThundering() ? 1 : .75) : 0;
         dimension = mc.level.dimension().equals(World.END) ? .4 : mc.level.dimension().equals(World.NETHER) ? .35 : 1;
         double snowWet = contact.hasSnow ? .5 : 0;
         climate.tick(.05, inWater, inLava, contact.hasDirty, rain, dimension, moving, snowWet);
-        BlockPos onPos = new BlockPos(MathHelper.floor(p.getX()), MathHelper.floor(p.getY() - 0.2), MathHelper.floor(p.getZ()));
-        ground = rules.factor(mc.level.getBlockState(onPos));
+        posScratch.set(MathHelper.floor(p.getX()), MathHelper.floor(p.getY() - 0.2), MathHelper.floor(p.getZ()));
+        ground = rules.factor(mc.level.getBlockState(posScratch));
         boolean canMove = !p.isPassenger() && !p.abilities.flying && !p.isFallFlying() && !p.isSpectator() && !p.isSleeping();
         double locomotion = p.isSprinting() ? 1.05 : 1;
         double cleanFactor = inWater && !contact.hasDirty ? .5 : 1;
         double multiplier = climate.ordinaryMultiplier(ground) * cleanFactor * locomotion;
-        currentMultiplier = multiplier * soil.meanColor(i -> true);
+        currentMultiplier = multiplier;
         if (canMove) {
             if (jumping) {
                 jumpDistance += horizontal;
@@ -89,7 +92,7 @@ public final class DirtyShoeEngine implements AutoCloseable {
             wash.observe(soil.layers(), contact.lava);
             if (!p.isSpectator()) wash.wash(soil.layers(), contact.lava, distance, .30);
         } else if (contact.hasWater) {
-            boolean[] clean = new boolean[LegPixel.COUNT]; boolean any = false;
+            boolean[] clean = cleanScratch; boolean any = false;
             for (int i = 0; i < clean.length; i++) { clean[i] = contact.water[i] && !contact.dirty[i]; any |= clean[i]; }
             if (any) {
                 beginWash(1); wash.observe(soil.layers(), clean);
@@ -109,7 +112,7 @@ public final class DirtyShoeEngine implements AutoCloseable {
                 soil.stain(contact.dirty, (p.isSwimming() ? .006 : .004) * walked / .5 * modifier, .8, contact.waterColor);
             }
         }
-        if (++tick % 2 == 0) textures.prepare(soil, equipment);
+        if ((++tick & 1) == 0 || !textures.hasLocalSkin()) textures.rebuildLocalSkin(soil);
         session.afterTick();
     }
 

@@ -22,6 +22,15 @@ public final class DirtyShoeClient implements ClientModInitializer {
         if (engine == null) engine = new DirtyShoeEngine(rules);
         return engine;
     }
+    public static void onRespawnAfterDeath() {
+        var client = net.minecraft.client.Minecraft.getInstance();
+        if (!client.isSameThread()) { client.execute(DirtyShoeClient::onRespawnAfterDeath); return; }
+        if (engine != null) {
+            engine.soil.clearSkinOnly();
+            engine.climate.clear();
+            engine.teleport();
+        }
+    }
     public static void reset() { reset("explicit reset"); }
     public static void reset(String reason) {
         var client = net.minecraft.client.Minecraft.getInstance();
@@ -39,6 +48,7 @@ public final class DirtyShoeClient implements ClientModInitializer {
         }
     }
     @Override public void onInitializeClient() {
+        DustRenderTypes.init();
         rules = GroundRules.load();
         DirtyCommands.register();
         ClientPlayNetworking.registerGlobalReceiver(DirtyShoePayload.TYPE, (payload, context) -> {
@@ -48,6 +58,7 @@ public final class DirtyShoeClient implements ClientModInitializer {
         });
         ClientLifecycleEvents.CLIENT_STOPPING.register(client -> reset("client stopping"));
         ClientPlayConnectionEvents.JOIN.register((handler, sender, client) -> {
+            if (rules != null) rules.invalidateCache();
             Connection connection = handler.getConnection();
             if (sessionConnection != connection) {
                 reset("new network connection");
@@ -55,7 +66,6 @@ public final class DirtyShoeClient implements ClientModInitializer {
             } else if (engine != null) {
                 LOG.info("Preserving DirtyShoe state across PLAY re-entry on the same connection");
                 engine.teleport();
-                engine.refreshTextures = true;
             }
         });
         ClientPlayConnectionEvents.DISCONNECT.register((handler, client) -> disconnected(handler.getConnection()));
@@ -73,6 +83,6 @@ public final class DirtyShoeClient implements ClientModInitializer {
             if (client.getConnection() == null || !client.getConnection().getConnection().isConnected() || client.player == null || client.level == null) return;
             ensureEngine().tick(client);
         });
-        LOG.info("物理灰尘 / DirtyShoe 1.0.0 initialized");
+        LOG.info("物理灰尘 / DirtyShoe 1.0.1 initialized");
     }
 }

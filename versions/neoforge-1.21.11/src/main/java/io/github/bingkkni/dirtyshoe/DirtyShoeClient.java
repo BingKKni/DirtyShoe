@@ -3,10 +3,12 @@ package io.github.bingkkni.dirtyshoe;
 import net.minecraft.client.Minecraft;
 import net.minecraft.network.Connection;
 import net.neoforged.api.distmarker.Dist;
+import net.neoforged.bus.api.IEventBus;
 import net.neoforged.fml.common.Mod;
 import net.neoforged.neoforge.client.event.ClientPlayerNetworkEvent;
 import net.neoforged.neoforge.client.event.ClientTickEvent;
 import net.neoforged.neoforge.client.event.RegisterClientCommandsEvent;
+import net.neoforged.neoforge.client.event.RegisterRenderPipelinesEvent;
 import net.neoforged.neoforge.common.NeoForge;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -21,6 +23,13 @@ public final class DirtyShoeClient {
     public static DirtyShoeEngine engine() { return engine; }
     public static void beforeDisconnect() { if (engine != null) engine.session.beforeDisconnect(); }
     public static boolean deferDisconnect(Runnable close) { return engine != null && engine.session.deferDisconnect(close); }
+    public static void onRespawnAfterDeath() {
+        if (engine != null) {
+            engine.soil.clearSkinOnly();
+            engine.climate.clear();
+            engine.teleport();
+        }
+    }
     private static DirtyShoeEngine ensureEngine() {
         if (engine == null) engine = new DirtyShoeEngine(rules);
         return engine;
@@ -42,7 +51,8 @@ public final class DirtyShoeClient {
         }
     }
 
-    public DirtyShoeClient() {
+    public DirtyShoeClient(IEventBus modBus) {
+        modBus.addListener(RegisterRenderPipelinesEvent.class, event -> event.registerPipeline(DustRenderTypes.PIPELINE));
         rules = GroundRules.load();
         ClientPacketDispatch.register(data -> {
             var handler = Minecraft.getInstance().getConnection();
@@ -61,7 +71,6 @@ public final class DirtyShoeClient {
             } else if (engine != null) {
                 LOG.info("Preserving DirtyShoe state across PLAY re-entry on the same connection");
                 engine.teleport();
-                engine.refreshTextures = true;
             }
         });
         NeoForge.EVENT_BUS.addListener(ClientPlayerNetworkEvent.LoggingOut.class, event -> {
@@ -79,6 +88,6 @@ public final class DirtyShoeClient {
             if (client.getConnection() == null || !client.getConnection().getConnection().isConnected() || client.player == null || client.level == null) return;
             ensureEngine().tick(client);
         });
-        LOG.info("物理灰尘 / DirtyShoe 1.0.0 initialized for NeoForge 1.21.11");
+        LOG.info("物理灰尘 / DirtyShoe 1.0.1 initialized for NeoForge 1.21.11");
     }
 }

@@ -18,6 +18,7 @@ public abstract class PotionSpriteUploaderMixin extends SpriteUploader {
 
     @Inject(method = "getResourcesToLoad", at = @At("RETURN"), cancellable = true)
     private void dirtyshoe$resources(CallbackInfoReturnable<Stream<ResourceLocation>> cir) {
+        LocalEffects.refreshClassicEffectStyle();
         cir.setReturnValue(Stream.concat(cir.getReturnValue(), Stream.of(
                 LocalEffects.WET_SPRITE, LocalEffects.DRY_SPRITE,
                 LocalEffects.WET_CLASSIC_SPRITE, LocalEffects.DRY_CLASSIC_SPRITE)));

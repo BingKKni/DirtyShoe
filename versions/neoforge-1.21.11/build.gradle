@@ -2,9 +2,9 @@ plugins {
     id 'net.neoforged.moddev' version '2.0.149'
 }
 
-base { archivesName = 'DirtyShoe-1.21.11-1.0-NeoForge' }
+base { archivesName = "DirtyShoe-1.21.11-${project.version}-NeoForge" }
 
-tasks.named('jar', Jar) { archiveFileName = 'DirtyShoe-1.21.11-1.0-NeoForge.jar' }
+tasks.named('jar', Jar) { archiveFileName = "DirtyShoe-1.21.11-${project.version}-NeoForge.jar" }
 
 repositories { mavenCentral() }
 

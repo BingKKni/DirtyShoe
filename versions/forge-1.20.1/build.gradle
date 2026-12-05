@@ -2,7 +2,7 @@ plugins {
     id 'net.neoforged.moddev.legacyforge' version '2.0.149'
 }
 
-base { archivesName = 'DirtyShoe-1.20.1-1.0-Forge' }
+base { archivesName = "DirtyShoe-1.20.1-${project.version}-Forge" }
 
 repositories {
     mavenCentral()
@@ -61,16 +61,17 @@ tasks.withType(JavaCompile).configureEach {
 processResources {
     def props = [version: project.version]
     inputs.properties props
+    exclude 'assets/dirtyshoe/textures/gui/**'
     filesMatching('META-INF/mods.toml') { expand props }
 }
 
 // LegacyForge keeps the named input in devlibs; only reobfJar publishes to libs.
 tasks.named('jar', Jar) {
-    archiveFileName = 'DirtyShoe-1.20.1-1.0-Forge-dev.jar'
+    archiveFileName = "DirtyShoe-1.20.1-${project.version}-Forge-dev.jar"
     destinationDirectory = layout.buildDirectory.dir('devlibs')
 }
 tasks.named('reobfJar') {
-    archiveFileName = 'DirtyShoe-1.20.1-1.0-Forge.jar'
+    archiveFileName = "DirtyShoe-1.20.1-${project.version}-Forge.jar"
     destinationDirectory = layout.buildDirectory.dir('libs')
 }
 

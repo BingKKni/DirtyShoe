@@ -1,9 +1,9 @@
 package io.github.bingkkni.dirtyshoe;
 
 import io.github.bingkkni.dirtyshoe.core.*;
+import java.util.*;
 import net.minecraft.client.Minecraft;
 import net.minecraft.item.ItemStack;
-import java.util.*;
 
 /** Server IDs are authoritative. Plugin mode uses only the bounded session state machine. */
 public final class EquipmentTracker {
@@ -14,43 +14,79 @@ public final class EquipmentTracker {
         public String id() { return id; }
         public SoilLayer soil() { return soil; }
     }
+
     public final PluginArmorMemory memory = new PluginArmorMemory();
     private final Map<String, Piece> serverPieces = new LinkedHashMap<String, Piece>();
     private final Set<String> hydrated = new HashSet<String>();
     private boolean synced;
     private Piece boots, leggings;
-    public void serverMode() { synced = true; memory.clearAll(); boots = leggings = null; }
+    private PluginArmorMemory.Piece localBootsSource, localLeggingsSource;
+
+    public void serverMode() {
+        synced = true;
+        memory.clearAll();
+        serverPieces.clear();
+        hydrated.clear();
+        boots = leggings = null;
+        localBootsSource = localLeggingsSource = null;
+    }
+
     public void tick(Minecraft mc) {
         if (synced) {
             // Re-equipping an ID may inherit changes made by another wearer in the meantime.
-            if (boots != null && !Objects.equals(boots.id(), ArmorIdentity.id(ClientPlatform.boots()))) hydrated.remove(boots.id());
-            if (leggings != null && !Objects.equals(leggings.id(), ArmorIdentity.id(ClientPlatform.leggings()))) hydrated.remove(leggings.id());
-            boots = serverPiece(ClientPlatform.boots()); leggings = serverPiece(ClientPlatform.leggings());
+            ItemStack equippedBoots = ClientPlatform.boots();
+            ItemStack equippedLegs = ClientPlatform.leggings();
+            if (boots != null && !Objects.equals(boots.id(), ArmorIdentity.id(equippedBoots))) hydrated.remove(boots.id());
+            if (leggings != null && !Objects.equals(leggings.id(), ArmorIdentity.id(equippedLegs))) hydrated.remove(leggings.id());
+            boots = serverPiece(equippedBoots);
+            leggings = serverPiece(equippedLegs);
             if (serverPieces.size() > 256) {
-                Set<String> keep = new HashSet<String>();
-                if (boots != null) keep.add(boots.id()); if (leggings != null) keep.add(leggings.id());
-                serverPieces.keySet().retainAll(keep); hydrated.retainAll(keep);
+                Set<String> keep = new HashSet<String>(4);
+                if (boots != null) keep.add(boots.id());
+                if (leggings != null) keep.add(leggings.id());
+                serverPieces.keySet().retainAll(keep);
+                hydrated.retainAll(keep);
             }
         } else {
             ClientPlatform.tickMemory(memory);
-            boots = local(memory.equippedBoots()); leggings = local(memory.equippedLeggings());
+            PluginArmorMemory.Piece mb = memory.equippedBoots();
+            if (mb != localBootsSource) {
+                localBootsSource = mb;
+                boots = mb == null ? null : new Piece("local/" + System.identityHashCode(mb), mb.soil);
+            }
+            PluginArmorMemory.Piece ml = memory.equippedLeggings();
+            if (ml != localLeggingsSource) {
+                localLeggingsSource = ml;
+                leggings = ml == null ? null : new Piece("local/" + System.identityHashCode(ml), ml.soil);
+            }
         }
     }
-    private static Piece local(PluginArmorMemory.Piece p) { return p == null ? null : new Piece("local/" + System.identityHashCode(p), p.soil); }
+
     private Piece serverPiece(ItemStack stack) {
-        String id = ArmorIdentity.id(stack); if (id == null) return null;
+        String id = ArmorIdentity.id(stack);
+        if (id == null) return null;
         Piece piece = serverPieces.get(id);
-        if (piece == null) { piece = new Piece(id, new SoilLayer()); serverPieces.put(id, piece); }
+        if (piece == null) {
+            piece = new Piece(id, new SoilLayer());
+            serverPieces.put(id, piece);
+        }
         return piece;
     }
+
     public void hydrate(String id, SoilLayer soil) {
         Piece piece = serverPieces.get(id);
-        if (piece == null) { piece = new Piece(id, new SoilLayer()); serverPieces.put(id, piece); }
-        piece.soil.copyFrom(soil); hydrated.add(id);
+        if (piece == null) {
+            piece = new Piece(id, new SoilLayer());
+            serverPieces.put(id, piece);
+        }
+        piece.soil.copyFrom(soil);
+        hydrated.add(id);
     }
+
     public boolean ready(Piece piece) { return piece == null || !synced || hydrated.contains(piece.id); }
     public Piece boots() { return boots; }
     public Piece leggings() { return leggings; }
+
     public Piece equipped(ItemStack stack) {
         if (!ArmorIdentity.eligible(stack)) return null;
         if (synced) return serverPiece(stack);

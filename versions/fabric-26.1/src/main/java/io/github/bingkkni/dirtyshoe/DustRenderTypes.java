@@ -8,7 +8,8 @@ import net.minecraft.client.renderer.rendertype.RenderType;
 import net.minecraft.resources.Identifier;
 
 final class DustRenderTypes {
-    private static final RenderPipeline PIPELINE = pipeline();
+    private static final RenderPipeline PIPELINE = RenderPipelines.register(pipeline());
+    static void init() {}
     private static RenderPipeline pipeline() {
         RenderPipeline base = RenderPipelines.ARMOR_TRANSLUCENT;
         var builder = RenderPipeline.builder().withLocation(Identifier.parse("dirtyshoe:pipeline/armor_dust"))

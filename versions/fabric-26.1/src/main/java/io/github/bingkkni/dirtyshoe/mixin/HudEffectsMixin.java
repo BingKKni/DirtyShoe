@@ -16,7 +16,7 @@ import java.util.Collection;
 @Mixin(Gui.class)
 public abstract class HudEffectsMixin {
     @ModifyExpressionValue(method = "extractEffects", at = @At(value = "INVOKE", target = "Lnet/minecraft/client/player/LocalPlayer;getActiveEffects()Ljava/util/Collection;"))
-    private Collection<MobEffectInstance> dirtyshoe$effects(Collection<MobEffectInstance> original) { return LocalEffects.append(original); }
+    private Collection<MobEffectInstance> dirtyshoe$effects(Collection<MobEffectInstance> original) { return LocalEffects.appendHud(original); }
     @Inject(method = "getMobEffectSprite", at = @At("HEAD"), cancellable = true)
     private static void dirtyshoe$sprite(Holder<MobEffect> effect, CallbackInfoReturnable<Identifier> cir) {
         Identifier sprite = LocalEffects.sprite(effect); if (sprite != null) cir.setReturnValue(sprite);

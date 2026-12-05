@@ -16,7 +16,7 @@ public abstract class PositionMixin {
         target = "Lnet/minecraft/network/protocol/game/ClientboundRespawnPacket;commonPlayerSpawnInfo()Lnet/minecraft/network/protocol/game/CommonPlayerSpawnInfo;"))
     private void dirtyshoe$respawn(ClientboundRespawnPacket packet, CallbackInfo ci) {
         var player = net.minecraft.client.Minecraft.getInstance().player;
-        if (player != null && player.isDeadOrDying()) DirtyShoeClient.reset("respawn after death");
+        if (player != null && player.isDeadOrDying()) DirtyShoeClient.onRespawnAfterDeath();
     }
     @Inject(method = {"handleMovePlayer", "handleRespawn"}, at = @At("RETURN"))
     private void dirtyshoe$teleport(CallbackInfo ci) {

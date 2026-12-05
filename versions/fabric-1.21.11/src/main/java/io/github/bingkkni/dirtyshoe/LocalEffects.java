@@ -16,6 +16,8 @@ public final class LocalEffects {
     private static final Identifier DRY_SPRITE = Identifier.parse("dirtyshoe:mob_effect/dry");
     private static final Identifier WET_CLASSIC_SPRITE = Identifier.parse("dirtyshoe:mob_effect/wet_classic");
     private static final Identifier DRY_CLASSIC_SPRITE = Identifier.parse("dirtyshoe:mob_effect/dry_classic");
+    private static final String[] ROMAN = {"", "I", "II", "III", "IV", "V", "VI", "VII", "VIII", "IX", "X"};
+    private static volatile Boolean classicEffectStyle;
 
     private static final class VisualEffect extends MobEffect {
         private final String key;
@@ -25,21 +27,44 @@ public final class LocalEffects {
     }
     public static final Holder<MobEffect> WET = Holder.direct(new VisualEffect("wet", 0x4f9daa));
     public static final Holder<MobEffect> DRY = Holder.direct(new VisualEffect("dry", 0xc89856));
+    public static void invalidateStyleCache() { classicEffectStyle = null; }
     public static Collection<MobEffectInstance> append(Collection<MobEffectInstance> original) {
+        return collect(original, false);
+    }
+    public static Collection<MobEffectInstance> appendHud(Collection<MobEffectInstance> original) {
+        return collect(original, true);
+    }
+    private static Collection<MobEffectInstance> collect(Collection<MobEffectInstance> original, boolean hud) {
         var engine = DirtyShoeClient.engine();
         if (engine == null) return original;
-        List<MobEffectInstance> result = new ArrayList<>(original);
-        add(result, engine.climate, true); add(result, engine.climate, false);
+        Minecraft mc = Minecraft.getInstance();
+        if (mc.player == null || mc.player.isSpectator()) return original;
+        Climate climate = engine.climate;
+        int wetLevel = effectLevel(climate, true);
+        int dryLevel = effectLevel(climate, false);
+        if (wetLevel == 0 && dryLevel == 0) return original;
+        List<MobEffectInstance> result = new ArrayList<>(original.size() + 2);
+        result.addAll(original);
+        if (wetLevel > 0) add(result, climate, true, wetLevel, hud);
+        if (dryLevel > 0) add(result, climate, false, dryLevel, hud);
         return result;
     }
-    private static void add(List<MobEffectInstance> list, Climate climate, boolean wet) {
-        int level = Math.max(Climate.level(wet ? climate.automaticWet : climate.automaticDry), wet ? climate.wetCommand.level : climate.dryCommand.level);
-        if (level == 0) return;
-        double remaining = climate.remaining(wet);
+    private static int effectLevel(Climate climate, boolean wet) {
+        return Math.max(Climate.level(wet ? climate.automaticWet : climate.automaticDry), wet ? climate.wetCommand.level : climate.dryCommand.level);
+    }
+    private static void add(List<MobEffectInstance> list, Climate climate, boolean wet, int level, boolean hud) {
+        double remaining = hud ? -1 : climate.remaining(wet);
         int ticks = remaining < 0 ? -1 : (int) Math.min(Integer.MAX_VALUE, Math.max(1, Math.ceil(remaining * 20)));
         list.add(new MobEffectInstance(wet ? WET : DRY, ticks, level - 1, false, false, true));
     }
     private static boolean useClassicEffectStyle() {
+        Boolean cached = classicEffectStyle;
+        if (cached != null) return cached.booleanValue();
+        boolean computed = computeClassicEffectStyle();
+        classicEffectStyle = computed;
+        return computed;
+    }
+    private static boolean computeClassicEffectStyle() {
         Minecraft mc = Minecraft.getInstance();
         if (mc == null || mc.getResourcePackRepository() == null) return false;
         for (String id : mc.getResourcePackRepository().getSelectedIds()) {
@@ -58,7 +83,6 @@ public final class LocalEffects {
     public static Component name(MobEffectInstance effect) {
         if (effect.getEffect() != WET && effect.getEffect() != DRY) return null;
         int level = effect.getAmplifier() + 1;
-        String[] roman = {"", "I", "II", "III", "IV", "V", "VI", "VII", "VIII", "IX", "X"};
-        return effect.getEffect().value().getDisplayName().copy().append(" " + (level <= 10 ? roman[level] : level));
+        return effect.getEffect().value().getDisplayName().copy().append(" " + (level <= 10 ? ROMAN[level] : level));
     }
 }

@@ -2,9 +2,9 @@ plugins {
     id 'net.fabricmc.fabric-loom-remap' version '1.17.21'
 }
 
-base { archivesName = 'DirtyShoe-1.21.11-1.0-Fabric' }
+base { archivesName = "DirtyShoe-1.21.11-${project.version}-Fabric" }
 jar { archiveClassifier = 'dev' }
-remapJar { archiveFileName = 'DirtyShoe-1.21.11-1.0-Fabric.jar' }
+remapJar { archiveFileName = "DirtyShoe-1.21.11-${project.version}-Fabric.jar" }
 
 repositories { mavenCentral() }
 

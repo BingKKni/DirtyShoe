@@ -6,7 +6,6 @@ import net.minecraft.client.entity.EntityPlayerSP;
 import net.minecraft.entity.player.EnumPlayerModelParts;
 import net.minecraft.util.BlockPos;
 import net.minecraft.util.MathHelper;
-import net.minecraft.util.Vec3;
 
 public final class DirtyShoeEngine implements AutoCloseable {
     public final SoilState soil = new SoilState(System.nanoTime());
@@ -15,7 +14,10 @@ public final class DirtyShoeEngine implements AutoCloseable {
     public final Climate climate = new Climate();
     public final GroundRules rules;
     public final ClientSession session = new ClientSession(this);
-    private Vec3 previous;
+    private final boolean[] cleanWater = new boolean[LegPixel.COUNT];
+    private final BlockPos.MutableBlockPos queryPos = new BlockPos.MutableBlockPos();
+    private boolean hasPrevious;
+    private double prevX, prevY, prevZ;
     private Integer previousDimension;
     private boolean jumping, jumpDry;
     private double jumpDistance;
@@ -24,7 +26,7 @@ public final class DirtyShoeEngine implements AutoCloseable {
     private int tick;
     public double ground = 1, dimension = 1, rain, currentMultiplier = 1;
     public boolean inWater, inLava;
-    public FluidContact contact = new FluidContact();
+    public FluidContact contact = FluidContact.EMPTY;
     public volatile boolean refreshTextures;
 
     public DirtyShoeEngine(GroundRules rules) {
@@ -37,42 +39,55 @@ public final class DirtyShoeEngine implements AutoCloseable {
         wash = null; washKind = 0; snowWash = null;
     }
     public void teleport() {
-        previous = null; jumping = false; jumpDistance = 0;
+        hasPrevious = false; jumping = false; jumpDistance = 0;
         wash = null; washKind = 0; snowWash = null;
     }
     public void jump() { jumping = true; jumpDistance = 0; jumpDry = !climate.moist(inWater, rain) && !inLava; }
 
     public void tick(Minecraft mc) {
         EntityPlayerSP p = mc.thePlayer;
-        if (p == null || mc.theWorld == null || mc.isGamePaused()) return;
-        if (refreshTextures) { textures.close(); refreshTextures = false; }
+        if (p == null || mc.theWorld == null) return;
+        if (refreshTextures) {
+            textures.close();
+            refreshTextures = false;
+            if (mc.isGamePaused()) {
+                textures.prepare(soil, equipment, true);
+                return;
+            }
+        }
+        if (mc.isGamePaused()) return;
         if (!session.beforeTick()) return;
-        textures.prepare(soil, equipment);
+        textures.prepare(soil, equipment, false);
         soil.leftOuter = p.isWearing(EnumPlayerModelParts.LEFT_PANTS_LEG);
         soil.rightOuter = p.isWearing(EnumPlayerModelParts.RIGHT_PANTS_LEG);
-        Vec3 now = new Vec3(p.posX, p.posY, p.posZ);
         if (previousDimension == null || previousDimension.intValue() != p.dimension) { previousDimension = p.dimension; teleport(); }
-        Vec3 delta = previous == null ? new Vec3(0, 0, 0) : now.subtract(previous);
-        previous = now;
-        double lenSq = delta.xCoord * delta.xCoord + delta.yCoord * delta.yCoord + delta.zCoord * delta.zCoord;
-        if (lenSq > 16) { delta = new Vec3(0, 0, 0); lenSq = 0; jumping = false; jumpDistance = 0; }
-        double horizontal = Math.hypot(delta.xCoord, delta.zCoord), distance = Math.sqrt(lenSq);
+        double dx = 0, dy = 0, dz = 0;
+        if (hasPrevious) {
+            dx = p.posX - prevX;
+            dy = p.posY - prevY;
+            dz = p.posZ - prevZ;
+        }
+        prevX = p.posX; prevY = p.posY; prevZ = p.posZ; hasPrevious = true;
+        double lenSq = dx * dx + dy * dy + dz * dz;
+        if (lenSq > 16) { dx = 0; dy = 0; dz = 0; lenSq = 0; jumping = false; jumpDistance = 0; }
+        double horizontal = Math.hypot(dx, dz), distance = Math.sqrt(lenSq);
         boolean moving = distance > .0001;
         contact = FluidContact.sample(mc, rules, moving);
         inWater = contact.hasWater; inLava = contact.hasLava;
-        BlockPos headPos = new BlockPos(MathHelper.floor_double(p.posX), MathHelper.floor_double(p.getEntityBoundingBox().maxY), MathHelper.floor_double(p.posZ));
-        boolean exposed = mc.theWorld.isRainingAt(headPos);
+        int blockX = MathHelper.floor_double(p.posX), blockZ = MathHelper.floor_double(p.posZ);
+        queryPos.set(blockX, MathHelper.floor_double(p.getEntityBoundingBox().maxY), blockZ);
+        boolean exposed = mc.theWorld.isRainingAt(queryPos);
         rain = exposed ? (mc.theWorld.isThundering() ? 1 : .75) : 0;
         dimension = p.dimension == 1 ? .4 : p.dimension == -1 ? .35 : 1;
         double snowWet = contact.hasSnow ? .5 : 0;
         climate.tick(.05, inWater, inLava, contact.hasDirty, rain, dimension, moving, snowWet);
-        BlockPos onPos = new BlockPos(MathHelper.floor_double(p.posX), MathHelper.floor_double(p.posY - 0.2), MathHelper.floor_double(p.posZ));
-        ground = rules.factor(mc.theWorld.getBlockState(onPos));
+        queryPos.set(blockX, MathHelper.floor_double(p.posY - 0.2), blockZ);
+        ground = rules.factor(mc.theWorld.getBlockState(queryPos));
         boolean canMove = !p.isRiding() && !p.capabilities.isFlying && !p.isSpectator() && !p.isPlayerSleeping();
         double locomotion = p.isSprinting() ? 1.05 : 1;
         double cleanFactor = inWater && !contact.hasDirty ? .5 : 1;
         double multiplier = climate.ordinaryMultiplier(ground) * cleanFactor * locomotion;
-        currentMultiplier = multiplier * soil.meanColor(i -> true);
+        currentMultiplier = multiplier;
         if (canMove) {
             if (jumping) {
                 jumpDistance += horizontal;
@@ -86,20 +101,24 @@ public final class DirtyShoeEngine implements AutoCloseable {
         } else { jumping = false; jumpDistance = 0; }
         if (contact.hasLava) {
             beginWash(2);
-            wash.observe(soil.layers(), contact.lava);
-            if (!p.isSpectator()) wash.wash(soil.layers(), contact.lava, distance, .30);
+            java.util.List<SoilLayer> layers = soil.layers();
+            wash.observe(layers, contact.lava);
+            if (!p.isSpectator()) wash.wash(layers, contact.lava, distance, .30);
         } else if (contact.hasWater) {
-            boolean[] clean = new boolean[LegPixel.COUNT]; boolean any = false;
-            for (int i = 0; i < clean.length; i++) { clean[i] = contact.water[i] && !contact.dirty[i]; any |= clean[i]; }
+            boolean any = false;
+            for (int i = 0; i < cleanWater.length; i++) { cleanWater[i] = contact.water[i] && !contact.dirty[i]; any |= cleanWater[i]; }
             if (any) {
-                beginWash(1); wash.observe(soil.layers(), clean);
-                if (!p.isSpectator() && horizontal > .0001) wash.wash(soil.layers(), clean, horizontal, .05);
+                beginWash(1);
+                java.util.List<SoilLayer> layers = soil.layers();
+                wash.observe(layers, cleanWater);
+                if (!p.isSpectator() && horizontal > .0001) wash.wash(layers, cleanWater, horizontal, .05);
             } else { wash = null; washKind = 0; }
         } else { wash = null; washKind = 0; }
         if (contact.hasSnow) {
             if (snowWash == null) snowWash = new SoilState.WashSession();
-            snowWash.observe(soil.layers(), contact.snow);
-            if (!p.isSpectator() && distance > .0001) snowWash.wash(soil.layers(), contact.snow, distance, .02);
+            java.util.List<SoilLayer> layers = soil.layers();
+            snowWash.observe(layers, contact.snow);
+            if (!p.isSpectator() && distance > .0001) snowWash.wash(layers, contact.snow, distance, .02);
         } else snowWash = null;
         if (contact.hasDirty && !p.isSpectator()) {
             double modifier = climate.stainMultiplier();
@@ -108,7 +127,7 @@ public final class DirtyShoeEngine implements AutoCloseable {
                 soil.stain(contact.dirty, .004 * horizontal / .5 * modifier, .8, contact.waterColor);
             }
         }
-        if (++tick % 2 == 0) textures.prepare(soil, equipment);
+        if ((++tick & 1) == 0 || !textures.hasLocalSkin()) textures.rebuildLocalSkin(soil);
         session.afterTick();
     }
 

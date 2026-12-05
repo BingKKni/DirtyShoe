@@ -7,10 +7,14 @@
   "client": [
     "PlayerRendererAccess",
     "PlayerRendererMixin",
+    "DownloadingTextureAccess",
+    "DownloadingTextureInvoker",
     "BipedArmorLayerMixin",
     "HudEffectsMixin",
     "InventoryEffectsMixin",
     "PotionSpriteUploaderMixin",
+    "EquipmentFlushMixin",
+    "ClientStopMixin",
     "JumpMixin",
     "PositionMixin",
     "TextureReloadMixin"

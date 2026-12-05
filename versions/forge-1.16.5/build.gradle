@@ -3,6 +3,8 @@ plugins {
     id 'org.spongepowered.mixin' version '0.7.+'
 }
 
+version = '1.0.1'
+group = 'io.github.bingkkni.dirtyshoe'
 base { archivesName = 'DirtyShoe-forge-1.16.5' }
 
 repositories {
@@ -62,11 +64,12 @@ tasks.withType(JavaCompile).configureEach {
 processResources {
     def props = [version: project.version]
     inputs.properties props
+    exclude 'assets/dirtyshoe/textures/gui/**'
     filesMatching('META-INF/mods.toml') { expand props }
 }
 
 jar {
-    archiveFileName = 'DirtyShoe-1.16.5-1.0-Forge.jar'
+    archiveFileName = "DirtyShoe-1.16.5-${project.version}-Forge.jar"
     manifest {
         attributes(
             'MixinConfigs': 'dirtyshoe.mixins.json'

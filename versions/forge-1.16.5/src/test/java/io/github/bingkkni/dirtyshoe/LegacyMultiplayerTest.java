@@ -54,9 +54,13 @@ public class LegacyMultiplayerTest {
         core.onMessage(b.id, new CommandAction(ACTION_EFFECT_WET, -1, 2, false));
         assertFalse(((CommandResult) b.messages.get(b.messages.size()-1)).success);
         core.onMessage(b.id, new CommandAction(ACTION_ARMOR_CHECK, 0, 0, false));
+        assertFalse(((CommandResult) b.messages.get(b.messages.size()-1)).success);
+        assertTrue(core.playerData(b.id).armorCheck);
+        b.op = true;
+        core.onMessage(b.id, new CommandAction(ACTION_ARMOR_CHECK, 0, 0, false));
         assertTrue(((CommandResult) b.messages.get(b.messages.size()-1)).success);
         assertFalse(core.playerData(b.id).armorCheck);
-        b.op = true; core.onMessage(b.id, new CommandAction(ACTION_SET_COVERAGE, .5, 0, false));
+        core.onMessage(b.id, new CommandAction(ACTION_SET_COVERAGE, .5, 0, false));
         assertTrue(((CommandResult) b.messages.get(b.messages.size()-1)).success);
     }
     @Test public void deathAndWorldSavePreserveBoundArmor() throws Exception {

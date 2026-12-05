@@ -9,7 +9,7 @@ import net.minecraftforge.fml.relauncher.Side;
 import net.minecraftforge.common.MinecraftForge;
 import net.minecraftforge.fml.common.FMLCommonHandler;
 
-@Mod(modid = "dirtyshoe", name = "DirtyShoe", version = "1.0.0", acceptedMinecraftVersions = "[1.8.9]")
+@Mod(modid = "dirtyshoe", name = "DirtyShoe", version = "1.0.1", acceptedMinecraftVersions = "[1.8.9]")
 public final class DirtyShoeMod {
     @SidedProxy(clientSide = "io.github.bingkkni.dirtyshoe.PhysicalClientBootstrap", serverSide = "io.github.bingkkni.dirtyshoe.CommonProxy")
     public static CommonProxy proxy;

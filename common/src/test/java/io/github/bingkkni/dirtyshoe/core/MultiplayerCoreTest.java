@@ -213,6 +213,15 @@ class MultiplayerCoreTest {
         assertEquals("[2001:db8::1]:25565", AtomicFiles.normalizeServerKey(" [2001:DB8::1]/ "));
         assertEquals("[2001:db8::1]:1234", AtomicFiles.normalizeServerKey("[2001:db8::1]:1234/"));
         assertEquals("[2001:db8::1]:25565", AtomicFiles.normalizeServerKey("2001:db8::1"));
+        assertEquals("example.org:25565", AtomicFiles.normalizeServerKey("Example.Org./93.184.216.34:25565"));
+        assertEquals("example.org:1234", AtomicFiles.normalizeServerKey("example.org/[2001:db8::1]:1234"));
+        assertEquals("example.org:25565", AtomicFiles.normalizeServerKey("example.org/<unresolved>:25565"));
+        assertEquals("127.0.0.1:25565", AtomicFiles.normalizeServerKey("/127.0.0.1:25565"));
+        assertEquals("[2001:db8::1]:25565", AtomicFiles.normalizeServerKey("/[2001:DB8::1]:25565"));
+        assertEquals("[2001:db8::1]:1234", AtomicFiles.normalizeServerKey(
+            AtomicFiles.formatSocketAddress(java.net.InetSocketAddress.createUnresolved("2001:DB8::1", 1234))));
+        assertEquals("example.org:25565", AtomicFiles.normalizeServerKey(
+            AtomicFiles.formatSocketAddress(java.net.InetSocketAddress.createUnresolved("EXAMPLE.ORG", 25565))));
         assertEquals("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad", AtomicFiles.sha256Hex("abc"));
         Path file = temp.resolve("nested/data.dat"); assertNull(AtomicFiles.readIfExists(file));
         AtomicFiles.writeAtomic(file, new byte[] {1, 2}); AtomicFiles.writeAtomic(file, new byte[] {3});
@@ -383,6 +392,7 @@ class MultiplayerCoreTest {
 
     private static final class FakeBridge implements DirtyShoeServerCore.ServerBridge {
         final Set<UUID> online = new LinkedHashSet<UUID>(), fake = new HashSet<UUID>(), ops = new HashSet<UUID>();
+        final Map<UUID, Map<DirtyPermission, Boolean>> perms = new HashMap<UUID, Map<DirtyPermission, Boolean>>();
         final Map<UUID, String> dimensions = new HashMap<UUID, String>();
         final Map<UUID, double[]> positions = new HashMap<UUID, double[]>();
         final Map<UUID, String[]> equipped = new HashMap<UUID, String[]>();
@@ -401,6 +411,12 @@ class MultiplayerCoreTest {
         public void disconnectPlayer(UUID id, String reason) { disconnected.put(id, reason); online.remove(id); }
         public boolean isMultiplayer() { return multiplayer; }
         public boolean hasOpPermission(UUID id) { return ops.contains(id); }
+        public boolean hasPermission(UUID id, DirtyPermission p) {
+            if (ops.contains(id)) return true;
+            Map<DirtyPermission, Boolean> m = perms.get(id);
+            if (m != null && m.containsKey(p)) return m.get(p).booleanValue();
+            return p.defaultAllowInMultiplayer;
+        }
         public boolean isRealPlayer(UUID id) { return online.contains(id) && !fake.contains(id); }
         public Collection<UUID> getOnlinePlayers() { return new ArrayList<UUID>(online); }
         public String getDimensionKey(UUID id) { return dimensions.get(id); }
@@ -496,24 +512,63 @@ class MultiplayerCoreTest {
         b.clear(); b.online.remove(n); c.onPlayerLeave(n); assertEquals(n, b.last(a, RemoteClear.class).playerUuid);
         assertFalse(c.isAuthenticated(n)); assertFalse(new WorldDirtyStorage(temp).loadArmor().get("persist").isEmpty());
     }
-    @Test void serverMultiplayerDeniesSetAndEffectsWithoutOpButAllowsArmorCheckAndSingleplayer() throws Exception {
+    @Test void serverMultiplayerDeniesAdminAndArmorCheckWithoutPermissionButHonorsNodesAndSingleplayer() throws Exception {
         FakeBridge b = new FakeBridge(); DirtyShoeServerCore c = core(b); UUID normal = b.add(), op = b.add(); b.ops.add(op);
         handshake(c, normal); handshake(c, op); assertTrue(b.last(op, RestoreSelf.class).canUseAdminCommands);
-        for (byte action = ACTION_SET_COVERAGE; action <= ACTION_EFFECT_DRY; action++) {
-            CommandAction command = new CommandAction(action, .75, 3, true);
+        for (byte action = ACTION_SET_COVERAGE; action <= ACTION_ARMOR_CHECK; action++) {
+            CommandAction command = new CommandAction(action, .75, 3, false);
             c.onPayload(normal, DirtyShoeProtocol.encode(command)); CommandResult result = b.last(normal, CommandResult.class);
             assertFalse(result.success); assertEquals("§c需要管理员权限（OP 等级 2）才能使用此指令。", result.message);
+            assertTrue(c.playerData(normal).armorCheck);
             c.onMessage(op, command); assertTrue(b.last(op, CommandResult.class).success);
-            assertTrue(c.playerData(op).inner.isEmpty()); // server authorizes; only client simulates
         }
-        c.onMessage(normal, new CommandAction(ACTION_ARMOR_CHECK, 0, 0, false)); assertTrue(b.last(normal, CommandResult.class).success); assertFalse(c.playerData(normal).armorCheck);
-        c.saveAll(); assertFalse(new WorldDirtyStorage(temp).loadPlayer(normal).armorCheck);
+        assertFalse(c.playerData(op).armorCheck);
+        c.saveAll(); assertFalse(new WorldDirtyStorage(temp).loadPlayer(op).armorCheck);
+        // Help and current are allowed by default in multiplayer, and can be revoked via permission nodes for non-OPs.
+        c.onMessage(normal, new CommandAction(ACTION_HELP, 0, 0, false)); assertTrue(b.last(normal, CommandResult.class).success);
+        c.onMessage(normal, new CommandAction(ACTION_CURRENT, 0, 0, false)); assertTrue(b.last(normal, CommandResult.class).success);
+        Map<DirtyPermission, Boolean> nodeMap = new EnumMap<DirtyPermission, Boolean>(DirtyPermission.class);
+        nodeMap.put(DirtyPermission.HELP, false);
+        nodeMap.put(DirtyPermission.ARMOR_CHECK, true);
+        nodeMap.put(DirtyPermission.SET, true);
+        b.perms.put(normal, nodeMap);
+        c.onMessage(normal, new CommandAction(ACTION_HELP, 0, 0, false)); assertFalse(b.last(normal, CommandResult.class).success);
+        c.onMessage(op, new CommandAction(ACTION_HELP, 0, 0, false)); assertTrue(b.last(op, CommandResult.class).success);
+        c.onMessage(normal, new CommandAction(ACTION_ARMOR_CHECK, 0, 0, false)); assertTrue(b.last(normal, CommandResult.class).success);
+        assertFalse(c.playerData(normal).armorCheck);
+        c.onMessage(normal, new CommandAction(ACTION_SET_COVERAGE, .5, 0, false)); assertTrue(b.last(normal, CommandResult.class).success);
+        c.onMessage(normal, new CommandAction(ACTION_EFFECT_WET, 30, 1, false)); assertFalse(b.last(normal, CommandResult.class).success);
         b.multiplayer = false;
-        for (byte action = ACTION_SET_COVERAGE; action <= ACTION_EFFECT_DRY; action++) {
+        for (byte action = ACTION_SET_COVERAGE; action <= ACTION_CURRENT; action++) {
             c.onMessage(normal, new CommandAction(action, .75, 3, true)); assertTrue(b.last(normal, CommandResult.class).success);
         }
         UUID single = b.add(); handshake(c, single); assertFalse(b.last(single, ServerHello.class).multiplayer); assertTrue(b.last(single, ServerHello.class).canUseAdminCommands);
         c.onMessage(normal, new CommandAction((byte) 99, 0, 0, false)); assertFalse(b.last(normal, CommandResult.class).success);
+    }
+    @Test void permissionBridgeResolvesBukkitAndArmorUMirrorsLeftLeg() throws Exception {
+        final Map<String, Boolean> bukkitPerms = new HashMap<String, Boolean>();
+        Object mockPlayer = new Object() {
+            @SuppressWarnings("unused")
+            public Object getBukkitEntity() {
+                return new Object() {
+                    public boolean isPermissionSet(String n) { return bukkitPerms.containsKey(n); }
+                    public boolean hasPermission(String n) { return Boolean.TRUE.equals(bukkitPerms.get(n)); }
+                };
+            }
+        };
+        assertNull(PermissionBridge.queryExternal(UUID.randomUUID(), mockPlayer, DirtyPermission.HELP));
+        bukkitPerms.put("dirtyshoe.set", true);
+        assertEquals(Boolean.TRUE, PermissionBridge.queryExternal(UUID.randomUUID(), mockPlayer, DirtyPermission.SET));
+        bukkitPerms.put("dirtyshoe.help", false);
+        assertEquals(Boolean.FALSE, PermissionBridge.queryExternal(UUID.randomUUID(), mockPlayer, DirtyPermission.HELP));
+        for (LegPixel p : LegPixel.ALL) {
+            if (p.leg() == 0) assertEquals(p.u(), p.armorU());
+            else {
+                assertTrue(p.armorU() >= 0 && p.armorU() < 16);
+                if (p.v() >= 4 && p.u() < 4) assertTrue(p.armorU() >= 8 && p.armorU() < 12);
+                if (p.v() >= 4 && p.u() >= 8 && p.u() < 12) assertTrue(p.armorU() >= 0 && p.armorU() < 4);
+            }
+        }
     }
     @Test void serverAutosavesAt600TicksAndLogoutAndForceSavePersist() throws Exception {
         FakeBridge b = new FakeBridge(); DirtyShoeServerCore c = core(b); UUID id = b.add(); handshake(c, id);

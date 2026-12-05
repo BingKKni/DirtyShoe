@@ -5,8 +5,6 @@ import com.google.gson.GsonBuilder;
 import com.google.gson.JsonObject;
 import com.google.gson.JsonParser;
 import io.github.bingkkni.dirtyshoe.core.SurfaceRules;
-import net.minecraft.block.state.IBlockState;
-import net.minecraft.util.ResourceLocation;
 import java.io.File;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
@@ -15,11 +13,17 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
 import java.util.*;
+import net.minecraft.block.Block;
+import net.minecraft.block.BlockStone;
+import net.minecraft.block.state.IBlockState;
+import net.minecraft.init.Blocks;
+import net.minecraft.util.ResourceLocation;
 
 public final class GroundRules {
     public boolean armorCheck = true;
     public Map<String, Double> blocks = new LinkedHashMap<String, Double>();
     public Set<String> dirtyWaterBiomes = new LinkedHashSet<String>(Arrays.asList("minecraft:swampland", "minecraft:mutated_swampland"));
+    private transient IdentityHashMap<Block, Double> factorCache;
 
     public static GroundRules load(File configDir) {
         Path path = new File(configDir, "dirtyshoe.json").toPath();
@@ -58,10 +62,25 @@ public final class GroundRules {
     }
 
     public double factor(IBlockState state) {
-        ResourceLocation key = state.getBlock().getRegistryName();
+        Block block = state.getBlock();
+        if (block == Blocks.STONE && !blocks.containsKey("minecraft:stone")) {
+            BlockStone.EnumType variant = state.getValue(BlockStone.VARIANT);
+            if (variant == BlockStone.EnumType.GRANITE_SMOOTH
+                    || variant == BlockStone.EnumType.DIORITE_SMOOTH
+                    || variant == BlockStone.EnumType.ANDESITE_SMOOTH) {
+                return 0.5;
+            }
+        }
+        if (factorCache == null) factorCache = new IdentityHashMap<Block, Double>();
+        Double cached = factorCache.get(block);
+        if (cached != null) return cached.doubleValue();
+        ResourceLocation key = block.getRegistryName();
         String id = key == null ? "" : key.toString();
         Double explicit = blocks.get(id);
-        if (explicit != null && Double.isFinite(explicit)) return SurfaceRules.clampFactor(explicit);
-        return SurfaceRules.factorByBlockName(id);
+        double resolved = (explicit != null && Double.isFinite(explicit.doubleValue()))
+            ? SurfaceRules.clampFactor(explicit.doubleValue())
+            : SurfaceRules.factorByBlockName(id);
+        factorCache.put(block, Double.valueOf(resolved));
+        return resolved;
     }
 }
