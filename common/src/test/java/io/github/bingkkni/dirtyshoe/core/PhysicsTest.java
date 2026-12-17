@@ -285,4 +285,73 @@ class PhysicsTest {
         powderWash.wash(List.of(layer), all, .5, .05);
         assertEquals(beforePowder * .95, totalDepth(layer), 1e-4);
     }
+    @Test void surfaceRulesCoverAllVersionsAndRespectPrecedence() {
+        // 0.02x glass & natural ice (incl. 26.4 brittle_ice & chiseled_packed_ice)
+        assertEquals(0.02, SurfaceRules.factorByBlockName("minecraft:tinted_glass"));
+        assertEquals(0.02, SurfaceRules.factorByBlockName("minecraft:brittle_ice"));
+        assertEquals(0.02, SurfaceRules.factorByBlockName("minecraft:chiseled_packed_ice"));
+        // 0.15x 26.4 packed ice bricks
+        assertEquals(0.15, SurfaceRules.factorByBlockName("minecraft:packed_ice_bricks"));
+        assertEquals(0.15, SurfaceRules.factorByBlockName("minecraft:packed_ice_brick_stairs"));
+        // 0.2x glazed terracotta (before terracotta) & crystals
+        assertEquals(0.2, SurfaceRules.factorByBlockName("minecraft:white_glazed_terracotta"));
+        assertEquals(0.2, SurfaceRules.factorByBlockName("minecraft:amethyst_block"));
+        assertEquals(0.2, SurfaceRules.factorByBlockName("minecraft:ice_crystal"));
+        // 0.3x snow & 26.4 snow bricks (powder_snow remains 1.0)
+        assertEquals(0.3, SurfaceRules.factorByBlockName("minecraft:snow"));
+        assertEquals(0.3, SurfaceRules.factorByBlockName("minecraft:snow_block"));
+        assertEquals(0.3, SurfaceRules.factorByBlockName("minecraft:snow_bricks"));
+        assertEquals(1.0, SurfaceRules.factorByBlockName("minecraft:powder_snow"));
+        // 0.4x indoor carpet (not moss_carpet) & obsidian
+        assertEquals(0.4, SurfaceRules.factorByBlockName("minecraft:carpet"));
+        assertEquals(0.4, SurfaceRules.factorByBlockName("minecraft:red_carpet"));
+        assertEquals(0.4, SurfaceRules.factorByBlockName("minecraft:obsidian"));
+        // 0.5x smooth/polished, concrete (incl. 1.12.2 & 26.3), quartz, wool (incl. 26.3), metals
+        assertEquals(0.5, SurfaceRules.factorByBlockName("minecraft:polished_calcite_bricks"));
+        assertEquals(0.5, SurfaceRules.factorByBlockName("minecraft:polished_sulfur"));
+        assertEquals(0.5, SurfaceRules.factorByBlockName("minecraft:polished_cinnabar"));
+        assertEquals(0.5, SurfaceRules.factorByBlockName("minecraft:concrete"));
+        assertEquals(0.5, SurfaceRules.factorByBlockName("minecraft:white_concrete"));
+        assertEquals(0.5, SurfaceRules.factorByBlockName("minecraft:white_concrete_stairs"));
+        assertEquals(0.5, SurfaceRules.factorByBlockName("minecraft:blue_wool_slab"));
+        assertEquals(0.5, SurfaceRules.factorByBlockName("minecraft:quartz_pillar"));
+        assertEquals(0.5, SurfaceRules.factorByBlockName("minecraft:iron_block"));
+        // 0.7x cut stone/unoxidized cut copper & calcite (incl. 26.4)
+        assertEquals(0.7, SurfaceRules.factorByBlockName("minecraft:cut_sandstone"));
+        assertEquals(0.7, SurfaceRules.factorByBlockName("minecraft:waxed_cut_copper_slab"));
+        assertEquals(1.0, SurfaceRules.factorByBlockName("minecraft:oxidized_cut_copper"));
+        assertEquals(0.7, SurfaceRules.factorByBlockName("minecraft:calcite"));
+        assertEquals(0.7, SurfaceRules.factorByBlockName("minecraft:calcite_pillar"));
+        // 1.5x concrete powder (before concrete), coal, 26.2 potent_sulfur
+        assertEquals(1.5, SurfaceRules.factorByBlockName("minecraft:concrete_powder"));
+        assertEquals(1.5, SurfaceRules.factorByBlockName("minecraft:white_concrete_powder"));
+        assertEquals(1.5, SurfaceRules.factorByBlockName("minecraft:coal_block"));
+        assertEquals(1.5, SurfaceRules.factorByBlockName("minecraft:potent_sulfur"));
+        // 1.4x suspicious_sand, packed_mud, nylium
+        assertEquals(1.4, SurfaceRules.factorByBlockName("minecraft:suspicious_sand"));
+        assertEquals(1.4, SurfaceRules.factorByBlockName("minecraft:packed_mud"));
+        assertEquals(1.4, SurfaceRules.factorByBlockName("minecraft:crimson_nylium"));
+        // 1.3x suspicious_gravel, leaf_litter, sculk, dripstone, 26.2 sulfur
+        assertEquals(1.3, SurfaceRules.factorByBlockName("minecraft:suspicious_gravel"));
+        assertEquals(1.3, SurfaceRules.factorByBlockName("minecraft:leaf_litter"));
+        assertEquals(1.3, SurfaceRules.factorByBlockName("minecraft:sculk"));
+        assertEquals(1.3, SurfaceRules.factorByBlockName("minecraft:dripstone_block"));
+        assertEquals(1.3, SurfaceRules.factorByBlockName("minecraft:sulfur"));
+        // 1.2x cobbled_deepslate, moss/pale_moss, blackstone, tuff, cinnabar, sandstone, terracotta (incl. 1.8/1.12), cracked
+        assertEquals(1.2, SurfaceRules.factorByBlockName("minecraft:cobbled_deepslate_stairs"));
+        assertEquals(1.2, SurfaceRules.factorByBlockName("minecraft:moss_carpet"));
+        assertEquals(1.2, SurfaceRules.factorByBlockName("minecraft:pale_moss_block"));
+        assertEquals(1.2, SurfaceRules.factorByBlockName("minecraft:blackstone"));
+        assertEquals(1.2, SurfaceRules.factorByBlockName("minecraft:tuff"));
+        assertEquals(1.2, SurfaceRules.factorByBlockName("minecraft:cinnabar"));
+        assertEquals(1.2, SurfaceRules.factorByBlockName("minecraft:red_sandstone"));
+        assertEquals(1.2, SurfaceRules.factorByBlockName("minecraft:terracotta"));
+        assertEquals(1.2, SurfaceRules.factorByBlockName("minecraft:stained_hardened_clay"));
+        assertEquals(1.2, SurfaceRules.factorByBlockName("minecraft:cracked_polished_blackstone_bricks"));
+        assertEquals(1.2, SurfaceRules.factorByBlockName("minecraft:hay_block"));
+        assertEquals(1.2, SurfaceRules.factorByBlockName("minecraft:raw_iron_block"));
+        // Default 1.0x
+        assertEquals(1.0, SurfaceRules.factorByBlockName("minecraft:stone"));
+        assertEquals(1.0, SurfaceRules.factorByBlockName("minecraft:oak_planks"));
+    }
 }
