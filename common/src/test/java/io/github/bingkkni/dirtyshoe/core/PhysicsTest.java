@@ -1,312 +1,456 @@
 package io.github.bingkkni.dirtyshoe.core;
 
-import org.junit.jupiter.api.Test;
+import io.github.bingkkni.dirtyshoe.core.physics.Climate;
+import io.github.bingkkni.dirtyshoe.core.physics.LegPixel;
+import io.github.bingkkni.dirtyshoe.core.physics.SoilLayer;
+import io.github.bingkkni.dirtyshoe.core.physics.SoilState;
+import io.github.bingkkni.dirtyshoe.core.physics.SurfaceRules;
+import io.github.bingkkni.dirtyshoe.core.protocol.DirtyShoeCodec;
+import io.github.bingkkni.dirtyshoe.core.protocol.DirtyShoeProtocol;
+import io.github.bingkkni.dirtyshoe.core.session.CommandInput;
 import java.util.Arrays;
 import java.util.List;
-import static org.junit.jupiter.api.Assertions.*;
+import org.junit.jupiter.api.Test;
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertSame;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class PhysicsTest {
-    @Test void armorToggleBypassesEquipmentAndRestoresItsExistingSoil() {
-        SoilState s = new SoilState(42);
-        s.boots = new SoilLayer(); s.leggings = new SoilLayer();
-        Arrays.fill(s.outer.original, 0xffb6a58d);
-        s.boots.hit(0, 0, true);
-        assertSame(s.boots, s.target(0));
-        s.armorCheck = false;
-        assertSame(s.outer, s.target(0)); assertSame(s.outer, s.exposed(0));
-        assertEquals(List.of(s.outer, s.inner), s.layers());
-        s.walk(32000, 1);
-        boolean[] mask = new boolean[LegPixel.COUNT]; Arrays.fill(mask, true);
-        s.stain(mask, .5, .8, 0x617b64);
-        s.shake();
-        new SoilState.WashSession(42).wash(s.layers(), mask, .5, .05);
-        assertEquals(.3, s.boots.depth[0], 1e-6);
-        assertEquals(0, s.leggings.concentration());
-        assertTrue(s.outer.concentration() > 0);
-        s.outer.clear(); s.inner.clear();
-        s.rightOuter = false;
-        assertSame(s.inner, s.target(0));
-        s.armorCheck = true;
-        assertSame(s.boots, s.target(0)); assertSame(s.boots, s.exposed(0));
-        assertEquals(4, s.layers().size());
-    }
     private static double totalDepth(SoilLayer layer) {
-        double sum = 0;
+        double sum = 0.0;
+
         for (float depth : layer.depth) sum += depth;
         return sum;
     }
-    @Test void weatherUsesFiveTickClockAcrossBoundariesAndCaps() {
+
+    @Test
+    void armorToggleBypassesEquipmentAndRestoresItsExistingSoil() {
+        SoilState s = new SoilState(42L);
+        boolean[] mask = new boolean[LegPixel.Const.COUNT];
+
+        s.boots = new SoilLayer();
+        s.leggings = new SoilLayer();
+        Arrays.fill(s.outer.original, SoilLayer.Const.DEFAULT_ORIGINAL_ARGB);
+        s.boots.hit(0, 0, true);
+        assertSame(s.boots, s.target(0));
+        s.armorCheck = false;
+        assertSame(s.outer, s.target(0));
+        assertSame(s.outer, s.exposed(0));
+        assertEquals(List.of(s.outer, s.inner), s.layers());
+        s.walk(32000, 1);
+        Arrays.fill(mask, true);
+        s.stain(mask, 0.5, 0.8, 0x617b64);
+        s.shake();
+        new SoilState.WashSession(42L).wash(s.layers(), mask, 0.5, 0.05);
+        assertEquals(0.3, s.boots.depth[0], 1e-6);
+        assertEquals(0, s.leggings.concentration());
+        assertTrue(s.outer.concentration() > 0);
+        s.outer.clear();
+        s.inner.clear();
+        s.rightOuter = false;
+        assertSame(s.inner, s.target(0));
+        s.armorCheck = true;
+        assertSame(s.boots, s.target(0));
+        assertSame(s.boots, s.exposed(0));
+        assertEquals(4, s.layers().size());
+    }
+
+    @Test
+    void weatherUsesFiveTickClockAcrossBoundariesAndCaps() {
         Climate c = new Climate();
-        c.tick(.20, false, false, false, .75, 1);
+
+        c.tick(0.20, false, false, false, 0.75, 1.0, true, 0.0);
         assertEquals(0, c.wet);
-        c.tick(.05, false, false, false, .75, 1);
-        assertEquals(.03, c.wet, 1e-8);
-        c.tick(.15, false, false, false, .75, 1);
-        c.tick(.10, false, false, false, 0, 1);
-        assertEquals(.015, c.wet, 1e-8);
-        c.tick(10, false, false, false, .75, 1);
-        assertEquals(1, c.wet, 1e-8);
-        c.tick(2, false, false, false, 1, 1);
+        c.tick(0.05, false, false, false, 0.75, 1.0, true, 0.0);
+        assertEquals(0.03, c.wet, 1e-8);
+        c.tick(0.15, false, false, false, 0.75, 1.0, true, 0.0);
+        c.tick(0.10, false, false, false, 0.0, 1.0, true, 0.0);
+        assertEquals(0.015, c.wet, 1e-8);
+        c.tick(10.0, false, false, false, 0.75, 1.0, true, 0.0);
+        assertEquals(1.0, c.wet, 1e-8);
+        c.tick(2.0, false, false, false, 1.0, 1.0, true, 0.0);
         assertEquals(1.25, c.wet, 1e-8);
-        c.tick(.25, false, false, false, .75, 1);
+        c.tick(0.25, false, false, false, 0.75, 1.0, true, 0.0);
         assertEquals(1.235, c.wet, 1e-8);
-        c.tick(5, false, false, false, .75, 1);
-        assertEquals(1, c.wet, 1e-8);
-        c.tick(20, false, false, false, 0, 1);
-        assertEquals(0, c.wet, 1e-8);
+        c.tick(5.0, false, false, false, 0.75, 1.0, true, 0.0);
+        assertEquals(1.0, c.wet, 1e-8);
+        c.tick(20.0, false, false, false, 0.0, 1.0, true, 0.0);
+        assertEquals(0.0, c.wet, 1e-8);
     }
-    @Test void stationaryRatesAreThirtyPercentIncludingWaterResidue() {
+
+    @Test
+    void stationaryRatesAreThirtyPercentIncludingWaterResidue() {
         Climate c = new Climate();
-        c.tick(.25, false, true, false, .75, 1, false);
-        assertEquals(.009, c.wet, 1e-8);
-        assertEquals(.045, c.dry, 1e-8);
-        c.tick(.25, false, false, false, 0, 1, false);
-        assertEquals(.0045, c.wet, 1e-8);
-        assertEquals(.036, c.dry, 1e-8);
-        c.tick(.25, true, false, false, 0, 1, false);
-        assertEquals(0, c.dry, 1e-8);
-        c.tick(.05, false, false, false, 0, 1, false);
-        assertEquals(.75, c.wet, 1e-8);
-        c.tick(10, false, false, false, 0, 1, false);
-        assertEquals(.5, c.wet, 1e-8);
         Climate thunder = new Climate();
-        thunder.tick(.25, false, false, false, 1, 1, false);
-        assertEquals(.012, thunder.wet, 1e-8);
+
+        c.tick(0.25, false, true, false, 0.75, 1.0, false, 0.0);
+        assertEquals(0.009, c.wet, 1e-8);
+        assertEquals(0.045, c.dry, 1e-8);
+        c.tick(0.25, false, false, false, 0.0, 1.0, false, 0.0);
+        assertEquals(0.0045, c.wet, 1e-8);
+        assertEquals(0.036, c.dry, 1e-8);
+        c.tick(0.25, true, false, false, 0.0, 1.0, false, 0.0);
+        assertEquals(0.0, c.dry, 1e-8);
+        c.tick(0.05, false, false, false, 0.0, 1.0, false, 0.0);
+        assertEquals(0.75, c.wet, 1e-8);
+        c.tick(10.0, false, false, false, 0.0, 1.0, false, 0.0);
+        assertEquals(0.5, c.wet, 1e-8);
+        thunder.tick(0.25, false, false, false, 1.0, 1.0, false, 0.0);
+        assertEquals(0.012, thunder.wet, 1e-8);
     }
-    @Test void wetGroundFormulaMatchesExamplesAndAllSurfaceTypes() {
+
+    @Test
+    void wetGroundFormulaMatchesExamplesAndAllSurfaceTypes() {
         Climate c = new Climate();
-        c.wetCommand.set(2, -1); c.refresh();
+
+        c.wetCommand.set(2, -1);
+        c.refresh();
         assertEquals(1.825, c.ordinaryMultiplier(1.1), 1e-8);
-        assertEquals(1.75, c.ordinaryMultiplier(1), 1e-8);
-        assertEquals(1.375, c.ordinaryMultiplier(.5), 1e-8);
-        c.wetCommand.set(5, -1); c.refresh();
+        assertEquals(1.75, c.ordinaryMultiplier(1.0), 1e-8);
+        assertEquals(1.375, c.ordinaryMultiplier(0.5), 1e-8);
+        c.wetCommand.set(5, -1);
+        c.refresh();
         assertEquals(4.09375, c.ordinaryMultiplier(1.1), 1e-8);
-        c.dryCommand.set(2, -1); c.refresh();
-        assertEquals(4.09375 * .5, c.ordinaryMultiplier(1.1), 1e-8);
-        c.wetCommand.set(0, 0); c.dryCommand.set(0, 0); c.refresh();
+        c.dryCommand.set(2, -1);
+        c.refresh();
+        assertEquals(4.09375 * 0.5, c.ordinaryMultiplier(1.1), 1e-8);
+        c.wetCommand.set(0, 0);
+        c.dryCommand.set(0, 0);
+        c.refresh();
         assertEquals(1.1, c.ordinaryMultiplier(1.1), 1e-8);
-        assertEquals(.5, c.ordinaryMultiplier(.5), 1e-8);
+        assertEquals(0.5, c.ordinaryMultiplier(0.5), 1e-8);
     }
-    @Test void randomCleaningFadesScatteredPixelsAndPreservesLooseProportion() {
-        SoilLayer layer = new SoilLayer(); boolean[] mask = new boolean[LegPixel.COUNT];
-        for (int i = 0; i < 100; i++) { layer.hit(i, 0, true); mask[i] = true; }
-        var wash = new SoilState.WashSession(42);
-        long version = layer.version;
-        assertEquals(0, wash.wash(List.of(layer), mask, .5, .05));
-        assertEquals(28.5, totalDepth(layer), 1e-5);
-        int changed = 0; boolean late = false;
+
+    @Test
+    void randomCleaningFadesScatteredPixelsAndPreservesLooseProportion() {
+        SoilLayer layer = new SoilLayer();
+        boolean[] mask = new boolean[LegPixel.Const.COUNT];
+        SoilState.WashSession wash = new SoilState.WashSession(42L);
+        long version;
+        int changed = 0;
+        boolean late = false;
+
         for (int i = 0; i < 100; i++) {
-            if (layer.depth[i] < .29) { changed++; late |= i >= 50; }
-            assertTrue(layer.dirty(i));
-            assertEquals(.3, layer.loose[i] / layer.depth[i], 1e-6);
+            layer.hit(i, 0, true);
+            mask[i] = true;
         }
-        assertEquals(30, changed); assertTrue(late); assertTrue(layer.version > version);
+        version = layer.version;
+        assertEquals(0, wash.wash(List.of(layer), mask, 0.5, 0.05));
+        assertEquals(28.5, totalDepth(layer), 1e-5);
+        for (int i = 0; i < 100; i++) {
+            if (layer.depth[i] < 0.29f) {
+                changed++;
+                late |= i >= 50;
+            }
+            assertTrue(layer.dirty(i));
+            assertEquals(0.3, layer.loose[i] / layer.depth[i], 1e-6);
+        }
+        assertEquals(30, changed);
+        assertTrue(late);
+        assertTrue(layer.version > version);
     }
-    @Test void layerPriorityIsLocalAndSmallTravelAccumulates() {
-        SoilLayer outer = new SoilLayer(), inner = new SoilLayer();
-        outer.hit(0, 0, true); inner.hit(0, 0, true); inner.hit(1, 0, true);
-        boolean[] mask = new boolean[LegPixel.COUNT]; mask[0] = mask[1] = true;
-        var wash = new SoilState.WashSession(42);
-        wash.wash(List.of(outer, inner), mask, .2, .05);
-        assertEquals(.3, outer.depth[0], 1e-6);
-        wash.wash(List.of(outer, inner), mask, .3, .05);
-        assertEquals(.3, inner.depth[0], 1e-6);
-        for (int n = 0; n < 3; n++) wash.wash(List.of(outer, inner), mask, .5, .05);
-        assertTrue(outer.dirty(0)); assertTrue(inner.depth[1] < .3f);
-        assertEquals(.3, inner.depth[0], 1e-6);
+
+    @Test
+    void layerPriorityIsLocalAndSmallTravelAccumulates() {
+        SoilLayer outer = new SoilLayer();
+        SoilLayer inner = new SoilLayer();
+        boolean[] mask = new boolean[LegPixel.Const.COUNT];
+        SoilState.WashSession wash = new SoilState.WashSession(42L);
+
+        outer.hit(0, 0, true);
+        inner.hit(0, 0, true);
+        inner.hit(1, 0, true);
+        mask[0] = true;
+        mask[1] = true;
+        wash.wash(List.of(outer, inner), mask, 0.2, 0.05);
+        assertEquals(0.3, outer.depth[0], 1e-6);
+        wash.wash(List.of(outer, inner), mask, 0.3, 0.05);
+        assertEquals(0.3, inner.depth[0], 1e-6);
+        for (int n = 0; n < 3; n++) wash.wash(List.of(outer, inner), mask, 0.5, 0.05);
+        assertTrue(outer.dirty(0));
+        assertTrue(inner.depth[1] < 0.3f);
+        assertEquals(0.3, inner.depth[0], 1e-6);
     }
-    @Test void lavaWashesTenPixelsInTwoBlocksWithoutTouchingDrySkin() {
-        SoilLayer layer = new SoilLayer(); boolean[] wet = new boolean[LegPixel.COUNT];
+
+    @Test
+    void lavaWashesTenPixelsInTwoBlocksWithoutTouchingDrySkin() {
+        SoilLayer layer = new SoilLayer();
+        boolean[] wet = new boolean[LegPixel.Const.COUNT];
+        SoilState.WashSession wash = new SoilState.WashSession(1L);
+
         for (int i = 0; i < 11; i++) layer.hit(i, 0, true);
         Arrays.fill(wet, 0, 10, true);
-        var wash = new SoilState.WashSession();
-        assertEquals(0, wash.wash(List.of(layer), wet, 0, .30));
-        assertEquals(0, wash.wash(List.of(layer), wet, .5, .30));
+        assertEquals(0, wash.wash(List.of(layer), wet, 0.0, 0.30));
+        assertEquals(0, wash.wash(List.of(layer), wet, 0.5, 0.30));
         assertEquals(2.1, totalDepth(layer) - layer.depth[10], 1e-6);
-        for (int i = 0; i < 3; i++) wash.wash(List.of(layer), wet, .5, .30);
+        for (int i = 0; i < 3; i++) wash.wash(List.of(layer), wet, 0.5, 0.30);
         assertTrue(layer.dirty(10));
-        assertEquals(0, layer.coverage(i -> wet[i]));
+        assertEquals(0.0, layer.coverage(i -> wet[i]));
     }
-    @Test void waterUsesFractionalFixedBudgetAndNeverRoundsEveryStepUp() {
-        SoilLayer layer = new SoilLayer(); boolean[] wet = new boolean[LegPixel.COUNT];
-        for (int i = 0; i < 10; i++) { layer.hit(i, 0, true); wet[i] = true; }
-        var wash = new SoilState.WashSession();
-        assertEquals(0, wash.wash(List.of(layer), wet, .5, .05));
-        assertEquals(0, wash.wash(List.of(layer), wet, .5, .05));
+
+    @Test
+    void waterUsesFractionalFixedBudgetAndNeverRoundsEveryStepUp() {
+        SoilLayer layer = new SoilLayer();
+        boolean[] wet = new boolean[LegPixel.Const.COUNT];
+        SoilState.WashSession wash = new SoilState.WashSession(2L);
+
+        for (int i = 0; i < 10; i++) {
+            layer.hit(i, 0, true);
+            wet[i] = true;
+        }
+        assertEquals(0, wash.wash(List.of(layer), wet, 0.5, 0.05));
+        assertEquals(0, wash.wash(List.of(layer), wet, 0.5, 0.05));
         assertEquals(2.7, totalDepth(layer), 1e-6);
-        for (int n = 0; n < 18; n++) wash.wash(List.of(layer), wet, .5, .05);
-        assertEquals(0, layer.concentration());
+        for (int n = 0; n < 18; n++) wash.wash(List.of(layer), wet, 0.5, 0.05);
+        assertEquals(0.0, layer.concentration());
     }
-    @Test void cleaningStartsOutsideAndPreservesCoveredInnerLayerUntilBudgetReachesIt() {
-        var outer = new SoilLayer(); var inner = new SoilLayer();
-        outer.hit(0, 0, true); inner.hit(0, 0, true);
-        boolean[] mask = new boolean[LegPixel.COUNT]; mask[0] = true;
-        new SoilState.WashSession().wash(List.of(outer, inner), mask, .5, .5);
-        assertFalse(outer.dirty(0)); assertTrue(inner.dirty(0));
+
+    @Test
+    void cleaningStartsOutsideAndPreservesCoveredInnerLayerUntilBudgetReachesIt() {
+        SoilLayer outer = new SoilLayer();
+        SoilLayer inner = new SoilLayer();
+        boolean[] mask = new boolean[LegPixel.Const.COUNT];
+
+        outer.hit(0, 0, true);
+        inner.hit(0, 0, true);
+        mask[0] = true;
+        new SoilState.WashSession(3L).wash(List.of(outer, inner), mask, 0.5, 0.5);
+        assertFalse(outer.dirty(0));
+        assertTrue(inner.dirty(0));
     }
-    @Test void rainAndWetnessTakeMaximumAndDecayContinuously() {
-        Climate c = new Climate(); c.tick(.05, true, false, false, 0, 1);
-        c.tick(.05, false, false, false, 0, 1);
-        assertEquals(.75, c.wet, 1e-8);
-        c.tick(3, false, false, false, 0, 1); assertEquals(.5, c.wet, 1e-8);
-        c.tick(12, false, false, false, 0, 1); assertEquals(.3, c.wet, 1e-8);
-        c.tick(1, false, false, false, 1, 1); assertEquals(.3 - .3 / 45, c.wet, 1e-8);
-        c.tick(7, false, false, false, 1, 1); assertEquals(1.25, c.wet, 1e-8);
-        assertEquals(3.8125, c.ordinaryMultiplier(), 1e-8);
-        assertEquals(.35, Climate.decay(12, .75), 1e-8);
+
+    @Test
+    void rainAndWetnessTakeMaximumAndDecayContinuously() {
+        Climate c = new Climate();
+
+        c.tick(0.05, true, false, false, 0.0, 1.0, true, 0.0);
+        c.tick(0.05, false, false, false, 0.0, 1.0, true, 0.0);
+        assertEquals(0.75, c.wet, 1e-8);
+        c.tick(3.0, false, false, false, 0.0, 1.0, true, 0.0);
+        assertEquals(0.5, c.wet, 1e-8);
+        c.tick(12.0, false, false, false, 0.0, 1.0, true, 0.0);
+        assertEquals(0.3, c.wet, 1e-8);
+        c.tick(1.0, false, false, false, 1.0, 1.0, true, 0.0);
+        assertEquals(0.3 - 0.3 / 45.0, c.wet, 1e-8);
+        c.tick(7.0, false, false, false, 1.0, 1.0, true, 0.0);
+        assertEquals(1.25, c.wet, 1e-8);
+        assertEquals(3.8125, c.ordinaryMultiplier(1.0), 1e-8);
+        assertEquals(0.35, Climate.decay(12.0, 0.75), 1e-8);
     }
-    @Test void displayRoundingDoesNotQuantizeTheNetherOrManualComparison() {
-        Climate c = new Climate(); c.tick(.05, false, false, false, 0, .35);
-        assertEquals(3, Climate.level(c.dry)); assertEquals(.35, c.ordinaryMultiplier(), 1e-8);
-        c.dryCommand.set(3, -1); c.refresh(); assertEquals(.25, c.ordinaryMultiplier(), 1e-8);
-        c.wetCommand.set(5, -1); c.dryCommand.set(2, -1); c.tick(.05, false, false, false, 0, 1);
-        assertEquals(1.90625, c.ordinaryMultiplier(), 1e-8);
-        c.dryCommand.set(255, -1); c.refresh(); assertEquals(0, c.ordinaryMultiplier());
+
+    @Test
+    void displayRoundingDoesNotQuantizeTheNetherOrManualComparison() {
+        Climate c = new Climate();
+
+        c.tick(0.05, false, false, false, 0.0, 0.35, true, 0.0);
+        assertEquals(3, Climate.level(c.dry));
+        assertEquals(0.35, c.ordinaryMultiplier(1.0), 1e-8);
+        c.dryCommand.set(3, -1);
+        c.refresh();
+        assertEquals(0.25, c.ordinaryMultiplier(1.0), 1e-8);
+        c.wetCommand.set(5, -1);
+        c.dryCommand.set(2, -1);
+        c.tick(0.05, false, false, false, 0.0, 1.0, true, 0.0);
+        assertEquals(1.90625, c.ordinaryMultiplier(1.0), 1e-8);
+        c.dryCommand.set(255, -1);
+        c.refresh();
+        assertEquals(0.0, c.ordinaryMultiplier(1.0));
     }
-    @Test void hiddenManualEffectKeepsItsOwnCountdownAndReturnsAfterEnvironmentWeakens() {
-        Climate c = new Climate(); c.wetCommand.set(2, 120);
-        c.tick(8, false, false, false, 1, 1);
-        assertEquals(1.25, c.wet); assertEquals(112, c.wetCommand.remaining);
-        c.tick(.05, false, false, false, 0, 1);
-        c.tick(20, false, false, false, 0, 1);
-        assertEquals(.5, c.wet); assertEquals(2, c.wetCommand.level);
-        c.tick(100, false, false, false, 0, 1);
-        assertEquals(0, c.wetCommand.level); assertEquals(0, c.wet);
+
+    @Test
+    void hiddenManualEffectKeepsItsOwnCountdownAndReturnsAfterEnvironmentWeakens() {
+        Climate c = new Climate();
+
+        c.wetCommand.set(2, 120.0);
+        c.tick(8.0, false, false, false, 1.0, 1.0, true, 0.0);
+        assertEquals(1.25, c.wet);
+        assertEquals(112.0, c.wetCommand.remaining);
+        c.tick(0.05, false, false, false, 0.0, 1.0, true, 0.0);
+        c.tick(20.0, false, false, false, 0.0, 1.0, true, 0.0);
+        assertEquals(0.5, c.wet);
+        assertEquals(2, c.wetCommand.level);
+        c.tick(100.0, false, false, false, 0.0, 1.0, true, 0.0);
+        assertEquals(0, c.wetCommand.level);
+        assertEquals(0.0, c.wet);
     }
-    @Test void lavaBuildsGraduallyAndWaterQuenchesIt() {
-        Climate c = new Climate(); c.tick(.20, false, true, false, 0, 1);
-        assertEquals(1, c.ordinaryMultiplier());
-        c.tick(.05, false, true, false, 0, 1);
-        assertEquals(.85, c.ordinaryMultiplier(), 1e-8);
-        c.tick(1.5, false, true, false, 0, 1); assertEquals(1, c.dry, 1e-8);
-        c.tick(.25, false, false, false, 0, 1); assertEquals(.97, c.dry, 1e-8);
-        c.tick(.25, true, false, true, 0, 1); assertEquals(.845, c.dry, 1e-8);
-        c.tick(1.75, true, false, true, 0, 1); assertEquals(0, c.dry, 1e-8);
+
+    @Test
+    void lavaBuildsGraduallyAndWaterQuenchesIt() {
+        Climate c = new Climate();
+
+        c.tick(0.20, false, true, false, 0.0, 1.0, true, 0.0);
+        assertEquals(1.0, c.ordinaryMultiplier(1.0));
+        c.tick(0.05, false, true, false, 0.0, 1.0, true, 0.0);
+        assertEquals(0.85, c.ordinaryMultiplier(1.0), 1e-8);
+        c.tick(1.5, false, true, false, 0.0, 1.0, true, 0.0);
+        assertEquals(1.0, c.dry, 1e-8);
+        c.tick(0.25, false, false, false, 0.0, 1.0, true, 0.0);
+        assertEquals(0.97, c.dry, 1e-8);
+        c.tick(0.25, true, false, true, 0.0, 1.0, true, 0.0);
+        assertEquals(0.845, c.dry, 1e-8);
+        c.tick(1.75, true, false, true, 0.0, 1.0, true, 0.0);
+        assertEquals(0.0, c.dry, 1e-8);
     }
-    @Test void hitsDarkenByThirtyTwentyTwentyThenFiveAndArmorProtectsUntilSeventy() {
-        SoilState state = new SoilState(42); state.boots = new SoilLayer();
-        for (int n = 0; n < 2; n++) { assertSame(state.boots, state.target(0)); state.target(0).hit(0, 0, true); }
-        assertEquals(.5, state.boots.depth[0], 1e-6);
+
+    @Test
+    void hitsDarkenByThirtyTwentyTwentyThenFiveAndArmorProtectsUntilSeventy() {
+        SoilState state = new SoilState(42L);
+
+        state.boots = new SoilLayer();
+        for (int n = 0; n < 2; n++) {
+            assertSame(state.boots, state.target(0));
+            state.target(0).hit(0, 0, true);
+        }
+        assertEquals(0.5, state.boots.depth[0], 1e-6);
         state.target(0).hit(0, 0, true);
-        assertEquals(.7, state.boots.depth[0], 1e-6); assertSame(state.inner, state.target(0));
-        state.boots.hit(0, 0, true); assertEquals(.75, state.boots.depth[0], 1e-6);
+        assertEquals(0.7, state.boots.depth[0], 1e-6);
+        assertSame(state.inner, state.target(0));
+        state.boots.hit(0, 0, true);
+        assertEquals(0.75, state.boots.depth[0], 1e-6);
         for (int n = 0; n < 100; n++) state.boots.hit(0, 0, true);
-        assertEquals(.95, state.boots.depth[0], 1e-6);
+        assertEquals(0.95, state.boots.depth[0], 1e-6);
     }
-    @Test void jumpingCannotRemoveAdheredDustOrSwampStains() {
-        SoilLayer l = new SoilLayer(); l.hit(0, 0, true); l.hit(1, 0x304c23, false);
-        for (int n = 0; n < 10000; n++) l.shake();
-        assertEquals(.21, l.depth[0], 1e-5); assertEquals(.3, l.depth[1], 1e-6);
-    }
-    @Test void swampCoverageIsCappedLocallyAndExistingHigherCoverageIsNotWashedAway() {
-        SoilState s = new SoilState(1); boolean[] mask = new boolean[LegPixel.COUNT];
-        Arrays.fill(mask, 0, 100, true);
-        for (int n = 0; n < 100; n++) s.stain(mask, .08, .5, 0x617b64);
-        assertEquals(.5, s.inner.coverage(i -> mask[i]), 1e-8);
-        assertEquals(0, s.inner.coverage(i -> !mask[i]));
-        for (int n = 0; n < 100; n++) s.stain(mask, .08, .8, 0x617b64);
-        assertEquals(.8, s.inner.coverage(i -> mask[i]), 1e-8);
-        for (int n = 0; n < 10; n++) s.stain(mask, .08, .5, 0x617b64);
-        assertEquals(.8, s.inner.coverage(i -> mask[i]), 1e-8);
-    }
-    @Test void commandsKeepCoverageAndConcentrationIndependent() {
-        SoilState s = new SoilState(1); s.setCoverage(.5);
-        assertEquals(.5, s.inner.coverage(i -> true));
-        assertEquals(.3, s.inner.concentration(), 1e-6);
-        assertTrue(s.setConcentration(.9)); assertEquals(.5, s.inner.coverage(i -> true));
-        assertEquals(.9, s.inner.concentration(), 1e-6);
-        s.setCoverage(0); assertFalse(s.setConcentration(.3));
-    }
-    @Test void waterCanWashDustThatArrivesAfterEnteringWithCleanSkin() {
-        SoilLayer l = new SoilLayer(); boolean[] mask = new boolean[LegPixel.COUNT]; mask[0] = true;
-        var wash = new SoilState.WashSession();
-        wash.observe(List.of(l), mask);
-        wash.wash(List.of(l), mask, .5, .05);
+
+    @Test
+    void jumpingCannotRemoveAdheredDustOrSwampStains() {
+        SoilLayer l = new SoilLayer();
+
         l.hit(0, 0, true);
-        for (int n = 0; n < 20; n++) wash.wash(List.of(l), mask, .5, .05);
+        l.hit(1, 0x304c23, false);
+        for (int n = 0; n < 10000; n++) l.shake();
+        assertEquals(0.21, l.depth[0], 1e-5);
+        assertEquals(0.3, l.depth[1], 1e-6);
+    }
+
+    @Test
+    void swampCoverageIsCappedLocallyAndExistingHigherCoverageIsNotWashedAway() {
+        SoilState s = new SoilState(1L);
+        boolean[] mask = new boolean[LegPixel.Const.COUNT];
+
+        Arrays.fill(mask, 0, 100, true);
+        for (int n = 0; n < 100; n++) s.stain(mask, 0.08, 0.5, 0x617b64);
+        assertEquals(0.5, s.inner.coverage(i -> mask[i]), 1e-8);
+        assertEquals(0.0, s.inner.coverage(i -> !mask[i]));
+        for (int n = 0; n < 100; n++) s.stain(mask, 0.08, 0.8, 0x617b64);
+        assertEquals(0.8, s.inner.coverage(i -> mask[i]), 1e-8);
+        for (int n = 0; n < 10; n++) s.stain(mask, 0.08, 0.5, 0x617b64);
+        assertEquals(0.8, s.inner.coverage(i -> mask[i]), 1e-8);
+    }
+
+    @Test
+    void commandsKeepCoverageAndConcentrationIndependent() {
+        SoilState s = new SoilState(1L);
+
+        s.setCoverage(0.5);
+        assertEquals(0.5, s.inner.coverage(i -> true));
+        assertEquals(0.3, s.inner.concentration(), 1e-6);
+        assertTrue(s.setConcentration(0.9));
+        assertEquals(0.5, s.inner.coverage(i -> true));
+        assertEquals(0.9, s.inner.concentration(), 1e-6);
+        s.setCoverage(0.0);
+        assertFalse(s.setConcentration(0.3));
+    }
+
+    @Test
+    void waterCanWashDustThatArrivesAfterEnteringWithCleanSkin() {
+        SoilLayer l = new SoilLayer();
+        boolean[] mask = new boolean[LegPixel.Const.COUNT];
+        SoilState.WashSession wash = new SoilState.WashSession(4L);
+
+        mask[0] = true;
+        wash.observe(List.of(l), mask);
+        wash.wash(List.of(l), mask, 0.5, 0.05);
+        l.hit(0, 0, true);
+        for (int n = 0; n < 20; n++) wash.wash(List.of(l), mask, 0.5, 0.05);
         assertFalse(l.dirty(0));
     }
-    @Test void sourceColorsControlAdhesionWithoutReclassifyingDirtyPixels() {
+
+    @Test
+    void sourceColorsControlAdhesionWithoutReclassifyingDirtyPixels() {
         assertEquals(1.08, SoilLayer.colorMultiplier(0xffffffff));
         assertEquals(1.08, SoilLayer.colorMultiplier(0xfff5f5dc));
-        assertEquals(.86, SoilLayer.colorMultiplier(0xff151515));
-        assertEquals(.86, SoilLayer.colorMultiplier(0xff6b4423));
-        assertEquals(1, SoilLayer.colorMultiplier(0xffe8b98c));
+        assertEquals(0.86, SoilLayer.colorMultiplier(0xff151515));
+        assertEquals(0.86, SoilLayer.colorMultiplier(0xff6b4423));
+        assertEquals(1.0, SoilLayer.colorMultiplier(0xffe8b98c));
     }
-    @Test void snowAndPowderSnowWetnessDecayAlignsWithFiveTickClock() {
+
+    @Test
+    void snowAndPowderSnowWetnessDecayAlignsWithFiveTickClock() {
         Climate c = new Climate();
-        c.tick(.05, false, false, false, 0, 1, true, .5);
-        assertEquals(.5, c.wet, 1e-8);
-        assertEquals(2, Climate.level(c.wet));
-        assertEquals(-1, c.remaining(true), 1e-8);
-        // Stepping from ordinary snow (50%) into powder snow (30%) decays smoothly toward 30%.
-        c.tick(.20, false, false, false, 0, 1, true, .3);
-        assertEquals(.475, c.wet, 1e-8);
-        assertEquals(-1, c.remaining(true), 1e-8);
-        c.tick(2.0, false, false, false, 0, 1, true, .3);
-        assertEquals(.3, c.wet, 1e-8);
-        assertEquals(-1, c.remaining(true), 1e-8);
-        // Leaving powder snow decays -10% per 20 ticks (1s) while moving.
-        c.tick(1.0, false, false, false, 0, 1, true, 0);
-        assertEquals(.2, c.wet, 1e-8);
-        assertEquals(2.0, c.remaining(true), 1e-8);
-        c.tick(2.0, false, false, false, 0, 1, true, 0);
-        assertEquals(0, c.wet, 1e-8);
-        // Ordinary snow decays at 30% rate while stationary (-3% per 20 ticks).
         Climate still = new Climate();
-        still.tick(.05, false, false, false, 0, 1, false, .5);
-        assertEquals(.5, still.wet, 1e-8);
-        still.tick(.20, false, false, false, 0, 1, false, 0);
-        assertEquals(.4925, still.wet, 1e-8);
-        still.tick(.75, false, false, false, 0, 1, false, 0);
-        assertEquals(.47, still.wet, 1e-8);
-        assertTrue(still.remaining(true) > 15);
+
+        c.tick(0.05, false, false, false, 0.0, 1.0, true, 0.5);
+        assertEquals(0.5, c.wet, 1e-8);
+        assertEquals(2, Climate.level(c.wet));
+        assertEquals(-1.0, c.remaining(true), 1e-8);
+        c.tick(0.20, false, false, false, 0.0, 1.0, true, 0.3);
+        assertEquals(0.475, c.wet, 1e-8);
+        assertEquals(-1.0, c.remaining(true), 1e-8);
+        c.tick(2.0, false, false, false, 0.0, 1.0, true, 0.3);
+        assertEquals(0.3, c.wet, 1e-8);
+        assertEquals(-1.0, c.remaining(true), 1e-8);
+        c.tick(1.0, false, false, false, 0.0, 1.0, true, 0.0);
+        assertEquals(0.2, c.wet, 1e-8);
+        assertEquals(2.0, c.remaining(true), 1e-8);
+        c.tick(2.0, false, false, false, 0.0, 1.0, true, 0.0);
+        assertEquals(0.0, c.wet, 1e-8);
+        still.tick(0.05, false, false, false, 0.0, 1.0, false, 0.5);
+        assertEquals(0.5, still.wet, 1e-8);
+        still.tick(0.20, false, false, false, 0.0, 1.0, false, 0.0);
+        assertEquals(0.4925, still.wet, 1e-8);
+        still.tick(0.75, false, false, false, 0.0, 1.0, false, 0.0);
+        assertEquals(0.47, still.wet, 1e-8);
+        assertTrue(still.remaining(true) > 15.0);
     }
-    @Test void snowWashingRespectsContactMaskAndConfiguredRates() {
+
+    @Test
+    void snowWashingRespectsContactMaskAndConfiguredRates() {
         SoilLayer layer = new SoilLayer();
-        boolean[] lower = new boolean[LegPixel.COUNT];
-        for (int i = 0; i < LegPixel.COUNT; i++) {
+        boolean[] lower = new boolean[LegPixel.Const.COUNT];
+        boolean[] all = new boolean[LegPixel.Const.COUNT];
+        double upperBefore = 0.0;
+        double upperAfter = 0.0;
+        double lowerBefore;
+        double beforePowder;
+
+        for (int i = 0; i < LegPixel.Const.COUNT; i++) {
             layer.hit(i, 0, true);
-            lower[i] = LegPixel.ALL.get(i).height() <= 2;
+            lower[i] = LegPixel.ALL.get(i).height() <= 2.0;
         }
-        double upperBefore = 0;
-        for (int i = 0; i < LegPixel.COUNT; i++) if (!lower[i]) upperBefore += layer.depth[i];
-        double lowerBefore = totalDepth(layer) - upperBefore;
-        var snowWash = new SoilState.WashSession(7);
-        snowWash.wash(List.of(layer), lower, .5, .02);
-        double upperAfter = 0;
-        for (int i = 0; i < LegPixel.COUNT; i++) if (!lower[i]) upperAfter += layer.depth[i];
+        for (int i = 0; i < LegPixel.Const.COUNT; i++) {
+            if (!lower[i]) upperBefore += layer.depth[i];
+        }
+        lowerBefore = totalDepth(layer) - upperBefore;
+        new SoilState.WashSession(7L).wash(List.of(layer), lower, 0.5, 0.02);
+        for (int i = 0; i < LegPixel.Const.COUNT; i++) {
+            if (!lower[i]) upperAfter += layer.depth[i];
+        }
         assertEquals(upperBefore, upperAfter, 1e-6);
-        assertEquals(lowerBefore * .98, totalDepth(layer) - upperAfter, 1e-4);
-        var powderWash = new SoilState.WashSession(7);
-        boolean[] all = new boolean[LegPixel.COUNT];
+        assertEquals(lowerBefore * 0.98, totalDepth(layer) - upperAfter, 1e-4);
         Arrays.fill(all, true);
-        double beforePowder = totalDepth(layer);
-        powderWash.wash(List.of(layer), all, .5, .05);
-        assertEquals(beforePowder * .95, totalDepth(layer), 1e-4);
+        beforePowder = totalDepth(layer);
+        new SoilState.WashSession(7L).wash(List.of(layer), all, 0.5, 0.05);
+        assertEquals(beforePowder * 0.95, totalDepth(layer), 1e-4);
     }
-    @Test void surfaceRulesCoverAllVersionsAndRespectPrecedence() {
-        // 0.02x glass & natural ice (incl. 26.4 brittle_ice & chiseled_packed_ice)
+
+    @Test
+    void surfaceRulesCoverAllVersionsAndRespectPrecedence() {
         assertEquals(0.02, SurfaceRules.factorByBlockName("minecraft:tinted_glass"));
         assertEquals(0.02, SurfaceRules.factorByBlockName("minecraft:brittle_ice"));
         assertEquals(0.02, SurfaceRules.factorByBlockName("minecraft:chiseled_packed_ice"));
-        // 0.15x 26.4 packed ice bricks
         assertEquals(0.15, SurfaceRules.factorByBlockName("minecraft:packed_ice_bricks"));
         assertEquals(0.15, SurfaceRules.factorByBlockName("minecraft:packed_ice_brick_stairs"));
-        // 0.2x glazed terracotta (before terracotta) & crystals
         assertEquals(0.2, SurfaceRules.factorByBlockName("minecraft:white_glazed_terracotta"));
         assertEquals(0.2, SurfaceRules.factorByBlockName("minecraft:amethyst_block"));
         assertEquals(0.2, SurfaceRules.factorByBlockName("minecraft:ice_crystal"));
-        // 0.3x snow & 26.4 snow bricks (powder_snow remains 1.0)
         assertEquals(0.3, SurfaceRules.factorByBlockName("minecraft:snow"));
         assertEquals(0.3, SurfaceRules.factorByBlockName("minecraft:snow_block"));
         assertEquals(0.3, SurfaceRules.factorByBlockName("minecraft:snow_bricks"));
         assertEquals(1.0, SurfaceRules.factorByBlockName("minecraft:powder_snow"));
-        // 0.4x indoor carpet (not moss_carpet) & obsidian
         assertEquals(0.4, SurfaceRules.factorByBlockName("minecraft:carpet"));
         assertEquals(0.4, SurfaceRules.factorByBlockName("minecraft:red_carpet"));
         assertEquals(0.4, SurfaceRules.factorByBlockName("minecraft:obsidian"));
-        // 0.5x smooth/polished, concrete (incl. 1.12.2 & 26.3), quartz, wool (incl. 26.3), metals
         assertEquals(0.5, SurfaceRules.factorByBlockName("minecraft:polished_calcite_bricks"));
         assertEquals(0.5, SurfaceRules.factorByBlockName("minecraft:polished_sulfur"));
         assertEquals(0.5, SurfaceRules.factorByBlockName("minecraft:polished_cinnabar"));
@@ -316,28 +460,23 @@ class PhysicsTest {
         assertEquals(0.5, SurfaceRules.factorByBlockName("minecraft:blue_wool_slab"));
         assertEquals(0.5, SurfaceRules.factorByBlockName("minecraft:quartz_pillar"));
         assertEquals(0.5, SurfaceRules.factorByBlockName("minecraft:iron_block"));
-        // 0.7x cut stone/unoxidized cut copper & calcite (incl. 26.4)
         assertEquals(0.7, SurfaceRules.factorByBlockName("minecraft:cut_sandstone"));
         assertEquals(0.7, SurfaceRules.factorByBlockName("minecraft:waxed_cut_copper_slab"));
         assertEquals(1.0, SurfaceRules.factorByBlockName("minecraft:oxidized_cut_copper"));
         assertEquals(0.7, SurfaceRules.factorByBlockName("minecraft:calcite"));
         assertEquals(0.7, SurfaceRules.factorByBlockName("minecraft:calcite_pillar"));
-        // 1.5x concrete powder (before concrete), coal, 26.2 potent_sulfur
         assertEquals(1.5, SurfaceRules.factorByBlockName("minecraft:concrete_powder"));
         assertEquals(1.5, SurfaceRules.factorByBlockName("minecraft:white_concrete_powder"));
         assertEquals(1.5, SurfaceRules.factorByBlockName("minecraft:coal_block"));
         assertEquals(1.5, SurfaceRules.factorByBlockName("minecraft:potent_sulfur"));
-        // 1.4x suspicious_sand, packed_mud, nylium
         assertEquals(1.4, SurfaceRules.factorByBlockName("minecraft:suspicious_sand"));
         assertEquals(1.4, SurfaceRules.factorByBlockName("minecraft:packed_mud"));
         assertEquals(1.4, SurfaceRules.factorByBlockName("minecraft:crimson_nylium"));
-        // 1.3x suspicious_gravel, leaf_litter, sculk, dripstone, 26.2 sulfur
         assertEquals(1.3, SurfaceRules.factorByBlockName("minecraft:suspicious_gravel"));
         assertEquals(1.3, SurfaceRules.factorByBlockName("minecraft:leaf_litter"));
         assertEquals(1.3, SurfaceRules.factorByBlockName("minecraft:sculk"));
         assertEquals(1.3, SurfaceRules.factorByBlockName("minecraft:dripstone_block"));
         assertEquals(1.3, SurfaceRules.factorByBlockName("minecraft:sulfur"));
-        // 1.2x cobbled_deepslate, moss/pale_moss, blackstone, tuff, cinnabar, sandstone, terracotta (incl. 1.8/1.12), cracked
         assertEquals(1.2, SurfaceRules.factorByBlockName("minecraft:cobbled_deepslate_stairs"));
         assertEquals(1.2, SurfaceRules.factorByBlockName("minecraft:moss_carpet"));
         assertEquals(1.2, SurfaceRules.factorByBlockName("minecraft:pale_moss_block"));
@@ -350,17 +489,24 @@ class PhysicsTest {
         assertEquals(1.2, SurfaceRules.factorByBlockName("minecraft:cracked_polished_blackstone_bricks"));
         assertEquals(1.2, SurfaceRules.factorByBlockName("minecraft:hay_block"));
         assertEquals(1.2, SurfaceRules.factorByBlockName("minecraft:raw_iron_block"));
-        // Default 1.0x
         assertEquals(1.0, SurfaceRules.factorByBlockName("minecraft:stone"));
         assertEquals(1.0, SurfaceRules.factorByBlockName("minecraft:oak_planks"));
     }
 
-    @Test void washThresholdKeepsDirtyCountExactAndEncodable() throws Exception {
-        // 16-bit quantized 0.30f/0.50f/0.70f leave +7.63e-6 after 0.05 wash steps, strictly inside (1e-7, 1e-5].
+    @Test
+    void washThresholdKeepsDirtyCountExactAndEncodable() throws Exception {
         SoilLayer layer = new SoilLayer();
-        layer.restorePixel(0, 19661 / 65535f, 0, 0x171719, 1);
-        layer.restorePixel(1, 32768 / 65535f, 0, 0x171719, 2);
-        layer.restorePixel(2, 45875 / 65535f, 0, 0x171719, 3);
+        SoilState state = new SoilState(7L);
+        SoilState reloaded = new SoilState(8L);
+        boolean[] all = new boolean[LegPixel.Const.COUNT];
+        SoilState.WashSession wash = new SoilState.WashSession(9L);
+        SoilLayer shaken = new SoilLayer();
+        DirtyShoeCodec.PlayerPersistenceData saved;
+        DirtyShoeCodec.PlayerPersistenceData decoded;
+
+        layer.restorePixel(0, 19661 / 65535f, 0, SoilLayer.Const.DEFAULT_TINT_RGB, 1);
+        layer.restorePixel(1, 32768 / 65535f, 0, SoilLayer.Const.DEFAULT_TINT_RGB, 2);
+        layer.restorePixel(2, 45875 / 65535f, 0, SoilLayer.Const.DEFAULT_TINT_RGB, 3);
         for (int n = 0; n < 6; n++) layer.wash(0, 0.05);
         for (int n = 0; n < 10; n++) layer.wash(1, 0.05);
         for (int n = 0; n < 14; n++) layer.wash(2, 0.05);
@@ -368,36 +514,49 @@ class PhysicsTest {
         assertTrue(layer.isEmpty());
         for (int i = 0; i < 3; i++) assertFalse(layer.dirty(i));
 
-        // Full walk -> save/reload -> water wash -> encode/decode round-trip must never corrupt packet encoding.
-        SoilState state = new SoilState(7);
-        Arrays.fill(state.outer.original, 0xffb6a58d);
+        Arrays.fill(state.outer.original, SoilLayer.Const.DEFAULT_ORIGINAL_ARGB);
         state.walk(2000, 1.0);
-        var saved = DirtyShoeCodec.decodePlayerData(DirtyShoeCodec.encodePlayerData(
+        saved = DirtyShoeCodec.decodePlayerData(DirtyShoeCodec.encodePlayerData(
             DirtyShoeCodec.PlayerPersistenceData.capture(state, new Climate())));
-        SoilState reloaded = new SoilState(8);
-        Arrays.fill(reloaded.outer.original, 0xffb6a58d);
+        Arrays.fill(reloaded.outer.original, SoilLayer.Const.DEFAULT_ORIGINAL_ARGB);
         saved.applyTo(reloaded, new Climate());
 
-        boolean[] all = new boolean[LegPixel.COUNT];
         Arrays.fill(all, true);
-        var wash = new SoilState.WashSession(9);
         for (int step = 0; step < 300 && (!reloaded.inner.isEmpty() || !reloaded.outer.isEmpty()); step++) {
             wash.wash(reloaded.layers(), all, 0.5, 0.05);
-            // Every intermediate snapshot must encode and decode cleanly on the server.
-            var decoded = DirtyShoeCodec.decodePlayerData(DirtyShoeCodec.encodePlayerData(
+            decoded = DirtyShoeCodec.decodePlayerData(DirtyShoeCodec.encodePlayerData(
                 DirtyShoeCodec.PlayerPersistenceData.capture(reloaded, new Climate())));
-            assertEquals(reloaded.inner.dirtyCount(), decoded.inner.dirtyCount());
-            assertEquals(reloaded.outer.dirtyCount(), decoded.outer.dirtyCount());
+            assertEquals(reloaded.inner.dirtyCount(), decoded.inner().dirtyCount());
+            assertEquals(reloaded.outer.dirtyCount(), decoded.outer().dirtyCount());
         }
         assertTrue(reloaded.inner.isEmpty());
         assertTrue(reloaded.outer.isEmpty());
 
-        // Shake crossing the dirty threshold must also keep dirtyCount exact and clean out residuals.
-        SoilLayer shaken = new SoilLayer();
-        shaken.restorePixel(5, 0.00001002f, 0.00001002f, 0x171719, 1);
+        shaken.restorePixel(5, 0.00001002f, 0.00001002f, SoilLayer.Const.DEFAULT_TINT_RGB, 1);
         shaken.shake();
         assertEquals(0, shaken.dirtyCount());
-        assertEquals(0f, shaken.depth[5]);
-        assertEquals(0f, shaken.loose[5]);
+        assertEquals(0.0f, shaken.depth[5]);
+        assertEquals(0.0f, shaken.loose[5]);
+    }
+
+    @Test
+    void commandInputRejectsInvalidInputsAndFormatsLevels() {
+        assertEquals(0.5, CommandInput.parsePercent("50%").orElseThrow(), 1e-8);
+        assertEquals(1.0, CommandInput.parsePercent("100").orElseThrow(), 1e-8);
+        assertTrue(CommandInput.parsePercent("-1%").isEmpty());
+        assertTrue(CommandInput.parsePercent("101%").isEmpty());
+        assertTrue(CommandInput.parsePercent("NaN").isEmpty());
+        assertEquals(-1.0, CommandInput.parseDuration("infinity").orElseThrow(), 1e-8);
+        assertEquals(60.0, CommandInput.parseDuration("60").orElseThrow(), 1e-8);
+        assertTrue(CommandInput.parseDuration("0").isEmpty());
+        assertTrue(CommandInput.parseDuration("-5").isEmpty());
+        assertTrue(CommandInput.isValidAction(DirtyShoeProtocol.Action.SET_COVERAGE, 0.5, 0));
+        assertFalse(CommandInput.isValidAction(DirtyShoeProtocol.Action.SET_COVERAGE, 1.5, 0));
+        assertFalse(CommandInput.isValidAction(DirtyShoeProtocol.Action.EFFECT_WET, -5.0, 2));
+        assertFalse(CommandInput.isValidAction(DirtyShoeProtocol.Action.EFFECT_DRY, 30.0, 256));
+        assertEquals("IV", CommandInput.formatLevel(4));
+        assertEquals("11", CommandInput.formatLevel(11));
+        assertTrue(CommandInput.isProgrammerArt(List.of("vanilla", "minecraft:programmer_art")));
+        assertFalse(CommandInput.isProgrammerArt(List.of("vanilla")));
     }
 }

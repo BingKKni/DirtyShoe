@@ -1,0 +1,345 @@
+package io.github.bingkkni.dirtyshoe.core.physics;
+
+import java.util.Arrays;
+import java.util.function.IntPredicate;
+
+// 单层脏污像素网格（皮肤内层、皮肤外层、靴子或护腿各独立持有一份）
+public final class SoilLayer {
+    // 脏污层物理阈值与底色倍率常量
+    public static final class Const {
+        public static final int DEFAULT_ORIGINAL_ARGB = 0xffb6a58d; // 默认占位底色 ARGB
+        public static final int DEFAULT_TINT_RGB = 0x171719; // 默认普通灰尘 RGB 色调
+        public static final float DIRTY_THRESHOLD = 0.00001f; // 判定像素带污渍的最低浓度阈值
+        public static final float MAX_DEPTH = 0.95f; // 单像素最大脏污浓度上限
+        public static final float LOOSE_RATIO = 0.3f; // 浮尘占新增灰尘浓度的比例
+        public static final float SHAKE_DECAY = 0.005f; // 单次干燥跳跃抖落浮尘的比例
+        public static final double WASH_EPSILON = 1e-7; // 清洗归零的浮点容差
+        public static final int MIN_ALPHA = 16; // 判定贴图原像素非透明的最小 Alpha 通道值
+        public static final int MAX_HITS_ACCUM = 127; // 单像素运行期累计命中次数上限
+        public static final int MAX_HITS_BYTE = 255; // 单像素序列化字节可表示的命中次数上限
+        public static final double BRIGHT_MULTIPLIER = 1.08; // 浅色材质灰尘显色倍率
+        public static final double DARK_MULTIPLIER = 0.86; // 深色材质灰尘显色倍率
+        public static final double NORMAL_MULTIPLIER = 1.0; // 中性色及自然肤色灰尘显色倍率
+
+        private Const() {}
+    }
+
+    public final float[] depth = new float[LegPixel.Const.COUNT];
+    public final float[] loose = new float[LegPixel.Const.COUNT];
+    public final int[] tint = new int[LegPixel.Const.COUNT];
+    public final int[] original = new int[LegPixel.Const.COUNT];
+    private final byte[] hits = new byte[LegPixel.Const.COUNT];
+    private int dirtyCount;
+    public long version;
+
+    // 初始化干净的脏污层并填充默认占位底色与默认灰尘色调
+    public SoilLayer() {
+        Arrays.fill(original, Const.DEFAULT_ORIGINAL_ARGB);
+        Arrays.fill(tint, Const.DEFAULT_TINT_RGB);
+    }
+
+    // 获取指定像素的无符号命中次数，越界返回 0
+    public int hits(int i) {
+        return i >= 0 && i < hits.length ? Byte.toUnsignedInt(hits[i]) : 0;
+    }
+
+    // 获取当前处于脏污状态的像素总数
+    public int dirtyCount() {
+        return dirtyCount;
+    }
+
+    // 判断整层是否完全干净
+    public boolean isEmpty() {
+        return dirtyCount == 0;
+    }
+
+    // 判断指定像素在原始皮肤或护甲贴图上是否存在可见像素
+    public boolean exists(int i) {
+        return (original[i] >>> 24) >= Const.MIN_ALPHA;
+    }
+
+    // 判断指定像素浓度是否超过可见脏污阈值
+    public boolean dirty(int i) {
+        return depth[i] > Const.DIRTY_THRESHOLD;
+    }
+
+    // 判断是否存在既有效又带污渍的像素，避免纯干净状态仍触发贴图合成
+    public boolean hasVisibleSoil() {
+        if (dirtyCount == 0) return false;
+        for (int i = 0; i < depth.length; i++) {
+            if (exists(i) && dirty(i)) return true;
+        }
+        return false;
+    }
+
+    // 从存档或同步包恢复单个像素并同步维护脏像素计数
+    public void restorePixel(int i, float d, float l, int rgb, int h) {
+        boolean wasDirty;
+        boolean nowDirty;
+
+        if (i < 0 || i >= depth.length) return;
+        wasDirty = dirty(i);
+        // 规范化深度、浮尘上限、颜色掩码与无符号命中次数
+        depth[i] = clamp(d);
+        loose[i] = Math.min(depth[i], clamp(l));
+        tint[i] = rgb & 0xffffff;
+        hits[i] = (byte) Math.max(0, Math.min(Const.MAX_HITS_BYTE, h));
+        nowDirty = dirty(i);
+        if (!wasDirty && nowDirty) dirtyCount++;
+        else if (wasDirty && !nowDirty) dirtyCount--;
+        version++;
+    }
+
+    // 整体复制另一层的脏污数据，不覆盖目标层已采样的原始贴图颜色
+    public void copyFrom(SoilLayer other) {
+        System.arraycopy(other.depth, 0, depth, 0, depth.length);
+        System.arraycopy(other.loose, 0, loose, 0, loose.length);
+        System.arraycopy(other.tint, 0, tint, 0, tint.length);
+        System.arraycopy(other.hits, 0, hits, 0, hits.length);
+        dirtyCount = other.dirtyCount;
+        version++;
+    }
+
+    // 按视觉差异就地刷新远端同步数据，仅在污渍变化时递增版本号以减少贴图重传
+    public boolean copyVisualIfChanged(SoilLayer incoming) {
+        boolean changed;
+        boolean d1;
+        boolean d2;
+
+        if (incoming == null) {
+            if (dirtyCount == 0) return false;
+            clear();
+            return true;
+        }
+        changed = dirtyCount != incoming.dirtyCount;
+        if (!changed) {
+            for (int i = 0; i < depth.length; i++) {
+                d1 = dirty(i);
+                d2 = incoming.dirty(i);
+                if (d1 != d2 || (d2 && (depth[i] != incoming.depth[i] || tint[i] != incoming.tint[i]))) {
+                    changed = true;
+                    break;
+                }
+            }
+        }
+        if (!changed) return false;
+        System.arraycopy(incoming.depth, 0, depth, 0, depth.length);
+        Arrays.fill(loose, 0.0f);
+        System.arraycopy(incoming.tint, 0, tint, 0, tint.length);
+        Arrays.fill(hits, (byte) 0);
+        dirtyCount = incoming.dirtyCount;
+        // 远端贴图可能尚未加载完成，先补齐占位底色保证收到的脏污立即可渲染
+        for (int i = 0; i < depth.length; i++) {
+            if (dirty(i) && !exists(i)) original[i] = Const.DEFAULT_ORIGINAL_ARGB;
+        }
+        version++;
+        return true;
+    }
+
+    // 写入远端同步过来的单像素视觉污渍并确保在贴图采样前也可渲染
+    public void applyVisualPixel(int i, float d, int rgb) {
+        if (i < 0 || i >= depth.length) return;
+        restorePixel(i, d, 0.0f, rgb, 0);
+        if (dirty(i) && !exists(i)) original[i] = Const.DEFAULT_ORIGINAL_ARGB;
+    }
+
+    // 计算满足掩码条件的有效像素中已沾污的面积比例
+    public double coverage(IntPredicate mask) {
+        int total = 0;
+        int dirty = 0;
+
+        for (int i = 0; i < depth.length; i++) {
+            if (exists(i) && mask.test(i)) {
+                total++;
+                if (dirty(i)) dirty++;
+            }
+        }
+        // 用已脏有效像素数除以总有效像素数得到覆盖率
+        return total == 0 ? 0.0 : (double) dirty / total;
+    }
+
+    // 计算全部有效脏污像素的平均浓度
+    public double concentration() {
+        int n = 0;
+        double sum = 0.0;
+
+        if (dirtyCount == 0) return 0.0;
+        for (int i = 0; i < depth.length; i++) {
+            if (exists(i) && dirty(i)) {
+                sum += depth[i];
+                n++;
+            }
+        }
+        return n == 0 ? 0.0 : sum / n;
+    }
+
+    // 统计满足掩码条件的有效像素总数
+    public int count(IntPredicate mask) {
+        int n = 0;
+
+        for (int i = 0; i < depth.length; i++) {
+            if (exists(i) && mask.test(i)) n++;
+        }
+        return n;
+    }
+
+    // 对指定像素施加一次沾染，随累计命中次数递减单次增浓幅度
+    public void hit(int i, int color, boolean floating) {
+        int hit = Byte.toUnsignedInt(hits[i]);
+        float increment;
+
+        // 首次沾染增幅最大，随后逐步放缓至微增档位
+        increment = hit == 0 ? 0.30f : hit < 3 ? 0.20f : 0.05f;
+        add(i, increment, color, floating);
+        hits[i] = (byte) Math.min(Const.MAX_HITS_ACCUM, hit + 1);
+    }
+
+    // 叠加浓度并按新增占比混色，浮尘同步计入可被跳跃抖落的松散分量
+    private void add(int i, float increment, int color, boolean floating) {
+        float before = depth[i];
+        float after;
+        boolean wasDirty;
+
+        // 累加浓度并截断到单像素上限
+        after = Math.min(Const.MAX_DEPTH, before + increment);
+        if (after <= before) return;
+        wasDirty = dirty(i);
+        // 按本次新增厚度占总厚度的比例与新污渍颜色混合
+        tint[i] = mix(tint[i], color, (after - before) / after);
+        depth[i] = after;
+        // 若属于普通浮尘，按固定比例记入松散可抖落分量
+        if (floating) loose[i] += (after - before) * Const.LOOSE_RATIO;
+        if (!wasDirty && dirty(i)) dirtyCount++;
+        version++;
+    }
+
+    // 清洗指定像素的污渍并保持松散浮尘比例不变，返回实际洗掉的浓度
+    public double wash(int i, double amount) {
+        float before = depth[i];
+        float after;
+
+        if (amount <= 0.0 || !dirty(i)) return 0.0;
+        // 扣减本次清洗量得到剩余浓度
+        after = (float) (before - amount);
+        // 量化读盘后的像素多次扣减可能残留极小浮点尾数，跌破脏污阈值即彻底清零以保证编码脏计数一致
+        if (amount >= before - Const.WASH_EPSILON || !(after > Const.DIRTY_THRESHOLD)) {
+            clear(i);
+            return before;
+        }
+        depth[i] = after;
+        // 按剩余浓度比例同步缩减松散浮尘量
+        loose[i] *= after / before;
+        hits[i] = hitsForDepth(after);
+        version++;
+        return before - after;
+    }
+
+    // 清空单个像素的脏污记录
+    public void clear(int i) {
+        if (dirty(i)) dirtyCount--;
+        depth[i] = 0.0f;
+        loose[i] = 0.0f;
+        hits[i] = 0;
+        version++;
+    }
+
+    // 清空整层所有脏污记录
+    public void clear() {
+        Arrays.fill(depth, 0.0f);
+        Arrays.fill(loose, 0.0f);
+        Arrays.fill(hits, (byte) 0);
+        dirtyCount = 0;
+        version++;
+    }
+
+    // 干燥跳跃时抖落少量浮尘，不影响已固着灰尘与浑水污渍
+    public void shake() {
+        float loss;
+        boolean wasDirty;
+
+        if (dirtyCount == 0) return;
+        for (int i = 0; i < depth.length; i++) {
+            if (loose[i] <= 0.0f) continue;
+            wasDirty = dirty(i);
+            // 按当前剩余浮尘量的固定比例计算单次抖落损失
+            loss = loose[i] * Const.SHAKE_DECAY;
+            loose[i] -= loss;
+            depth[i] -= loss;
+            // 抖落后跨过脏污阈值时必须清零残值，防止后续编码计数错位
+            if (wasDirty && !dirty(i)) {
+                dirtyCount--;
+                depth[i] = 0.0f;
+                loose[i] = 0.0f;
+                hits[i] = 0;
+            }
+            version++;
+        }
+    }
+
+    // 将所有已脏像素统一调整到目标浓度（由指令调用）
+    public void setDepth(float value) {
+        for (int i = 0; i < depth.length; i++) {
+            if (!dirty(i)) continue;
+            // 用否定大于判断可同时拦截 NaN 与低于脏污阈值的数值
+            if (!(value > Const.DIRTY_THRESHOLD)) {
+                clear(i);
+                continue;
+            }
+            depth[i] = value;
+            // 浮尘量不得超过新浓度对应的松散上限
+            loose[i] = Math.min(loose[i], value * Const.LOOSE_RATIO);
+            hits[i] = hitsForDepth(value);
+        }
+        version++;
+    }
+
+    // 根据浓度区间反推对应的命中档位
+    private static byte hitsForDepth(float value) {
+        return (byte) (value < 0.3f ? 1 : value < 0.5f ? 2 : value < 0.7f ? 3 : 4);
+    }
+
+    // 将浮点浓度限制在有效范围并过滤 NaN
+    private static float clamp(float value) {
+        return Float.isNaN(value) ? 0.0f : Math.max(0.0f, Math.min(1.0f, value));
+    }
+
+    // 按权重线性插值混合两个 RGB 颜色
+    public static int mix(int a, int b, float f) {
+        int r;
+        int g;
+        int bl;
+
+        // 分别对红、绿、蓝三通道执行线性插值
+        r = Math.round(((a >> 16) & 255) * (1.0f - f) + ((b >> 16) & 255) * f);
+        g = Math.round(((a >> 8) & 255) * (1.0f - f) + ((b >> 8) & 255) * f);
+        bl = Math.round((a & 255) * (1.0f - f) + (b & 255) * f);
+        return (r << 16) | (g << 8) | bl;
+    }
+
+    // 根据原始像素亮度与色相计算灰尘显色/附着倍率
+    public static double colorMultiplier(int argb) {
+        double r;
+        double g;
+        double b;
+        double brightness;
+        boolean warmSkin;
+
+        // 归一化 RGB 通道并按感知亮度公式计算明度
+        r = ((argb >> 16) & 255) / 255.0;
+        g = ((argb >> 8) & 255) / 255.0;
+        b = (argb & 255) / 255.0;
+        brightness = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+        // 暖色中等饱和度肤色优先判定为标准倍率，避免误归入浅米色或深棕色区间
+        warmSkin = r > 0.48 && r > g && g > b && r - g < 0.28 && g - b < 0.24 && b > 0.22 && brightness > 0.43;
+        if (warmSkin) return Const.NORMAL_MULTIPLIER;
+        // 高亮低饱和浅色更容易显脏
+        if (brightness > 0.78 && Math.max(r, Math.max(g, b)) - Math.min(r, Math.min(g, b)) < 0.22) {
+            return Const.BRIGHT_MULTIPLIER;
+        }
+        // 低亮度或深棕暗色显脏较弱
+        if (brightness < 0.24 || (r > g && g >= b && brightness < 0.43)) {
+            return Const.DARK_MULTIPLIER;
+        }
+        return Const.NORMAL_MULTIPLIER;
+    }
+}

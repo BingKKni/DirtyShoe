@@ -1,0 +1,83 @@
+package io.github.bingkkni.dirtyshoe.client.render;
+
+import com.mojang.blaze3d.pipeline.RenderPipeline;
+import com.mojang.blaze3d.vertex.PoseStack;
+import net.minecraft.client.model.Model;
+import net.minecraft.client.renderer.RenderPipelines;
+import net.minecraft.client.renderer.SubmitNodeCollector;
+import net.minecraft.client.renderer.rendertype.LayeringTransform;
+import net.minecraft.client.renderer.rendertype.RenderSetup;
+import net.minecraft.client.renderer.rendertype.RenderType;
+import net.minecraft.client.renderer.texture.OverlayTexture;
+import net.minecraft.resources.Identifier;
+
+// MC 26.1 专用护甲灰尘半透明渲染管线与模型提交适配层
+public final class DustRenderTypes {
+    // 渲染管线标识、透明裁剪阈值与绘制提交顺序常量
+    public static final class Const {
+        public static final Identifier PIPELINE_ID = Identifier.parse("dirtyshoe:pipeline/armor_dust"); // 自定义渲染管线注册 ID
+        public static final String RENDER_TYPE_NAME = "dirtyshoe_armor_dust"; // 渲染层名称
+        public static final float ALPHA_CUTOUT = 0.001f; // 透明裁剪阈值，防止透明像素写入深度缓冲
+        public static final int ARMOR_SUBMIT_ORDER = 20; // 护甲覆盖层提交顺序（确保晚于原版护甲绘制）
+
+        private Const() {}
+    }
+
+    private static final RenderPipeline PIPELINE = RenderPipelines.register(buildPipeline());
+
+    private DustRenderTypes() {}
+
+    // 显式触发类静态初始化以在客户端启动阶段注册渲染管线
+    public static void init() {}
+
+    // 基于 26.1 原版半透明护甲管线复制状态并附加 ALPHA_CUTOUT 宏
+    private static RenderPipeline buildPipeline() {
+        RenderPipeline base = RenderPipelines.ARMOR_TRANSLUCENT;
+        RenderPipeline.Builder builder = RenderPipeline.builder()
+            .withLocation(Const.PIPELINE_ID)
+            .withVertexShader(base.getVertexShader())
+            .withFragmentShader(base.getFragmentShader())
+            .withShaderDefine("ALPHA_CUTOUT", Const.ALPHA_CUTOUT)
+            .withCull(base.isCull())
+            .withPolygonMode(base.getPolygonMode())
+            .withVertexFormat(base.getVertexFormat(), base.getVertexFormatMode())
+            .withColorTargetState(base.getColorTargetState())
+            .withDepthStencilState(base.getDepthStencilState());
+
+        base.getShaderDefines().flags().forEach(builder::withShaderDefine);
+        base.getSamplers().forEach(builder::withSampler);
+        base.getUniforms().forEach(u -> {
+            if (u.textureFormat() != null) builder.withUniform(u.name(), u.type(), u.textureFormat());
+            else builder.withUniform(u.name(), u.type());
+        });
+        return builder.build();
+    }
+
+    // 为动态护甲灰尘贴图构造启用视图 Z 偏移与半透明排序的 RenderType
+    public static RenderType armor(Identifier texture) {
+        return RenderType.create(
+            Const.RENDER_TYPE_NAME,
+            RenderSetup.builder(PIPELINE)
+                .withTexture("Sampler0", texture)
+                .useLightmap()
+                .useOverlay()
+                .setLayeringTransform(LayeringTransform.VIEW_OFFSET_Z_LAYERING)
+                .sortOnUpload()
+                .createRenderSetup()
+        );
+    }
+
+    // 按 MC 26.1 的 submitModel 签名向节点收集器提交护甲灰尘覆盖模型
+    public static <S> void submitArmorModel(
+        SubmitNodeCollector collector,
+        Model<? super S> model,
+        S state,
+        PoseStack pose,
+        RenderType renderType,
+        int light
+    ) {
+        collector.order(Const.ARMOR_SUBMIT_ORDER).submitModel(
+            model, state, pose, renderType, light, OverlayTexture.NO_OVERLAY, -1, null, 0, null
+        );
+    }
+}

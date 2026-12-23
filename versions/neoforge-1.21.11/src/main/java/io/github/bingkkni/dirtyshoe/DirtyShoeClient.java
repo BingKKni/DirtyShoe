@@ -1,93 +1,83 @@
 package io.github.bingkkni.dirtyshoe;
 
+import io.github.bingkkni.dirtyshoe.client.ClientPlatform;
+import io.github.bingkkni.dirtyshoe.client.ClientRuntime;
+import io.github.bingkkni.dirtyshoe.client.DirtyCommands;
+import io.github.bingkkni.dirtyshoe.client.render.DustRenderTypes;
+import io.github.bingkkni.dirtyshoe.network.ClientPacketDispatch;
+import io.github.bingkkni.dirtyshoe.network.DirtyShoePayload;
+import java.nio.file.Path;
 import net.minecraft.client.Minecraft;
-import net.minecraft.network.Connection;
+import net.minecraft.client.resources.model.EquipmentClientInfo;
+import net.minecraft.resources.Identifier;
+import net.minecraft.world.item.ItemStack;
 import net.neoforged.api.distmarker.Dist;
 import net.neoforged.bus.api.IEventBus;
 import net.neoforged.fml.common.Mod;
+import net.neoforged.fml.loading.FMLPaths;
+import net.neoforged.neoforge.client.ClientHooks;
 import net.neoforged.neoforge.client.event.ClientPlayerNetworkEvent;
 import net.neoforged.neoforge.client.event.ClientTickEvent;
 import net.neoforged.neoforge.client.event.RegisterClientCommandsEvent;
 import net.neoforged.neoforge.client.event.RegisterRenderPipelinesEvent;
+import net.neoforged.neoforge.client.network.ClientPacketDistributor;
 import net.neoforged.neoforge.common.NeoForge;
-import org.slf4j.Logger;
-import org.slf4j.LoggerFactory;
+import net.neoforged.neoforge.event.GameShuttingDownEvent;
 
+// NeoForge 1.21.11 仅在物理客户端加载的客户端模组入口
 @Mod(value = "dirtyshoe", dist = Dist.CLIENT)
 public final class DirtyShoeClient {
-    public static final Logger LOG = LoggerFactory.getLogger("DirtyShoe");
-    private static DirtyShoeEngine engine;
-    private static GroundRules rules;
-    private static Connection sessionConnection;
-
-    public static DirtyShoeEngine engine() { return engine; }
-    public static void beforeDisconnect() { if (engine != null) engine.session.beforeDisconnect(); }
-    public static boolean deferDisconnect(Runnable close) { return engine != null && engine.session.deferDisconnect(close); }
-    public static void onRespawnAfterDeath() {
-        if (engine != null) {
-            engine.soil.clearSkinOnly();
-            engine.climate.clear();
-            engine.teleport();
+    private static final ClientPlatform PLATFORM = new ClientPlatform() { // NeoForge 客户端平台适配器实例
+        // 返回 NeoForge FML 配置目录路径
+        @Override
+        public Path configDir() {
+            return FMLPaths.CONFIGDIR.get();
         }
-    }
-    private static DirtyShoeEngine ensureEngine() {
-        if (engine == null) engine = new DirtyShoeEngine(rules);
-        return engine;
-    }
-    public static void reset() { reset("explicit reset"); }
-    public static void reset(String reason) {
-        var client = Minecraft.getInstance();
-        if (!client.isSameThread()) { client.execute(() -> reset(reason)); return; }
-        if (engine != null) {
-            LOG.info("Clearing DirtyShoe state: {}", reason);
-            engine.close(); engine = null;
-        }
-    }
 
-    private static void disconnected(Connection connection) {
-        if (connection == sessionConnection && !connection.isConnected()) {
-            reset("network disconnected");
-            sessionConnection = null;
+        // 返回 NeoForge FML 游戏运行根目录路径
+        @Override
+        public Path gameDir() {
+            return FMLPaths.GAMEDIR.get();
         }
-    }
 
+        // 检查当前客户端连接是否已协商 DirtyShoe 通道
+        @Override
+        public boolean canSendToServer() {
+            var handler = Minecraft.getInstance().getConnection();
+            return handler != null && handler.hasChannel(DirtyShoePayload.TYPE);
+        }
+
+        // 通过 NeoForge ClientPacketDistributor 向服务端发包
+        @Override
+        public void sendToServer(byte[] payload) {
+            ClientPacketDistributor.sendToServer(new DirtyShoePayload(payload));
+        }
+
+        // 通过 NeoForge ClientHooks 解析兼容自定义扩展的模组护甲贴图路径
+        @Override
+        public Identifier resolveArmorTexture(
+            ItemStack stack,
+            EquipmentClientInfo.LayerType layerType,
+            EquipmentClientInfo.Layer layer,
+            Identifier defaultLocation
+        ) {
+            return ClientHooks.getArmorTexture(stack, layerType, layer, defaultLocation);
+        }
+    };
+
+    // 注册护甲灰尘渲染管线、客户端命令、收包分发及网络连接和 tick 监听
     public DirtyShoeClient(IEventBus modBus) {
         modBus.addListener(RegisterRenderPipelinesEvent.class, event -> event.registerPipeline(DustRenderTypes.PIPELINE));
-        rules = GroundRules.load();
-        ClientPacketDispatch.register(data -> {
-            var handler = Minecraft.getInstance().getConnection();
-            if (handler == null) return;
-            var connection = handler.getConnection();
-            if (sessionConnection != connection) { reset("new payload connection"); sessionConnection = connection; }
-            ensureEngine().session.receive(data);
-        });
-        NeoForge.EVENT_BUS.addListener(net.neoforged.neoforge.event.GameShuttingDownEvent.class, event -> reset("client stopping"));
-        NeoForge.EVENT_BUS.addListener(RegisterClientCommandsEvent.class, event -> DirtyCommands.register(event.getDispatcher()));
-        NeoForge.EVENT_BUS.addListener(ClientPlayerNetworkEvent.LoggingIn.class, event -> {
-            Connection connection = event.getConnection();
-            if (sessionConnection != connection) {
-                reset("new network connection");
-                sessionConnection = connection;
-            } else if (engine != null) {
-                LOG.info("Preserving DirtyShoe state across PLAY re-entry on the same connection");
-                engine.teleport();
-            }
-        });
+        ClientRuntime.init(PLATFORM);
+        ClientPacketDispatch.register(ClientRuntime::onPayloadReceived);
+        NeoForge.EVENT_BUS.addListener(GameShuttingDownEvent.class, event -> ClientRuntime.reset("client stopping"));
+        NeoForge.EVENT_BUS.addListener(RegisterClientCommandsEvent.class, event -> event.getDispatcher().register(DirtyCommands.buildCommandTree()));
+        NeoForge.EVENT_BUS.addListener(ClientPlayerNetworkEvent.LoggingIn.class, event -> ClientRuntime.onJoin(event.getConnection()));
         NeoForge.EVENT_BUS.addListener(ClientPlayerNetworkEvent.LoggingOut.class, event -> {
-            if (event.getConnection() != null) disconnected(event.getConnection());
-            else if (sessionConnection != null) disconnected(sessionConnection);
+            if (event.getConnection() != null) ClientRuntime.onDisconnect(event.getConnection());
+            else ClientRuntime.onDisconnectedSession();
         });
-        NeoForge.EVENT_BUS.addListener(ClientTickEvent.Post.class, event -> {
-            Minecraft client = Minecraft.getInstance();
-            if (engine != null) {
-                if (engine.session.disconnectPending() && client.getSingleplayerServer() != null) client.setScreen(null);
-                engine.session.tickDisconnect();
-            }
-            if (sessionConnection != null) disconnected(sessionConnection);
-            else if (engine != null && client.getConnection() == null) reset("no active session");
-            if (client.getConnection() == null || !client.getConnection().getConnection().isConnected() || client.player == null || client.level == null) return;
-            ensureEngine().tick(client);
-        });
-        LOG.info("物理灰尘 / DirtyShoe 1.0.1 initialized for NeoForge 1.21.11");
+        NeoForge.EVENT_BUS.addListener(ClientTickEvent.Post.class, event -> ClientRuntime.onClientTick(Minecraft.getInstance()));
+        ClientRuntime.LOG.info("物理灰尘 / DirtyShoe 1.0.1 initialized for NeoForge 1.21.11");
     }
 }

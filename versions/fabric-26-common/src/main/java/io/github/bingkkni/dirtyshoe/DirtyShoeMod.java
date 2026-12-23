@@ -1,49 +1,57 @@
 package io.github.bingkkni.dirtyshoe;
 
+import io.github.bingkkni.dirtyshoe.network.DirtyShoePayload;
+import io.github.bingkkni.dirtyshoe.server.DirtyShoeServer;
 import net.fabricmc.api.ModInitializer;
-import net.fabricmc.fabric.api.event.lifecycle.v1.ServerLifecycleEvents;
-import net.fabricmc.fabric.api.event.lifecycle.v1.ServerTickEvents;
 import net.fabricmc.fabric.api.entity.event.v1.ServerLivingEntityEvents;
 import net.fabricmc.fabric.api.entity.event.v1.ServerPlayerEvents;
+import net.fabricmc.fabric.api.event.lifecycle.v1.ServerLifecycleEvents;
+import net.fabricmc.fabric.api.event.lifecycle.v1.ServerTickEvents;
 import net.fabricmc.fabric.api.networking.v1.PayloadTypeRegistry;
 import net.fabricmc.fabric.api.networking.v1.ServerPlayConnectionEvents;
 import net.fabricmc.fabric.api.networking.v1.ServerPlayNetworking;
 import net.minecraft.server.level.ServerPlayer;
 
+// Fabric 26.x 公共与服务端入口，禁止引用任何客户端类以保证专用服务端安全加载
 public final class DirtyShoeMod implements ModInitializer {
-    @Override public void onInitialize() {
+    // 注册 26.x 双向网络通道及全部服务端生命周期、玩家连接、死亡重生与 tick 回调
+    @Override
+    public void onInitialize() {
         PayloadTypeRegistry.clientboundPlay().register(DirtyShoePayload.TYPE, DirtyShoePayload.CODEC);
         PayloadTypeRegistry.serverboundPlay().register(DirtyShoePayload.TYPE, DirtyShoePayload.CODEC);
         ServerPlayNetworking.registerGlobalReceiver(DirtyShoePayload.TYPE, (payload, context) -> {
-            var adapter = DirtyShoeServer.get(context.server());
+            DirtyShoeServer adapter = DirtyShoeServer.get(context.server());
             if (adapter != null) adapter.onPayload(context.player(), payload.data());
         });
         ServerLifecycleEvents.SERVER_STARTING.register(DirtyShoeServer::start);
         ServerLifecycleEvents.BEFORE_SAVE.register((server, flush, force) -> {
-            var adapter = DirtyShoeServer.get(server);
+            DirtyShoeServer adapter = DirtyShoeServer.get(server);
             if (adapter != null) adapter.core.saveAll();
         });
         ServerLifecycleEvents.SERVER_STOPPING.register(DirtyShoeServer::stop);
         ServerPlayConnectionEvents.JOIN.register((handler, sender, server) -> {
-            var adapter = DirtyShoeServer.get(server);
+            DirtyShoeServer adapter = DirtyShoeServer.get(server);
             if (adapter != null) adapter.join(handler.player);
         });
         ServerPlayConnectionEvents.DISCONNECT.register((handler, server) -> {
-            var adapter = DirtyShoeServer.get(server);
+            DirtyShoeServer adapter = DirtyShoeServer.get(server);
             if (adapter != null) adapter.leave(handler.player);
         });
         ServerTickEvents.END_SERVER_TICK.register(server -> {
-            var adapter = DirtyShoeServer.get(server);
+            DirtyShoeServer adapter = DirtyShoeServer.get(server);
             if (adapter != null) adapter.tick();
         });
         ServerPlayerEvents.AFTER_RESPAWN.register((oldPlayer, newPlayer, alive) -> {
-            var adapter = DirtyShoeServer.get(newPlayer.level().getServer());
+            DirtyShoeServer adapter = DirtyShoeServer.get(newPlayer.level().getServer());
+            // 仅处理死亡后的真正重生，跳过通关末地传送门返回
             if (adapter != null && !alive) adapter.respawn(newPlayer);
         });
         ServerLivingEntityEvents.AFTER_DEATH.register((entity, source) -> {
             if (entity instanceof ServerPlayer player) {
-                var adapter = DirtyShoeServer.get(player.level().getServer());
-                if (adapter != null && adapter.isRealPlayer(player.getUUID())) adapter.core.onPlayerDeath(player.getUUID());
+                DirtyShoeServer adapter = DirtyShoeServer.get(player.level().getServer());
+                if (adapter != null && adapter.isRealPlayer(player.getUUID())) {
+                    adapter.core.onPlayerDeath(player.getUUID());
+                }
             }
         });
     }

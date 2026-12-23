@@ -36,11 +36,9 @@ In addition, we also support hybrid mod + plugin servers including Arclight / Ca
 | `26.1.x`, `26.2`, `26.3` | Fabric |
 | `1.21.11` | Fabric, NeoForge |
 | `1.20.1` | Forge |
-| `1.16.5` | Forge |
-| `1.12.2` | Forge |
-| `1.8.9` | Forge |
 
 > Fabric versions require **Fabric API**.
+> Legacy versions (`1.8.9`, `1.12.2`, `1.16.5`) are archived in the `legacy` branch and receive critical bug fixes only (e.g., broken functionality or crashes with other mods).
 
 ## Commands
 
