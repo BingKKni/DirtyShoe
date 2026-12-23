@@ -5,6 +5,7 @@
   "compatibilityLevel": "JAVA_17",
   "refmap": "dirtyshoe.refmap.json",
   "client": [
+    "AbstractClientPlayerMixin",
     "PlayerRendererAccess",
     "PlayerRendererMixin",
     "ClientDisconnectMixin",

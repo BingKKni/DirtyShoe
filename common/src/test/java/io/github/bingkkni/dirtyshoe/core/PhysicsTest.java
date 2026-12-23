@@ -354,4 +354,50 @@ class PhysicsTest {
         assertEquals(1.0, SurfaceRules.factorByBlockName("minecraft:stone"));
         assertEquals(1.0, SurfaceRules.factorByBlockName("minecraft:oak_planks"));
     }
+
+    @Test void washThresholdKeepsDirtyCountExactAndEncodable() throws Exception {
+        // 16-bit quantized 0.30f/0.50f/0.70f leave +7.63e-6 after 0.05 wash steps, strictly inside (1e-7, 1e-5].
+        SoilLayer layer = new SoilLayer();
+        layer.restorePixel(0, 19661 / 65535f, 0, 0x171719, 1);
+        layer.restorePixel(1, 32768 / 65535f, 0, 0x171719, 2);
+        layer.restorePixel(2, 45875 / 65535f, 0, 0x171719, 3);
+        for (int n = 0; n < 6; n++) layer.wash(0, 0.05);
+        for (int n = 0; n < 10; n++) layer.wash(1, 0.05);
+        for (int n = 0; n < 14; n++) layer.wash(2, 0.05);
+        assertEquals(0, layer.dirtyCount());
+        assertTrue(layer.isEmpty());
+        for (int i = 0; i < 3; i++) assertFalse(layer.dirty(i));
+
+        // Full walk -> save/reload -> water wash -> encode/decode round-trip must never corrupt packet encoding.
+        SoilState state = new SoilState(7);
+        Arrays.fill(state.outer.original, 0xffb6a58d);
+        state.walk(2000, 1.0);
+        var saved = DirtyShoeCodec.decodePlayerData(DirtyShoeCodec.encodePlayerData(
+            DirtyShoeCodec.PlayerPersistenceData.capture(state, new Climate())));
+        SoilState reloaded = new SoilState(8);
+        Arrays.fill(reloaded.outer.original, 0xffb6a58d);
+        saved.applyTo(reloaded, new Climate());
+
+        boolean[] all = new boolean[LegPixel.COUNT];
+        Arrays.fill(all, true);
+        var wash = new SoilState.WashSession(9);
+        for (int step = 0; step < 300 && (!reloaded.inner.isEmpty() || !reloaded.outer.isEmpty()); step++) {
+            wash.wash(reloaded.layers(), all, 0.5, 0.05);
+            // Every intermediate snapshot must encode and decode cleanly on the server.
+            var decoded = DirtyShoeCodec.decodePlayerData(DirtyShoeCodec.encodePlayerData(
+                DirtyShoeCodec.PlayerPersistenceData.capture(reloaded, new Climate())));
+            assertEquals(reloaded.inner.dirtyCount(), decoded.inner.dirtyCount());
+            assertEquals(reloaded.outer.dirtyCount(), decoded.outer.dirtyCount());
+        }
+        assertTrue(reloaded.inner.isEmpty());
+        assertTrue(reloaded.outer.isEmpty());
+
+        // Shake crossing the dirty threshold must also keep dirtyCount exact and clean out residuals.
+        SoilLayer shaken = new SoilLayer();
+        shaken.restorePixel(5, 0.00001002f, 0.00001002f, 0x171719, 1);
+        shaken.shake();
+        assertEquals(0, shaken.dirtyCount());
+        assertEquals(0f, shaken.depth[5]);
+        assertEquals(0f, shaken.loose[5]);
+    }
 }

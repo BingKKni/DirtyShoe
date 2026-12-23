@@ -84,7 +84,12 @@ public final class EquipmentTracker {
     }
 
     public SoilLayer upload(Piece p) {
-        return p != null && (hydratedIds.contains(p.id()) || locallyModified.contains(p.id()) || !p.soil().isEmpty()) ? p.soil() : null;
+        if (p == null) return null;
+        if (!p.soil().isEmpty()) {
+            locallyModified.add(p.id());
+            return p.soil();
+        }
+        return hydratedIds.contains(p.id()) || locallyModified.contains(p.id()) ? p.soil() : null;
     }
 
     public void tick(Minecraft mc) {

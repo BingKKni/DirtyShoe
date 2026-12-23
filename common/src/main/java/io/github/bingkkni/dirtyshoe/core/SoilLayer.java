@@ -115,13 +115,13 @@ public final class SoilLayer {
     public double wash(int i, double amount) {
         float before = depth[i];
         if (amount <= 0 || !dirty(i)) return 0;
-        if (amount >= before - 1e-7) { clear(i); return before; }
-        depth[i] = (float) (before - amount);
-        if (!dirty(i)) { clear(i); return before; }
-        loose[i] *= depth[i] / before;
-        hits[i] = (byte) (depth[i] < .3 ? 1 : depth[i] < .5 ? 2 : depth[i] < .7 ? 3 : 4);
+        float after = (float) (before - amount);
+        if (amount >= before - 1e-7 || !(after > 0.00001f)) { clear(i); return before; }
+        depth[i] = after;
+        loose[i] *= after / before;
+        hits[i] = (byte) (after < .3 ? 1 : after < .5 ? 2 : after < .7 ? 3 : 4);
         version++;
-        return before - depth[i];
+        return before - after;
     }
     public void clear(int i) {
         if (dirty(i)) dirtyCount--;
@@ -137,13 +137,13 @@ public final class SoilLayer {
             boolean wasDirty = dirty(i);
             float loss = loose[i] * .005f;
             loose[i] -= loss; depth[i] -= loss;
-            if (wasDirty && !dirty(i)) dirtyCount--;
+            if (wasDirty && !dirty(i)) { dirtyCount--; depth[i] = 0; loose[i] = 0; hits[i] = 0; }
             version++;
         }
     }
     public void setDepth(float value) {
         for (int i = 0; i < depth.length; i++) if (dirty(i)) {
-            if (value <= 0.00001f) { clear(i); continue; }
+            if (!(value > 0.00001f)) { clear(i); continue; }
             depth[i] = value;
             loose[i] = Math.min(loose[i], value * .3f);
             hits[i] = (byte) (value < .3 ? 1 : value < .5 ? 2 : value < .7 ? 3 : 4);

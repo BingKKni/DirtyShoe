@@ -69,6 +69,18 @@ class FabricAdapterTest {
             assertEquals(0, buf.readableBytes());
         } finally { buf.release(); }
     }
+    @Test void uploadAllowsClearingPieceThatWasPreviouslyUploadedDirty() {
+        var tracker = new EquipmentTracker();
+        tracker.serverMode();
+        var piece = new EquipmentTracker.Piece("boot-clean-start", new io.github.bingkkni.dirtyshoe.core.SoilLayer());
+        // Never upload an unhydrated clean piece before the server has had a chance to hydrate it.
+        assertNull(tracker.upload(piece));
+        // Once dirtied and uploaded, washing it back to empty in the same session must still upload the empty layer.
+        piece.soil().hit(0, 0x171719, true);
+        assertSame(piece.soil(), tracker.upload(piece));
+        piece.soil().clear();
+        assertSame(piece.soil(), tracker.upload(piece));
+    }
     @Test void commonEntrypointAndServerBytecodeHaveNoClientDependencies() throws Exception {
         for (String name : new String[]{"DirtyShoeMod", "DirtyShoeServer", "DirtyShoePayload", "DirtyShoePayload$1"}) {
             try (var in = getClass().getResourceAsStream(name + ".class")) {

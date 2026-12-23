@@ -88,6 +88,17 @@ public final class DirtyTextures implements AutoCloseable {
         return (argb & 0xff00ff00) | ((argb & 0xff) << 16) | ((argb >> 16) & 0xff);
     }
 
+    private static boolean readingOriginalSkin;
+
+    public static boolean isReadingOriginalSkin() { return readingOriginalSkin; }
+
+    public static ResourceLocation originalSkinLocation(AbstractClientPlayer player) {
+        boolean prev = readingOriginalSkin;
+        readingOriginalSkin = true;
+        try { return player.getSkinTextureLocation(); }
+        finally { readingOriginalSkin = prev; }
+    }
+
     public void prepare(SoilState state, EquipmentTracker tracker) { prepare(state, tracker, true); }
 
     public void prepare(SoilState state, EquipmentTracker tracker, boolean rebuild) {
@@ -105,7 +116,7 @@ public final class DirtyTextures implements AutoCloseable {
             }
         }
         PlayerRenderEntry entry = players.computeIfAbsent(selfId, k -> new PlayerRenderEntry());
-        prepareSkin(entry, mc.player.getSkinTextureLocation(), state, rebuild);
+        prepareSkin(entry, originalSkinLocation(mc.player), state, rebuild);
         for (EquipmentSlot slot : ARMOR_SLOTS) {
             ItemStack stack = mc.player.getItemBySlot(slot);
             EquipmentTracker.Piece piece = tracker.equipped(stack);
@@ -451,7 +462,9 @@ public final class DirtyTextures implements AutoCloseable {
     }
 
     public ResourceLocation skin(AbstractClientPlayer player, ResourceLocation original) {
+        if (original == null || readingOriginalSkin || "dirtyshoe".equals(original.getNamespace())) return original;
         Minecraft mc = Minecraft.getInstance();
+        if (!mc.isSameThread()) return original;
         var engine = DirtyShoeClient.engine();
         if (engine == null) return original;
         SoilState soil;
@@ -465,8 +478,11 @@ public final class DirtyTextures implements AutoCloseable {
             }
             soil = remote.soil;
         }
+        boolean hasDirt = soil.inner.hasVisibleSoil() || soil.outer.hasVisibleSoil();
+        if (!hasDirt && player != mc.player) return original;
         PlayerRenderEntry entry = players.computeIfAbsent(player.getUUID(), k -> new PlayerRenderEntry());
-        prepareSkin(entry, original, soil, true);
+        prepareSkin(entry, original, soil, hasDirt);
+        if (!soil.inner.hasVisibleSoil() && !soil.outer.hasVisibleSoil()) return original;
         Generated g = entry.generated.get("skin");
         return g == null ? original : g.id;
     }

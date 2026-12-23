@@ -147,12 +147,23 @@ public final class DirtyTextures implements AutoCloseable {
         return entry;
     }
 
+    private static boolean readingOriginalSkin;
+
+    public static boolean isReadingOriginalSkin() { return readingOriginalSkin; }
+
+    public static ResourceLocation originalSkinLocation(AbstractClientPlayerEntity player) {
+        boolean prev = readingOriginalSkin;
+        readingOriginalSkin = true;
+        try { return player.getSkinTextureLocation(); }
+        finally { readingOriginalSkin = prev; }
+    }
+
     public void prepare(SoilState state, EquipmentTracker tracker) { prepare(state, tracker, true); }
     public void prepare(SoilState state, EquipmentTracker tracker, boolean rebuild) {
         Minecraft mc = Minecraft.getInstance();
         if (mc.player == null) return;
         PlayerRenderEntry entry = entryFor(mc.player.getUUID());
-        prepareSkin(entry, mc.player.getSkinTextureLocation(), state, rebuild);
+        prepareSkin(entry, originalSkinLocation(mc.player), state, rebuild);
         for (EquipmentSlotType slot : ARMOR_SLOTS) {
             ItemStack stack = mc.player.getItemBySlot(slot);
             EquipmentTracker.Piece piece = tracker.equipped(stack);
@@ -173,7 +184,9 @@ public final class DirtyTextures implements AutoCloseable {
         Minecraft mc = Minecraft.getInstance();
         if (mc.player == null) return;
         PlayerRenderEntry entry = players.get(mc.player.getUUID());
-        if (entry != null && entry.skin != null) rebuildSkin(entry, state);
+        if (entry == null || entry.skin == null) return;
+        if (!state.inner.hasVisibleSoil() && !state.outer.hasVisibleSoil() && !entry.generated.containsKey("skin")) return;
+        rebuildSkin(entry, state);
     }
 
     private void prepareSkin(PlayerRenderEntry entry, ResourceLocation id, SoilState state, boolean rebuild) {
@@ -406,23 +419,27 @@ public final class DirtyTextures implements AutoCloseable {
     }
 
     public ResourceLocation skin(AbstractClientPlayerEntity player, ResourceLocation original) {
+        if (original == null || readingOriginalSkin || "dirtyshoe".equals(original.getNamespace())) return original;
         Minecraft mc = Minecraft.getInstance();
+        if (!mc.isSameThread()) return original;
         DirtyShoeEngine engine = DirtyShoeClient.engine();
         if (engine == null) return original;
         PlayerRenderEntry entry;
         SoilState soil;
         if (player == mc.player) {
-            entry = entryFor(player.getUUID());
             soil = engine.soil;
-            if (!entry.generated.containsKey("skin")) {
-                prepareSkin(entry, original, soil, true);
-            }
+            boolean hasDirt = soil.inner.hasVisibleSoil() || soil.outer.hasVisibleSoil();
+            entry = entryFor(player.getUUID());
+            prepareSkin(entry, original, soil, hasDirt);
         } else {
             entry = syncRemoteEntry(player);
             if (entry == null) return original;
             soil = entry.remoteSoil;
+            boolean hasDirt = soil.inner.hasVisibleSoil() || soil.outer.hasVisibleSoil();
+            if (!hasDirt) return original;
             prepareSkin(entry, original, soil, true);
         }
+        if (!soil.inner.hasVisibleSoil() && !soil.outer.hasVisibleSoil()) return original;
         Generated g = entry.generated.get("skin");
         return g == null ? original : g.id;
     }

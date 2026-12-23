@@ -5,6 +5,7 @@
   "compatibilityLevel": "JAVA_8",
   "refmap": "dirtyshoe.refmap.json",
   "client": [
+    "AbstractClientPlayerMixin",
     "PlayerRendererAccess",
     "PlayerRendererMixin",
     "DownloadingTextureAccess",
