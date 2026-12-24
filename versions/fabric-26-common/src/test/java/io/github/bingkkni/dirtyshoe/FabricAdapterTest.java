@@ -3,6 +3,7 @@ package io.github.bingkkni.dirtyshoe;
 import io.github.bingkkni.dirtyshoe.client.EquipmentTracker;
 import io.github.bingkkni.dirtyshoe.core.physics.SoilLayer;
 import io.github.bingkkni.dirtyshoe.network.DirtyShoePayload;
+import io.github.bingkkni.dirtyshoe.server.DirtyShoeServer;
 import io.netty.buffer.Unpooled;
 import java.lang.reflect.Method;
 import java.nio.charset.StandardCharsets;
@@ -28,6 +29,7 @@ import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class FabricAdapterTest {
     private static final String[] SERVER_CLASSES = {
@@ -112,6 +114,27 @@ class FabricAdapterTest {
         assertNotEquals(signature(a), signature(b));
         assertNotEquals(signature(a), signature(new ItemStack(Items.IRON_BOOTS)));
         assertNull(signature(new ItemStack(Items.STICK)));
+    }
+
+    // 双端只能追踪脚腿护甲，且必须从自定义组件读取同一标识
+    @Test
+    void armorEligibilityAndIdentityAgreeOnBothSides() {
+        ItemStack boots = new ItemStack(Items.LEATHER_BOOTS);
+        ItemStack leggings = new ItemStack(Items.IRON_LEGGINGS);
+        ItemStack chest = new ItemStack(Items.IRON_CHESTPLATE);
+
+        for (ItemStack stack : List.of(boots, leggings)) {
+            assertTrue(EquipmentTracker.eligible(stack));
+            assertTrue(DirtyShoeServer.eligible(stack));
+            assertEquals("", DirtyShoeServer.armorId(stack));
+            CustomData.update(DataComponents.CUSTOM_DATA, stack, tag -> tag.putString("dirtyshoe_id", "test-piece"));
+            assertEquals("test-piece", DirtyShoeServer.armorId(stack));
+            assertEquals("test-piece", EquipmentTracker.serverId(stack.copy()));
+        }
+        for (ItemStack stack : List.of(chest, ItemStack.EMPTY)) {
+            assertFalse(EquipmentTracker.eligible(stack));
+            assertFalse(DirtyShoeServer.eligible(stack));
+        }
     }
 
     @Test

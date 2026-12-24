@@ -13,6 +13,7 @@ sourceSets {
     main {
         java.srcDirs = [
             rootProject.file('common/src/main/java'),
+            rootProject.file('versions/mc-abgr-common/src/main/java'),
             file('src/main/java')
         ]
         resources.srcDirs = [

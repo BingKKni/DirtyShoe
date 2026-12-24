@@ -1,6 +1,6 @@
 modLoader = "javafml"
 loaderVersion = "[1,)"
-license = "MIT"
+license = "All Rights Reserved"
 
 [[mods]]
 modId = "dirtyshoe"

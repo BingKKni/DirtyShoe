@@ -28,6 +28,8 @@ sourceSets {
     main {
         java.srcDirs = [
             rootProject.file('common/src/main/java'),
+            rootProject.file('versions/mc-1.21-common/src/main/java'),
+            rootProject.file('versions/fabric-1.21-common/src/main/java'),
             rootProject.file('versions/mc-1.21.11-common/src/main/java'),
             file('src/main/java')
         ]

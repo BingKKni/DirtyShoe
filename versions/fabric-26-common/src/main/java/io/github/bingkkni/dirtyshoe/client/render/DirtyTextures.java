@@ -29,10 +29,6 @@ import net.minecraft.client.renderer.SubmitNodeCollector;
 import net.minecraft.client.renderer.entity.state.AvatarRenderState;
 import net.minecraft.client.renderer.rendertype.RenderType;
 import net.minecraft.client.renderer.rendertype.RenderTypes;
-import net.minecraft.client.renderer.texture.AbstractTexture;
-import net.minecraft.client.renderer.texture.DynamicTexture;
-import net.minecraft.client.renderer.texture.ReloadableTexture;
-import net.minecraft.client.renderer.texture.TextureContents;
 import net.minecraft.client.resources.model.EquipmentAssetManager;
 import net.minecraft.client.resources.model.EquipmentClientInfo;
 import net.minecraft.core.component.DataComponents;
@@ -43,7 +39,7 @@ import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.item.component.DyedItemColor;
 import net.minecraft.world.item.equipment.Equippable;
 
-// Fabric 26.x 统一皮肤与护甲动态脏污贴图管理器，通过 DustRenderTypes 屏蔽 26.1/26.2/26.3 提交接口差异
+// Fabric 26.x 统一皮肤与护甲动态脏污贴图管理器，通过版本适配层隔离纹理管理和模型提交接口差异
 public final class DirtyTextures implements AutoCloseable {
     // 渲染槽位、缓存回收间隔与护甲外扩防闪烁常量
     public static final class Const {
@@ -124,13 +120,13 @@ public final class DirtyTextures implements AutoCloseable {
     // 单张已注册到 TextureManager 的动态贴图及其脏污版本追踪记录
     private static final class Generated {
         final Identifier id;
-        final DynamicTexture texture;
+        final DustTexture texture;
         long version = Long.MIN_VALUE;
         String owner;
         SoilLayer layer;
 
         // 绑定动态贴图资源 ID 与纹理实例
-        Generated(Identifier id, DynamicTexture texture) {
+        Generated(Identifier id, DustTexture texture) {
             this.id = id;
             this.texture = texture;
         }
@@ -226,10 +222,7 @@ public final class DirtyTextures implements AutoCloseable {
 
     // 加载并归一化玩家皮肤底图，对腿部内外层逻辑像素采样原色
     private void prepareSkin(PlayerRenderEntry entry, Identifier id, SoilState state, boolean rebuild) {
-        Minecraft mc = Minecraft.getInstance();
-        AbstractTexture texture = mc.getTextureManager() instanceof TextureManagerAccess access
-            ? access.dirtyshoe$getLoadedTexture(id)
-            : null;
+        var texture = DustTexture.source(id);
         LegPixel pixel;
 
         if (!entry.skinChecked || !Objects.equals(id, entry.skinSource) || texture != entry.sourceTexture) {
@@ -241,7 +234,7 @@ public final class DirtyTextures implements AutoCloseable {
                 entry.skin.close();
                 entry.skin = null;
             }
-            entry.skin = loadTexture(mc, id, texture);
+            entry.skin = normalizeSkin(DustTexture.read(id, texture));
             entry.skinVersion = Long.MIN_VALUE;
         }
         if (entry.skin != null) {
@@ -257,41 +250,15 @@ public final class DirtyTextures implements AutoCloseable {
         }
     }
 
-    // 依次尝试从已加载 DynamicTexture、ReloadableTexture 或资源包流安全深拷贝皮肤图像（先检查 isClosed 防止本地内存崩毁）
-    private static NativeImage loadTexture(Minecraft mc, Identifier id, AbstractTexture texture) {
-        NativeImage original;
-        NativeImage copy;
-
-        try {
-            if (texture instanceof DynamicTexture dynamic) {
-                original = dynamic.getPixels();
-                if (original != null && !original.isClosed()) {
-                    copy = new NativeImage(original.getWidth(), original.getHeight(), true);
-                    copy.copyFrom(original);
-                    return normalizeSkin(copy);
-                }
-            } else if (texture instanceof ReloadableTexture reloadable) {
-                try (TextureContents contents = reloadable.loadContents(mc.getResourceManager())) {
-                    original = contents.image();
-                    if (original != null && !original.isClosed()) {
-                        copy = new NativeImage(original.getWidth(), original.getHeight(), true);
-                        copy.copyFrom(original);
-                        return normalizeSkin(copy);
-                    }
-                } catch (Exception ignored) {}
-            }
-            if (id != null) {
-                var resource = mc.getResourceManager().getResource(id);
-                if (resource.isPresent()) {
-                    try (var in = resource.get().open()) {
-                        return normalizeSkin(NativeImage.read(in));
-                    }
-                }
-            }
+    // 从资源包读取静态护甲或默认皮肤，下载中的资源可能暂时不存在
+    static NativeImage readResource(Identifier id) {
+        if (id == null) return null;
+        try (var stream = Minecraft.getInstance().getResourceManager().open(id)) {
+            return NativeImage.read(stream);
         } catch (Exception ex) {
-            DirtyShoeClient.LOG.debug("Skin is not available yet: {}", id);
+            DirtyShoeClient.LOG.debug("Texture is not available yet: {}", id);
+            return null;
         }
-        return null;
     }
 
     // 将旧版 2:1 宽扁皮肤展开为正方形布局并镜像补全左腿与左臂 UV
@@ -403,46 +370,15 @@ public final class DirtyTextures implements AutoCloseable {
         if (anyLoaded) piece.soil().version++;
     }
 
-    // 加载并缓存护甲纹理原图（依次尝试资源包文件与已注册动态/可重载纹理）
+    // 缓存护甲原图与未命中结果，资源重载时统一失效
     private NativeImage image(Identifier id) {
-        Minecraft mc = Minecraft.getInstance();
-        AbstractTexture texture;
-        NativeImage orig;
-        NativeImage copy;
+        NativeImage loaded;
 
         if (images.containsKey(id)) return images.get(id);
-        try {
-            var resource = mc.getResourceManager().getResource(id);
-            if (resource.isPresent()) {
-                try (var in = resource.get().open()) {
-                    copy = NativeImage.read(in);
-                    images.put(id, copy);
-                    return copy;
-                }
-            }
-            texture = mc.getTextureManager() instanceof TextureManagerAccess access
-                ? access.dirtyshoe$getLoadedTexture(id)
-                : null;
-            if (texture instanceof DynamicTexture dynamic && dynamic.getPixels() != null && !dynamic.getPixels().isClosed()) {
-                orig = dynamic.getPixels();
-                copy = new NativeImage(orig.getWidth(), orig.getHeight(), true);
-                copy.copyFrom(orig);
-                images.put(id, copy);
-                return copy;
-            } else if (texture instanceof ReloadableTexture reloadable) {
-                try (TextureContents contents = reloadable.loadContents(mc.getResourceManager())) {
-                    orig = contents.image();
-                    if (orig != null && !orig.isClosed()) {
-                        copy = new NativeImage(orig.getWidth(), orig.getHeight(), true);
-                        copy.copyFrom(orig);
-                        images.put(id, copy);
-                        return copy;
-                    }
-                }
-            }
-        } catch (Exception ignored) {}
-        images.put(id, null);
-        return null;
+        loaded = readResource(id);
+        if (loaded == null && DustTexture.source(id) != null) loaded = DustTexture.read(id, DustTexture.source(id));
+        images.put(id, loaded);
+        return loaded;
     }
 
     // 对任意分辨率贴图的指定逻辑 UV 单元做平均颜色采样
@@ -500,7 +436,7 @@ public final class DirtyTextures implements AutoCloseable {
         g = entry.generated.get("skin");
         if (g != null && (g.texture.getPixels().getWidth() != entry.skin.getWidth()
                 || g.texture.getPixels().getHeight() != entry.skin.getHeight())) {
-            Minecraft.getInstance().getTextureManager().release(g.id);
+            g.texture.close();
             entry.generated.remove("skin");
             g = null;
         }
@@ -572,7 +508,7 @@ public final class DirtyTextures implements AutoCloseable {
         if (!hasDirt && player != mc.player) return original;
         entry = players.computeIfAbsent(player.getUUID(), k -> new PlayerRenderEntry());
         prepareSkin(entry, original, soil, hasDirt);
-        if (!soil.inner.hasVisibleSoil() && !soil.outer.hasVisibleSoil()) return original;
+        if (entry.skin == null || (!soil.inner.hasVisibleSoil() && !soil.outer.hasVisibleSoil())) return original;
         g = entry.generated.get("skin");
         return g == null ? original : g.id;
     }
@@ -580,10 +516,8 @@ public final class DirtyTextures implements AutoCloseable {
     // 分配并向 TextureManager 注册一张新的动态贴图
     private Generated make(PlayerRenderEntry entry, String key, int width, int height) {
         Identifier id = Identifier.fromNamespaceAndPath("dirtyshoe", "generated/" + serial++);
-        DynamicTexture texture = new DynamicTexture(() -> "DirtyShoe " + key, new NativeImage(width, height, true));
-        Generated result = new Generated(id, texture);
+        Generated result = new Generated(id, new DustTexture(id, width, height));
 
-        Minecraft.getInstance().getTextureManager().register(id, texture);
         entry.generated.put(key, result);
         return result;
     }
@@ -691,7 +625,7 @@ public final class DirtyTextures implements AutoCloseable {
 
         if (entry == null) return;
         for (Generated g : entry.generated.values()) {
-            Minecraft.getInstance().getTextureManager().release(g.id);
+            g.texture.close();
             armorTypes.remove(g.id);
         }
         if (entry.skin != null) entry.skin.close();

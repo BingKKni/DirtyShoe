@@ -1,0 +1,60 @@
+plugins {
+    id 'net.fabricmc.fabric-loom' version '1.20.2'
+}
+
+base { archivesName = "DirtyShoe-26.4-${project.version}-Fabric" }
+jar { archiveFileName = "DirtyShoe-26.4-${project.version}-Fabric.jar" }
+
+repositories { mavenCentral() }
+
+// 复用核心与平台适配测试，报告单独输出到当前版本目录
+sourceSets.test.java.srcDirs = [rootProject.file('common/src/test/java'), rootProject.file('versions/fabric-26-common/src/test/java')]
+dependencies {
+    testImplementation 'org.junit.jupiter:junit-jupiter:5.13.4'
+    testRuntimeOnly 'org.junit.platform:junit-platform-launcher:1.13.4'
+}
+test { useJUnitPlatform() }
+
+sourceSets {
+    main {
+        java.srcDirs = [
+            rootProject.file('common/src/main/java'),
+            rootProject.file('versions/fabric-26-common/src/main/java'),
+            rootProject.file('versions/fabric-26-common/src/hud/java'),
+            file('src/main/java')
+        ]
+        resources.srcDirs = [
+            rootProject.file('common/src/main/resources'),
+            rootProject.file('versions/fabric-26-common/src/main/resources'),
+            file('src/main/resources')
+        ]
+    }
+}
+
+dependencies {
+    minecraft 'com.mojang:minecraft:26.4'
+    implementation 'net.fabricmc:fabric-loader:0.20.1'
+    implementation 'net.fabricmc.fabric-api:fabric-api:0.169.4+26.4'
+}
+
+java {
+    toolchain { languageVersion = JavaLanguageVersion.of(25) }
+    withSourcesJar()
+}
+
+tasks.withType(JavaCompile).configureEach {
+    options.encoding = 'UTF-8'
+    options.release = 25
+}
+
+processResources {
+    def props = [
+        version: project.version,
+        loader_min: '0.20.1',
+        mc_range: '~26.4',
+        fapi_min: '0.169.4',
+        java_min: '25'
+    ]
+    inputs.properties props
+    filesMatching('fabric.mod.json') { expand props }
+}

@@ -122,8 +122,10 @@ public final class DirtyShoeEngine implements AutoCloseable {
         Vec3 delta;
 
         if (refreshTextures) {
-            textures.close();
+            // 资源重载回调只置位，在客户端线程清空材质与方块缓存
             refreshTextures = false;
+            rules.invalidateCache();
+            textures.close();
         }
         if (player == null || mc.level == null || mc.isPaused()) return;
         if (previousDimension != mc.level.dimension()) {

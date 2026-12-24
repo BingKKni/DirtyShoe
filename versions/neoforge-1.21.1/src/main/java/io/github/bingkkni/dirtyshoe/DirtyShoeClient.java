@@ -1,0 +1,76 @@
+package io.github.bingkkni.dirtyshoe;
+
+import io.github.bingkkni.dirtyshoe.client.ClientPlatform;
+import io.github.bingkkni.dirtyshoe.client.ClientRuntime;
+import io.github.bingkkni.dirtyshoe.client.DirtyCommands;
+import io.github.bingkkni.dirtyshoe.network.ClientPacketDispatch;
+import io.github.bingkkni.dirtyshoe.network.DirtyShoePayload;
+import java.nio.file.Path;
+import net.minecraft.client.Minecraft;
+import net.minecraft.resources.ResourceLocation;
+import net.minecraft.world.entity.EquipmentSlot;
+import net.minecraft.world.entity.LivingEntity;
+import net.minecraft.world.item.ArmorMaterial;
+import net.minecraft.world.item.ItemStack;
+import net.neoforged.api.distmarker.Dist;
+import net.neoforged.fml.common.Mod;
+import net.neoforged.fml.loading.FMLPaths;
+import net.neoforged.neoforge.client.ClientHooks;
+import net.neoforged.neoforge.client.event.ClientPlayerNetworkEvent;
+import net.neoforged.neoforge.client.event.ClientTickEvent;
+import net.neoforged.neoforge.client.event.RegisterClientCommandsEvent;
+import net.neoforged.neoforge.common.NeoForge;
+import net.neoforged.neoforge.event.GameShuttingDownEvent;
+import net.neoforged.neoforge.network.PacketDistributor;
+
+// NeoForge 1.21.1 仅在物理客户端加载的客户端模组入口
+@Mod(value = "dirtyshoe", dist = Dist.CLIENT)
+public final class DirtyShoeClient {
+    private static final ClientPlatform PLATFORM = new ClientPlatform() { // NeoForge 客户端平台适配器实例
+        // 返回 NeoForge FML 配置目录路径
+        @Override
+        public Path configDir() {
+            return FMLPaths.CONFIGDIR.get();
+        }
+
+        // 返回 NeoForge FML 游戏运行根目录路径
+        @Override
+        public Path gameDir() {
+            return FMLPaths.GAMEDIR.get();
+        }
+
+        // 检查当前客户端连接是否已协商 DirtyShoe 通道
+        @Override
+        public boolean canSendToServer() {
+            var handler = Minecraft.getInstance().getConnection();
+            return handler != null && handler.hasChannel(DirtyShoePayload.TYPE);
+        }
+
+        // 通过 NeoForge PacketDistributor 向服务端发包
+        @Override
+        public void sendToServer(byte[] payload) {
+            PacketDistributor.sendToServer(new DirtyShoePayload(payload));
+        }
+
+        // 通过 NeoForge ClientHooks 解析兼容自定义扩展的模组护甲贴图路径
+        @Override
+        public ResourceLocation resolveArmorTexture(LivingEntity entity, ItemStack stack, ArmorMaterial.Layer layer, EquipmentSlot slot) {
+            return ClientHooks.getArmorTexture(entity, stack, layer, slot == EquipmentSlot.LEGS, slot);
+        }
+    };
+
+    // 注册客户端命令、收包分发及网络连接和 tick 监听
+    public DirtyShoeClient() {
+        ClientRuntime.init(PLATFORM);
+        ClientPacketDispatch.register(ClientRuntime::onPayloadReceived);
+        NeoForge.EVENT_BUS.addListener(GameShuttingDownEvent.class, event -> ClientRuntime.reset("client stopping"));
+        NeoForge.EVENT_BUS.addListener(RegisterClientCommandsEvent.class, event -> event.getDispatcher().register(DirtyCommands.buildCommandTree()));
+        NeoForge.EVENT_BUS.addListener(ClientPlayerNetworkEvent.LoggingIn.class, event -> ClientRuntime.onJoin(event.getConnection()));
+        NeoForge.EVENT_BUS.addListener(ClientPlayerNetworkEvent.LoggingOut.class, event -> {
+            if (event.getConnection() != null) ClientRuntime.onDisconnect(event.getConnection());
+            else ClientRuntime.onDisconnectedSession();
+        });
+        NeoForge.EVENT_BUS.addListener(ClientTickEvent.Post.class, event -> ClientRuntime.onClientTick(Minecraft.getInstance()));
+        ClientRuntime.LOG.info("物理灰尘 / DirtyShoe 1.0.2 initialized for NeoForge 1.21.1");
+    }
+}

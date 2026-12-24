@@ -1,6 +1,7 @@
 package io.github.bingkkni.dirtyshoe.mixin;
 
 import com.llamalad7.mixinextras.injector.ModifyExpressionValue;
+import io.github.bingkkni.dirtyshoe.client.EffectSprites;
 import io.github.bingkkni.dirtyshoe.client.LocalEffects;
 import java.util.Collection;
 import net.minecraft.client.gui.Gui;
@@ -25,7 +26,7 @@ public abstract class HudEffectsMixin {
     // 拦截状态效果贴图解析，为潮湿与干燥虚拟效果返回对应图标路径
     @Inject(method = "getMobEffectSprite", at = @At("HEAD"), cancellable = true)
     private static void dirtyshoe$sprite(Holder<MobEffect> effect, CallbackInfoReturnable<Identifier> cir) {
-        Identifier sprite = LocalEffects.sprite(effect);
+        Identifier sprite = EffectSprites.sprite(effect);
 
         if (sprite != null) cir.setReturnValue(sprite);
     }

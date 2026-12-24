@@ -13,6 +13,7 @@
     "InventoryEffectsMixin",
     "JumpMixin",
     "PositionMixin",
+    "TextureSourceMixin",
     "TextureReloadMixin"
   ],
   "injectors": { "defaultRequire": 1 }

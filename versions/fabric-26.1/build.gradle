@@ -20,6 +20,7 @@ sourceSets {
         java.srcDirs = [
             rootProject.file('common/src/main/java'),
             rootProject.file('versions/fabric-26-common/src/main/java'),
+            rootProject.file('versions/fabric-26-common/src/texture/java'),
             file('src/main/java')
         ]
         resources.srcDirs = [
