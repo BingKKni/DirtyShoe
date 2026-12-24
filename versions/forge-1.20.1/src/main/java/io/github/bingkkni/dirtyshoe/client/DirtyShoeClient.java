@@ -172,6 +172,6 @@ public final class DirtyShoeClient {
             }
             ensureEngine().tick(client);
         });
-        LOG.info("物理灰尘 / DirtyShoe 1.0.1 initialized for Forge 1.20.1");
+        LOG.info("物理灰尘 / DirtyShoe 1.0.2 initialized for Forge 1.20.1");
     }
 }

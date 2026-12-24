@@ -78,6 +78,6 @@ public final class DirtyShoeClient {
             else ClientRuntime.onDisconnectedSession();
         });
         NeoForge.EVENT_BUS.addListener(ClientTickEvent.Post.class, event -> ClientRuntime.onClientTick(Minecraft.getInstance()));
-        ClientRuntime.LOG.info("物理灰尘 / DirtyShoe 1.0.1 initialized for NeoForge 1.21.11");
+        ClientRuntime.LOG.info("物理灰尘 / DirtyShoe 1.0.2 initialized for NeoForge 1.21.11");
     }
 }

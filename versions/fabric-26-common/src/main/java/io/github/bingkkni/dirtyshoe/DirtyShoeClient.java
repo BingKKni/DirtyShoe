@@ -133,6 +133,6 @@ public final class DirtyShoeClient implements ClientModInitializer {
             }
             ensureEngine().tick(client);
         });
-        LOG.info("物理灰尘 / DirtyShoe 1.0.1 initialized");
+        LOG.info("物理灰尘 / DirtyShoe 1.0.2 initialized");
     }
 }

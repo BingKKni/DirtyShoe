@@ -70,6 +70,6 @@ public final class DirtyShoeClient implements ClientModInitializer {
         ClientPlayConnectionEvents.DISCONNECT.register((handler, client) -> ClientRuntime.onDisconnect(handler.getConnection()));
         ClientConfigurationConnectionEvents.DISCONNECT.register((handler, client) -> ClientRuntime.onDisconnectedSession());
         ClientTickEvents.END_CLIENT_TICK.register(ClientRuntime::onClientTick);
-        ClientRuntime.LOG.info("物理灰尘 / DirtyShoe 1.0.1 initialized for Fabric 1.21.11");
+        ClientRuntime.LOG.info("物理灰尘 / DirtyShoe 1.0.2 initialized for Fabric 1.21.11");
     }
 }
