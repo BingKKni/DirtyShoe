@@ -1,7 +1,9 @@
 package io.github.bingkkni.dirtyshoe.client.render;
 
 import com.mojang.blaze3d.platform.NativeImage;
+import io.github.bingkkni.dirtyshoe.core.physics.LegPixel;
 import io.github.bingkkni.dirtyshoe.core.physics.SoilLayer;
+import io.github.bingkkni.dirtyshoe.core.physics.SoilState;
 
 // 共享 NativeImage 使用 ABGR 字节序的版本所需的皮肤展开、采样与混色算法
 final class TexturePixels {
@@ -22,6 +24,7 @@ final class TexturePixels {
     private static void copyMirrored(NativeImage img, int sx, int sy, int dx, int dy, int bw, int bh) {
         for (int y = 0; y < bh; y++) {
             for (int x = 0; x < bw; x++) {
+                // 反向读取源矩形横坐标，保持纵向位置不变
                 img.setPixelRGBA(dx + x, dy + y, img.getPixelRGBA(sx + bw - 1 - x, sy + y));
             }
         }
@@ -49,23 +52,6 @@ final class TexturePixels {
             for (int x = 0; x < w; x++) dst.setPixelRGBA(x, y, src.getPixelRGBA(x, y));
         }
         src.close();
-        hatX0 = sc(32, w);
-        hatX1 = sc(64, w);
-        hatY1 = sc(32, w);
-        for (int y = 0; y < hatY1 && !hasHatTransparency; y++) {
-            for (int x = hatX0; x < hatX1; x++) {
-                if (((dst.getPixelRGBA(x, y) >>> 24) & 255) < 128) {
-                    hasHatTransparency = true;
-                    break;
-                }
-            }
-        }
-        // 旧版不带透明通道的帽子层按原版规则整块清为透明，防止遮挡头顶
-        if (!hasHatTransparency) {
-            for (int y = 0; y < hatY1; y++) {
-                for (int x = hatX0; x < hatX1; x++) dst.setPixelRGBA(x, y, dst.getPixelRGBA(x, y) & 0x00ffffff);
-            }
-        }
         s4 = sc(4, w);
         s12 = sc(12, w);
         // 镜像展开右腿贴图到左腿区域
@@ -82,7 +68,42 @@ final class TexturePixels {
         copyMirrored(dst, sc(44, w), sc(20, w), sc(36, w), sc(52, w), s4, s12);
         copyMirrored(dst, sc(48, w), sc(20, w), sc(32, w), sc(52, w), s4, s12);
         copyMirrored(dst, sc(52, w), sc(20, w), sc(44, w), sc(52, w), s4, s12);
+        hatX0 = sc(32, w);
+        hatX1 = sc(64, w);
+        hatY1 = sc(32, w);
+        for (int y = 0; y < hatY1 && !hasHatTransparency; y++) {
+            for (int x = hatX0; x < hatX1; x++) {
+                // 检查帽层是否已有透明像素
+                if (((dst.getPixelRGBA(x, y) >>> 24) & 255) < 128) {
+                    hasHatTransparency = true;
+                    break;
+                }
+            }
+        }
+        // 旧版不带透明通道的帽子层按原版规则整块清为透明，防止遮挡头顶
+        if (!hasHatTransparency) {
+            for (int y = 0; y < hatY1; y++) {
+                for (int x = hatX0; x < hatX1; x++) dst.setPixelRGBA(x, y, dst.getPixelRGBA(x, y) & 0x00ffffff);
+            }
+        }
+        // 恢复旧版皮肤基础区域的不透明度，帽子与衣物外层仍保留透明遮罩
+        opaque(dst, 0, 0, 32, 16);
+        opaque(dst, 0, 16, 64, 32);
+        opaque(dst, 16, 48, 48, 64);
         return dst;
+    }
+
+    // 按逻辑皮肤区域补齐透明度，保持原有颜色通道
+    private static void opaque(NativeImage image, int x0, int y0, int x1, int y1) {
+        int width = image.getWidth();
+
+        // 将基础区域边界映射到实际纹理分辨率
+        for (int y = sc(y0, width); y < sc(y1, width); y++) {
+            for (int x = sc(x0, width); x < sc(x1, width); x++) {
+                // 只设置透明度字节，保留镜像后的原始颜色
+                image.setPixelRGBA(x, y, image.getPixelRGBA(x, y) | 0xff000000);
+            }
+        }
     }
 
     // 对任意分辨率 NativeImage 的逻辑 UV 单元做 Alpha 加权平均采样并转换为 ARGB 字节序
@@ -115,6 +136,7 @@ final class TexturePixels {
         for (int py = y0; py < y1; py++) {
             for (int px = x0; px < x1; px++) {
                 argb = swapRedBlue(image.getPixelRGBA(px, py));
+                // 提取采样权重并剔除透明边缘
                 a = argb >>> 24;
                 if (a >= SoilLayer.Const.MIN_ALPHA) {
                     if (a > maxA) maxA = a;
@@ -134,8 +156,21 @@ final class TexturePixels {
             | (int) (bSum / aWeight);
     }
 
+    // 复用画布时从当前原皮重新合成，避免叠加上一次的染色
+    static void composeSkin(NativeImage source, NativeImage target, SoilState state) {
+        LegPixel pixel;
+
+        target.copyFrom(source);
+        for (int i = 0; i < LegPixel.Const.COUNT; i++) {
+            pixel = LegPixel.ALL.get(i);
+            // 将腿部逻辑像素映射到皮肤内外层各自的纹理坐标
+            blend(target, pixel.skinU(false), pixel.skinV(false), state.inner, i);
+            blend(target, pixel.skinU(true), pixel.skinV(true), state.outer, i);
+        }
+    }
+
     // 将单个逻辑像素的污渍混合写入目标皮肤贴图对应的全部子像素，并完成 ARGB/ABGR 通道互转
-    static void blend(NativeImage image, int u, int v, SoilLayer layer, int i) {
+    private static void blend(NativeImage image, int u, int v, SoilLayer layer, int i) {
         int x0;
         int x1;
         int y0;

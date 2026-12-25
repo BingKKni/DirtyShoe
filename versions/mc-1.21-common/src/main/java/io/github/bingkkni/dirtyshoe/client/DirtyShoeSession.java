@@ -1,23 +1,20 @@
 package io.github.bingkkni.dirtyshoe.client;
 
-import io.github.bingkkni.dirtyshoe.core.physics.Climate;
 import io.github.bingkkni.dirtyshoe.core.physics.RemotePlayerState;
-import io.github.bingkkni.dirtyshoe.core.physics.SoilLayer;
 import io.github.bingkkni.dirtyshoe.core.physics.SurfaceRules;
 import io.github.bingkkni.dirtyshoe.core.protocol.DirtyShoeCodec;
 import io.github.bingkkni.dirtyshoe.core.protocol.DirtyShoeProtocol;
-import io.github.bingkkni.dirtyshoe.core.protocol.SyncFingerprint;
 import io.github.bingkkni.dirtyshoe.core.server.DirtyShoeServerCore;
+import io.github.bingkkni.dirtyshoe.core.session.CommandInput;
 import io.github.bingkkni.dirtyshoe.core.session.DisconnectBarrier;
 import io.github.bingkkni.dirtyshoe.core.storage.AtomicFiles;
 import io.github.bingkkni.dirtyshoe.core.storage.ClientLocalStorage;
-import io.github.bingkkni.dirtyshoe.server.DirtyShoeServer;
 import java.io.IOException;
-import java.util.Arrays;
 import java.util.Objects;
 import java.util.UUID;
 import net.minecraft.client.Minecraft;
 import net.minecraft.network.chat.Component;
+import net.minecraft.server.MinecraftServer;
 import net.minecraft.world.entity.EquipmentSlot;
 
 // 1.21 客户端会话层：生命周期绑定网络连接，协调双端协议同步、无服务端本地缓存、指令执行与断线屏障
@@ -43,8 +40,7 @@ public final class DirtyShoeSession {
     private String address;
     private UUID uuid;
     private DirtyShoeCodec.ClientServerPersistenceData lastLocal;
-    private byte[] lastUpload;
-    private SyncFingerprint lastFingerprint;
+    private final ClientUpload upload = new ClientUpload();
     private String lastBoots;
     private String lastLegs;
 
@@ -83,11 +79,18 @@ public final class DirtyShoeSession {
         return mc.getConnection() != null && mc.getConnection().getConnection().isConnected();
     }
 
-    // 编码协议消息并通过当前平台通道发送给服务端
+    // 检查当前加载器的发送通道，未就绪时保留待重试状态
+    private boolean sendBytes(byte[] bytes) {
+        if (!platform.canSendToServer()) return false;
+        platform.sendToServer(bytes);
+        return true;
+    }
+
+    // 编码并发送握手或指令请求
     public void send(DirtyShoeProtocol.Message message) {
-        if (!connected() || !platform.canSendToServer()) return;
+        if (!connected()) return;
         try {
-            platform.sendToServer(DirtyShoeProtocol.encode(message));
+            sendBytes(DirtyShoeProtocol.encode(message));
         } catch (IOException | RuntimeException ex) {
             ClientRuntime.LOG.warn("Cannot send DirtyShoe state", ex);
         }
@@ -126,8 +129,7 @@ public final class DirtyShoeSession {
             restored = false;
             localLoaded = false;
             lastLocal = null;
-            lastUpload = null;
-            lastFingerprint = null;
+            upload.reset();
             engine.soil.clearSkinOnly();
             engine.climate.clear();
             engine.soil.boots = null;
@@ -147,7 +149,7 @@ public final class DirtyShoeSession {
             engine.equipment.hydrate(entry.getKey(), entry.getValue());
         }
         restored = true;
-        lastFingerprint = null;
+        upload.reset();
         engine.teleport();
         disconnectBarrier.acknowledge();
     }
@@ -178,6 +180,7 @@ public final class DirtyShoeSession {
     private void handleCommandResult(DirtyShoeProtocol.CommandResult result) {
         if (!serverSynced) return;
         if (result.success()) {
+            if (!CommandInput.isValidAction(result.actionType(), result.doubleValue(), result.intValue())) return;
             if (apply(result.actionType(), result.doubleValue(), result.intValue(), result.boolValue())) {
                 flush(false);
             }
@@ -219,6 +222,8 @@ public final class DirtyShoeSession {
             engine.teleport();
         }
         dead = dying;
+        // 在自然物理改变权威层前回显，复用原同步消息确认装备版本
+        if (engine.equipment.echoPending && !dead && restored) flush(true);
         return !disconnectBarrier.pending() && !dying && (serverSynced ? restored : localLoaded);
     }
 
@@ -236,6 +241,7 @@ public final class DirtyShoeSession {
             bid = boots == null ? null : boots.id();
             lid = legs == null ? null : legs.id();
             changed = !Objects.equals(bid, lastBoots) || !Objects.equals(lid, lastLegs);
+            // 换装立即上报，其他变化按同步间隔合并
             if (changed || ticks % Const.SYNC_INTERVAL_TICKS == 0) flush(changed);
             lastBoots = bid;
             lastLegs = lid;
@@ -247,50 +253,11 @@ public final class DirtyShoeSession {
 
     // 通过去重指纹判断变化并将最新皮肤、气候与穿戴护甲状态上传到服务端
     public void flush(boolean force) {
-        byte[] bytes;
-        String bid;
-        String lid;
         Minecraft mc = Minecraft.getInstance();
-        EquipmentTracker.Piece boots;
-        EquipmentTracker.Piece legs;
-        SoilLayer bootsSoil;
-        SoilLayer legsSoil;
-        Climate.Snapshot climateSnapshot;
-        SyncFingerprint fingerprint;
 
         if (!serverSynced || !restored || dead || mc.player == null || !connected()) return;
-        boots = engine.equipment.equipped(mc.player.getItemBySlot(EquipmentSlot.FEET));
-        legs = engine.equipment.equipped(mc.player.getItemBySlot(EquipmentSlot.LEGS));
-        bid = boots == null ? null : boots.id();
-        lid = legs == null ? null : legs.id();
-        bootsSoil = engine.equipment.upload(boots);
-        legsSoil = engine.equipment.upload(legs);
-        climateSnapshot = engine.climate.snapshot();
-        fingerprint = SyncFingerprint.capture(engine.soil, climateSnapshot, bid, bootsSoil, lid, legsSoil);
-        if (!force && lastUpload != null && fingerprint.equals(lastFingerprint)) return;
         try {
-            bytes = DirtyShoeProtocol.encode(new DirtyShoeProtocol.SyncSelf(
-                new DirtyShoeCodec.PlayerPersistenceData(
-                    DirtyShoeCodec.copyLayer(engine.soil.inner),
-                    DirtyShoeCodec.copyLayer(engine.soil.outer),
-                    climateSnapshot,
-                    engine.soil.armorCheck,
-                    engine.soil.contacts(),
-                    engine.soil.dustBudget(),
-                    engine.soil.stainBudget(0),
-                    engine.soil.stainBudget(1)
-                ),
-                bid, bootsSoil, lid, legsSoil
-            ));
-            if (force || !Arrays.equals(bytes, lastUpload)) {
-                if (platform.canSendToServer()) {
-                    platform.sendToServer(bytes);
-                    lastUpload = bytes;
-                    lastFingerprint = fingerprint;
-                }
-            } else {
-                lastFingerprint = fingerprint;
-            }
+            upload.flush(mc, engine, force, this::sendBytes);
         } catch (IOException | RuntimeException ex) {
             ClientRuntime.LOG.warn("Cannot upload DirtyShoe state", ex);
         }
@@ -323,34 +290,13 @@ public final class DirtyShoeSession {
 
     // 断线或退世界前的最终状态刷写：单人集成服直接投递至服务端主线程，多人则强制网络发包，单边则同步落盘
     public void beforeDisconnect() {
-        byte[] bytes;
-        UUID playerId;
-        Minecraft mc;
-        EquipmentTracker.Piece boots;
-        EquipmentTracker.Piece legs;
+        Minecraft mc = Minecraft.getInstance();
+        MinecraftServer server = mc.getSingleplayerServer();
 
         if (serverSynced) {
-            mc = Minecraft.getInstance();
-            if (mc.getSingleplayerServer() != null && restored && !dead && mc.player != null) {
-                boots = engine.equipment.equipped(mc.player.getItemBySlot(EquipmentSlot.FEET));
-                legs = engine.equipment.equipped(mc.player.getItemBySlot(EquipmentSlot.LEGS));
+            if (server != null && restored && !dead && mc.player != null) {
                 try {
-                    bytes = DirtyShoeProtocol.encode(new DirtyShoeProtocol.SyncSelf(
-                        DirtyShoeCodec.PlayerPersistenceData.capture(engine.soil, engine.climate),
-                        boots == null ? null : boots.id(),
-                        engine.equipment.upload(boots),
-                        legs == null ? null : legs.id(),
-                        engine.equipment.upload(legs)
-                    ));
-                    if (!Arrays.equals(bytes, lastUpload)) {
-                        lastUpload = bytes;
-                        playerId = mc.player.getUUID();
-                        // 单人退出时内存通道可能先关，直接派发给集成服务端线程执行最终落盘
-                        mc.getSingleplayerServer().execute(() -> {
-                            DirtyShoeServer adapter = DirtyShoeServer.get(mc.getSingleplayerServer());
-                            if (adapter != null) adapter.core.onFinalPlayerSync(playerId, bytes);
-                        });
-                    }
+                    upload.submitFinal(mc, engine, server);
                 } catch (IOException | RuntimeException ex) {
                     ClientRuntime.LOG.warn("Cannot flush singleplayer DirtyShoe state", ex);
                 }

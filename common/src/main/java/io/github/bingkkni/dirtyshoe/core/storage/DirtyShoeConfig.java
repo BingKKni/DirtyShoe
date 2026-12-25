@@ -26,7 +26,7 @@ public final class DirtyShoeConfig {
         private Const() {}
     }
 
-    private static final Gson GSON = new GsonBuilder().setPrettyPrinting().create();
+    private static final Gson GSON = new GsonBuilder().setPrettyPrinting().create(); // 配置文件序列化器
 
     public boolean armorCheck = true;
     public Map<String, Double> blocks = new LinkedHashMap<>();
@@ -53,22 +53,31 @@ public final class DirtyShoeConfig {
 
     // 仅局部更新磁盘配置中的护甲开关字段，保留用户手动修改过的其他配置项
     public void saveArmorCheck(Path configDir, boolean enabled) throws IOException {
+        writeArmorCheck(configDir, enabled, GSON.toJsonTree(this).getAsJsonObject());
+        armorCheck = enabled;
+    }
+
+    // 只写磁盘，不让排队中的旧任务回写内存开关
+    private static void writeArmorCheck(Path configDir, boolean enabled, JsonObject defaults) throws IOException {
         Path path = configDir.resolve(Const.FILE_NAME);
         JsonObject config = Files.exists(path)
             ? JsonParser.parseString(Files.readString(path)).getAsJsonObject()
-            : GSON.toJsonTree(this).getAsJsonObject();
+            : defaults;
 
         config.addProperty("armorCheck", enabled);
         AtomicFiles.writeAtomic(path, GSON.toJson(config).getBytes(StandardCharsets.UTF_8));
-        armorCheck = enabled;
     }
 
     // 异步写盘更新护甲开关配置，避免阻塞客户端渲染线程
     public CompletableFuture<Boolean> saveArmorCheckAsync(Path configDir, boolean enabled, BiConsumer<String, Throwable> warning) {
+        JsonObject defaults;
+
         armorCheck = enabled;
+        // 在调用线程捕获配置副本，后台仅操作独立数据
+        defaults = GSON.toJsonTree(this).getAsJsonObject();
         return AtomicFiles.runIoAsync(() -> {
             try {
-                saveArmorCheck(configDir, enabled);
+                writeArmorCheck(configDir, enabled, defaults);
                 return true;
             } catch (IOException | RuntimeException ex) {
                 warning.accept("Cannot save armorCheck to " + configDir.resolve(Const.FILE_NAME), ex);

@@ -16,19 +16,16 @@ import java.util.HashMap;
 import java.util.HashSet;
 import java.util.IdentityHashMap;
 import java.util.Map;
-import java.util.Objects;
 import java.util.Set;
 import java.util.UUID;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.model.HumanoidModel;
 import net.minecraft.client.model.Model;
 import net.minecraft.client.model.geom.ModelPart;
-import net.minecraft.client.model.geom.PartPose;
 import net.minecraft.client.player.AbstractClientPlayer;
 import net.minecraft.client.renderer.SubmitNodeCollector;
 import net.minecraft.client.renderer.entity.state.AvatarRenderState;
 import net.minecraft.client.renderer.rendertype.RenderType;
-import net.minecraft.client.renderer.rendertype.RenderTypes;
 import net.minecraft.client.resources.model.EquipmentAssetManager;
 import net.minecraft.client.resources.model.EquipmentClientInfo;
 import net.minecraft.core.component.DataComponents;
@@ -51,72 +48,6 @@ public final class DirtyTextures implements AutoCloseable {
         private Const() {}
     }
 
-    // 骨骼部位及其子部件的瞬间姿态快照，用于延迟渲染提交时还原准确动作
-    private record PartSnapshot(
-        PartPose singlePose,
-        boolean singleVisible,
-        boolean singleSkip,
-        PartPose[] poses,
-        boolean[] visible,
-        boolean[] skip
-    ) {}
-
-    // 包装原版腿部骨骼供 SubmitNodeCollector 延迟提交渲染的轻量适配器模型
-    private static final class PoseModel extends Model<PartSnapshot> {
-        private final ModelPart[] parts;
-
-        // 缓存骨骼节点及全部子部件数组以加速每帧快照读写
-        PoseModel(ModelPart root) {
-            super(root, RenderTypes::entityTranslucent);
-            this.parts = allParts().toArray(ModelPart[]::new);
-        }
-
-        // 捕获当前骨骼树姿态、可见性与跳过标志快照
-        PartSnapshot snapshot() {
-            int n;
-            PartPose[] poses;
-            boolean[] visible;
-            boolean[] skip;
-            ModelPart p;
-
-            if (parts.length == 1) {
-                p = parts[0];
-                return new PartSnapshot(p.storePose(), p.visible, p.skipDraw, null, null, null);
-            }
-            n = parts.length;
-            poses = new PartPose[n];
-            visible = new boolean[n];
-            skip = new boolean[n];
-            for (int i = 0; i < n; i++) {
-                p = parts[i];
-                poses[i] = p.storePose();
-                visible[i] = p.visible;
-                skip[i] = p.skipDraw;
-            }
-            return new PartSnapshot(null, false, false, poses, visible, skip);
-        }
-
-        // 实际绘制阶段按快照还原全部骨骼姿态与可见状态
-        @Override
-        public void setupAnim(PartSnapshot s) {
-            ModelPart p;
-
-            if (parts.length == 1) {
-                p = parts[0];
-                p.loadPose(s.singlePose());
-                p.visible = s.singleVisible();
-                p.skipDraw = s.singleSkip();
-                return;
-            }
-            for (int i = 0; i < parts.length; i++) {
-                p = parts[i];
-                p.loadPose(s.poses()[i]);
-                p.visible = s.visible()[i];
-                p.skipDraw = s.skip()[i];
-            }
-        }
-    }
-
     // 单张已注册到 TextureManager 的动态贴图及其脏污版本追踪记录
     private static final class Generated {
         final Identifier id;
@@ -133,16 +64,8 @@ public final class DirtyTextures implements AutoCloseable {
     }
 
     // 单个玩家对应的原皮肤缓存、护甲采样签名与已生成动态贴图集合
-    private static final class PlayerRenderEntry {
-        final Map<String, Generated> generated = new HashMap<>();
+    private static final class PlayerRenderEntry extends SkinCache<Generated> {
         final Map<String, String> preparedEquipment = new HashMap<>();
-        boolean skinChecked;
-        Identifier skinSource;
-        Object sourceTexture;
-        NativeImage skin;
-        long skinVersion = Long.MIN_VALUE;
-        SoilState soilSource;
-        SoilState sampledSoil;
     }
 
     private static volatile EquipmentAssetManager equipmentAssets;
@@ -151,7 +74,6 @@ public final class DirtyTextures implements AutoCloseable {
     private final Map<UUID, PlayerRenderEntry> players = new HashMap<>();
     private final Map<ModelPart, PoseModel> poseModels = new IdentityHashMap<>();
     private final Map<Identifier, RenderType> armorTypes = new HashMap<>();
-    private int serial;
     private int evictionTicks;
 
     // 注入由 EquipmentLayerMixin 捕获的装备资产管理器引用
@@ -225,28 +147,26 @@ public final class DirtyTextures implements AutoCloseable {
         var texture = DustTexture.source(id);
         LegPixel pixel;
 
-        if (!entry.skinChecked || !Objects.equals(id, entry.skinSource) || texture != entry.sourceTexture) {
-            entry.skinChecked = true;
-            entry.skinSource = id;
-            entry.sourceTexture = texture;
-            entry.sampledSoil = null;
-            if (entry.skin != null) {
-                entry.skin.close();
-                entry.skin = null;
+        if (entry.beginRead(id, texture, DustTexture.identity(texture),
+                previous -> previous.texture.close())) {
+            try {
+                entry.skin = TexturePixels.normalizeSkin(DustTexture.read(id, texture));
+            } catch (RuntimeException ex) {
+                DirtyShoeClient.LOG.debug("Skin is not available yet: {}", id, ex);
             }
-            entry.skin = normalizeSkin(DustTexture.read(id, texture));
-            entry.skinVersion = Long.MIN_VALUE;
         }
         if (entry.skin != null) {
             if (entry.sampledSoil != state) {
                 for (int i = 0; i < LegPixel.Const.COUNT; i++) {
                     pixel = LegPixel.ALL.get(i);
-                    state.inner.original[i] = sample(entry.skin, pixel.skinU(false), pixel.skinV(false), 64, 64);
-                    state.outer.original[i] = sample(entry.skin, pixel.skinU(true), pixel.skinV(true), 64, 64);
+                    // 将腿部逻辑坐标映射到原始皮肤内外层
+                    state.inner.original[i] = TexturePixels.sample(entry.skin, pixel.skinU(false), pixel.skinV(false), 64, 64);
+                    state.outer.original[i] = TexturePixels.sample(entry.skin, pixel.skinU(true), pixel.skinV(true), 64, 64);
                 }
+                state.inner.sampled = state.outer.sampled = true;
                 entry.sampledSoil = state;
             }
-            if (rebuild) rebuildSkin(entry, state);
+            if (rebuild && (state.inner.hasVisibleSoil() || state.outer.hasVisibleSoil())) rebuildSkin(entry, state);
         }
     }
 
@@ -258,61 +178,6 @@ public final class DirtyTextures implements AutoCloseable {
         } catch (Exception ex) {
             DirtyShoeClient.LOG.debug("Texture is not available yet: {}", id);
             return null;
-        }
-    }
-
-    // 将旧版 2:1 宽扁皮肤展开为正方形布局并镜像补全左腿与左臂 UV
-    private static NativeImage normalizeSkin(NativeImage src) {
-        int w;
-        int h;
-        NativeImage square;
-
-        if (src == null) return null;
-        w = src.getWidth();
-        h = src.getHeight();
-        if (w <= 0 || h <= 0) {
-            src.close();
-            return null;
-        }
-        if (w != h * 2) return src;
-        try {
-            square = new NativeImage(w, w, true);
-            square.fillRect(0, 0, w, w, 0);
-            for (int y = 0; y < h; y++) {
-                for (int x = 0; x < w; x++) square.setPixel(x, y, src.getPixel(x, y));
-            }
-            copyLimbMirrored(src, square, w, 0, 16, 16, 48);
-            copyLimbMirrored(src, square, w, 40, 16, 32, 48);
-            return square;
-        } finally {
-            src.close();
-        }
-    }
-
-    // 按标准四肢 UV 展开顺序将右肢六个面水平镜像复制到左肢目标区域
-    private static void copyLimbMirrored(NativeImage src, NativeImage dst, int texSize, int srcU, int srcV, int dstU, int dstV) {
-        copyRectMirroredX(src, dst, texSize, srcU + 4, srcV, dstU + 4, dstV, 4, 4);
-        copyRectMirroredX(src, dst, texSize, srcU + 8, srcV, dstU + 8, dstV, 4, 4);
-        copyRectMirroredX(src, dst, texSize, srcU, srcV + 4, dstU + 8, dstV + 4, 4, 12);
-        copyRectMirroredX(src, dst, texSize, srcU + 4, srcV + 4, dstU + 4, dstV + 4, 4, 12);
-        copyRectMirroredX(src, dst, texSize, srcU + 8, srcV + 4, dstU, dstV + 4, 4, 12);
-        copyRectMirroredX(src, dst, texSize, srcU + 12, srcV + 4, dstU + 12, dstV + 4, 4, 12);
-    }
-
-    // 按当前贴图分辨率缩放矩形 UV 并执行水平翻转逐像素拷贝
-    private static void copyRectMirroredX(NativeImage src, NativeImage dst, int texSize, int su, int sv, int du, int dv, int uw, int vh) {
-        // 将逻辑 64x64 坐标线性换算为实际贴图像素起点与宽高
-        int sx0 = su * texSize / 64;
-        int sy0 = sv * texSize / 64;
-        int dx0 = du * texSize / 64;
-        int dy0 = dv * texSize / 64;
-        int pw = (su + uw) * texSize / 64 - sx0;
-        int ph = (sv + vh) * texSize / 64 - sy0;
-
-        for (int py = 0; py < ph; py++) {
-            for (int px = 0; px < pw; px++) {
-                dst.setPixel(dx0 + (pw - 1 - px), dy0 + py, src.getPixel(sx0 + px, sy0 + py));
-            }
         }
     }
 
@@ -339,7 +204,7 @@ public final class DirtyTextures implements AutoCloseable {
         dye = DyedItemColor.getOrDefault(stack, 0);
         slotKey = slot.getName();
         signature = piece.id() + "/" + assetId + "/" + dye + "/" + System.identityHashCode(piece.soil());
-        if (signature.equals(entry.preparedEquipment.get(slotKey))) return;
+        if (piece.soil().sampled && signature.equals(entry.preparedEquipment.get(slotKey))) return;
         entry.preparedEquipment.put(slotKey, signature);
         type = slot == EquipmentSlot.LEGS ? EquipmentClientInfo.LayerType.HUMANOID_LEGGINGS : EquipmentClientInfo.LayerType.HUMANOID;
         for (var layer : info.getLayers(type)) {
@@ -356,7 +221,8 @@ public final class DirtyTextures implements AutoCloseable {
             }
             for (int i = 0; i < LegPixel.Const.COUNT; i++) {
                 pixel = LegPixel.ALL.get(i);
-                sampled = sample(image, pixel.armorU(), 16 + pixel.v(), 64, 32);
+                // 将护甲纹理坐标映射到腿部像素
+                sampled = TexturePixels.sample(image, pixel.armorU(), 16 + pixel.v(), 64, 32);
                 if (ARGB.alpha(sampled) < SoilLayer.Const.MIN_ALPHA) continue;
                 // 按染色通道比例调制护甲原像素颜色
                 piece.soil().original[i] = ARGB.color(
@@ -367,6 +233,7 @@ public final class DirtyTextures implements AutoCloseable {
                 );
             }
         }
+        piece.soil().sampled = anyLoaded;
         if (anyLoaded) piece.soil().version++;
     }
 
@@ -379,48 +246,6 @@ public final class DirtyTextures implements AutoCloseable {
         if (loaded == null && DustTexture.source(id) != null) loaded = DustTexture.read(id, DustTexture.source(id));
         images.put(id, loaded);
         return loaded;
-    }
-
-    // 对任意分辨率贴图的指定逻辑 UV 单元做平均颜色采样
-    private static int sample(NativeImage image, int x, int y, int width, int height) {
-        int imgW = image.getWidth();
-        int imgH = image.getHeight();
-        int x0;
-        int x1;
-        int y0;
-        int y1;
-        int maxA = 0;
-        int count = 0;
-        int p;
-        int a;
-        long r = 0L;
-        long g = 0L;
-        long b = 0L;
-
-        // 将逻辑 UV 单元格映射到贴图真实像素覆盖范围
-        x0 = x * imgW / width;
-        x1 = Math.min(imgW, Math.max(x0 + 1, (x + 1) * imgW / width));
-        y0 = y * imgH / height;
-        y1 = Math.min(imgH, Math.max(y0 + 1, (y + 1) * imgH / height));
-        if (x0 < 0 || y0 < 0 || x0 >= imgW || y0 >= imgH) return 0;
-        if (x1 == x0 + 1 && y1 == y0 + 1) {
-            p = image.getPixel(x0, y0);
-            return ARGB.alpha(p) >= SoilLayer.Const.MIN_ALPHA ? p : 0;
-        }
-        for (int py = y0; py < y1; py++) {
-            for (int px = x0; px < x1; px++) {
-                p = image.getPixel(px, py);
-                a = ARGB.alpha(p);
-                if (a >= SoilLayer.Const.MIN_ALPHA) {
-                    if (a > maxA) maxA = a;
-                    r += ARGB.red(p);
-                    g += ARGB.green(p);
-                    b += ARGB.blue(p);
-                    count++;
-                }
-            }
-        }
-        return count == 0 ? 0 : ARGB.color(maxA, (int) (r / count), (int) (g / count), (int) (b / count));
     }
 
     // 按内外层脏污版本号增量合成动态皮肤并上传显存
@@ -476,6 +301,7 @@ public final class DirtyTextures implements AutoCloseable {
             for (int x = x0; x < x1; x++) {
                 original = image.getPixel(x, y);
                 a = ARGB.alpha(original);
+                // 色彩混合仅影响可见像素，沿用底图透明度
                 if (a != 0) image.setPixel(x, y, (a << 24) | SoilLayer.mix(original, layer.tint[i], layer.depth[i]));
             }
         }
@@ -489,8 +315,8 @@ public final class DirtyTextures implements AutoCloseable {
         SoilState soil;
         RemotePlayerState remote;
         PlayerRenderEntry entry;
-        Generated g;
 
+        if (!mc.isSameThread() || original == null || "dirtyshoe".equals(original.getNamespace())) return original;
         if (mc.level == null || engine == null || !(mc.level.getEntity(state.id) instanceof AbstractClientPlayer player)) {
             return original;
         }
@@ -504,18 +330,17 @@ public final class DirtyTextures implements AutoCloseable {
             }
             soil = remote.soil;
         }
-        hasDirt = soil.inner.hasVisibleSoil() || soil.outer.hasVisibleSoil();
-        if (!hasDirt && player != mc.player) return original;
+        hasDirt = !soil.inner.isEmpty() || !soil.outer.isEmpty();
+        // 未曾合成的干净远端玩家无需读图，已有缓存仍需检查是否换源
+        if (!hasDirt && player != mc.player && !players.containsKey(player.getUUID())) return original;
         entry = players.computeIfAbsent(player.getUUID(), k -> new PlayerRenderEntry());
         prepareSkin(entry, original, soil, hasDirt);
-        if (entry.skin == null || (!soil.inner.hasVisibleSoil() && !soil.outer.hasVisibleSoil())) return original;
-        g = entry.generated.get("skin");
-        return g == null ? original : g.id;
+        return entry.skinOrOriginal(soil, original, texture -> texture.id);
     }
 
     // 分配并向 TextureManager 注册一张新的动态贴图
     private Generated make(PlayerRenderEntry entry, String key, int width, int height) {
-        Identifier id = Identifier.fromNamespaceAndPath("dirtyshoe", "generated/" + serial++);
+        Identifier id = Identifier.fromNamespaceAndPath("dirtyshoe", SkinCache.nextPath());
         Generated result = new Generated(id, new DustTexture(id, width, height));
 
         entry.generated.put(key, result);
@@ -533,9 +358,6 @@ public final class DirtyTextures implements AutoCloseable {
         SubmitNodeCollector collector,
         int light
     ) {
-        float oldX;
-        float oldY;
-        float oldZ;
         String remoteId;
         String key;
         Minecraft mc = Minecraft.getInstance();
@@ -570,6 +392,7 @@ public final class DirtyTextures implements AutoCloseable {
             if (remote == null || !remote.soil.armorCheck) return;
             remoteLayer = eq.slot() == EquipmentSlot.FEET ? remote.soil.boots : remote.soil.leggings;
             remoteId = eq.slot() == EquipmentSlot.FEET ? remote.bootsId : remote.leggingsId;
+            if (!EquipmentTracker.matches(equippedStack, remoteId) || !EquipmentTracker.matches(stack, remoteId)) return;
             piece = remoteLayer == null || remoteId == null ? null : new EquipmentTracker.Piece(remoteId, remoteLayer);
         }
         if (piece == null || piece.soil().isEmpty()) return;
@@ -599,23 +422,10 @@ public final class DirtyTextures implements AutoCloseable {
                 g.layer = soil;
             }
             part = leg == 0 ? humanoid.rightLeg : humanoid.leftLeg;
-            pose.pushPose();
-            // 轻微外扩骨骼缩放再抓取姿态快照，避免叠加层与原版护甲模型共面闪烁
-            oldX = part.xScale;
-            oldY = part.yScale;
-            oldZ = part.zScale;
-            part.xScale *= Const.ARMOR_SCALE_XZ;
-            part.zScale *= Const.ARMOR_SCALE_XZ;
-            part.yScale *= Const.ARMOR_SCALE_Y;
             overlay = poseModels.computeIfAbsent(part, PoseModel::new);
             DustRenderTypes.submitArmorModel(
                 collector, overlay, overlay.snapshot(), pose, armorTypes.computeIfAbsent(g.id, DustRenderTypes::armor), light
             );
-            // 立即恢复原版模型缩放，避免影响后续其他渲染层
-            part.xScale = oldX;
-            part.yScale = oldY;
-            part.zScale = oldZ;
-            pose.popPose();
         }
     }
 

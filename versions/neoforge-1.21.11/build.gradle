@@ -12,6 +12,10 @@ sourceSets {
     main {
         java.srcDirs = [
             rootProject.file('common/src/main/java'),
+            rootProject.file('versions/mc-server-common/src/main/java'),
+            rootProject.file('versions/mc-server-common/src/brigadier/java'),
+            rootProject.file('versions/mc-client-common/src/main/java'),
+            rootProject.file('versions/mc-client-common/src/modern/java'),
             rootProject.file('versions/mc-1.21-common/src/main/java'),
             rootProject.file('versions/neoforge-1.21-common/src/main/java'),
             rootProject.file('versions/mc-1.21.11-common/src/main/java'),
@@ -25,10 +29,17 @@ sourceSets {
     }
 }
 
+apply from: rootProject.file('gradle/dirtyshoe-tests.gradle')
+
 neoForge {
     version = '21.11.45'
 
     runs {
+        server {
+            server()
+            programArguments.add('nogui')
+        }
+
         client {
             client()
             programArguments.addAll('--username', 'DirtyShoeTest')

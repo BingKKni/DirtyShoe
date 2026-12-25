@@ -3,6 +3,7 @@
   "package": "io.github.bingkkni.dirtyshoe.mixin",
   "compatibilityLevel": "JAVA_25",
   "client": [
+    "ModelPartAccess",
     "ClientDisconnectMixin",
     "LevelDisconnectMixin",
     "EquipmentFlushMixin",

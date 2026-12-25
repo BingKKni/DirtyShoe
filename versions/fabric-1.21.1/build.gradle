@@ -8,26 +8,20 @@ remapJar { archiveFileName = "DirtyShoe-1.21.1-${project.version}-Fabric.jar" }
 
 repositories { mavenCentral() }
 
-sourceSets.test.java.srcDirs = [
-    rootProject.file('common/src/test/java'),
-    rootProject.file('versions/fabric-26-common/src/test/java')
-]
-
 dependencies {
     minecraft 'com.mojang:minecraft:1.21.1'
     mappings loom.officialMojangMappings()
     modImplementation 'net.fabricmc:fabric-loader:0.17.3'
     modImplementation 'net.fabricmc.fabric-api:fabric-api:0.116.19+1.21.1'
-    testImplementation 'org.junit.jupiter:junit-jupiter:5.13.4'
-    testRuntimeOnly 'org.junit.platform:junit-platform-launcher:1.13.4'
 }
-
-test { useJUnitPlatform() }
 
 sourceSets {
     main {
         java.srcDirs = [
             rootProject.file('common/src/main/java'),
+            rootProject.file('versions/mc-server-common/src/main/java'),
+            rootProject.file('versions/mc-server-common/src/brigadier/java'),
+            rootProject.file('versions/mc-client-common/src/main/java'),
             rootProject.file('versions/mc-abgr-common/src/main/java'),
             rootProject.file('versions/mc-1.21-common/src/main/java'),
             rootProject.file('versions/fabric-1.21-common/src/main/java'),
@@ -41,6 +35,8 @@ sourceSets {
         ]
     }
 }
+
+apply from: rootProject.file('gradle/dirtyshoe-tests.gradle')
 
 java {
     toolchain { languageVersion = JavaLanguageVersion.of(21) }

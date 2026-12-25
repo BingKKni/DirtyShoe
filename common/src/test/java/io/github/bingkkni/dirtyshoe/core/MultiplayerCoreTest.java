@@ -2,6 +2,7 @@ package io.github.bingkkni.dirtyshoe.core;
 
 import io.github.bingkkni.dirtyshoe.core.physics.Climate;
 import io.github.bingkkni.dirtyshoe.core.physics.LegPixel;
+import io.github.bingkkni.dirtyshoe.core.physics.RemotePlayerState;
 import io.github.bingkkni.dirtyshoe.core.physics.SoilLayer;
 import io.github.bingkkni.dirtyshoe.core.physics.SoilState;
 import io.github.bingkkni.dirtyshoe.core.protocol.DirtyPermission;
@@ -29,6 +30,7 @@ import java.util.Collections;
 import java.util.EnumMap;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.HexFormat;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
@@ -38,6 +40,7 @@ import java.util.Set;
 import java.util.UUID;
 import java.util.zip.DeflaterOutputStream;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.api.io.TempDir;
 import static io.github.bingkkni.dirtyshoe.core.protocol.DirtyShoeCodec.ClientServerPersistenceData;
 import static io.github.bingkkni.dirtyshoe.core.protocol.DirtyShoeCodec.EquippedArmorSnapshot;
@@ -65,12 +68,22 @@ import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+// 验证多人会话、物品追踪与二进制持久化边界
 class MultiplayerCoreTest {
-    private static final Set<Long> LOADED = Set.of(PluginArmorMemory.chunkKey(0, 0));
+    // 模拟区块与旧版协议样本
+    private static final class Const {
+        private static final Set<Long> LOADED = Set.of(PluginArmorMemory.chunkKey(0, 0)); // 附近可见区块
+
+        private static final String LEGACY_HELLO = "020000000001"; // 1.0 与 1.0.1 共用的握手帧
+        private static final String LEGACY_SYNC = "0401780163606460f739cbc0106224c0c8c0e0d0efc0400cb0ff408c2afc6a80d6e1078c0c2c49f9f9250c8c0cbc3e67c5b9921d95181900839e07c0"; // 旧版带靴子与皮肤污渍的压缩上行帧
+
+        private Const() {}
+    }
 
     @TempDir
     Path temp;
 
+    // 模拟玩家状态、权限与消息投递失败
     private static final class FakeBridge implements DirtyShoeServerCore.ServerBridge {
         final Set<UUID> online = new LinkedHashSet<>();
         final Set<UUID> fake = new HashSet<>();
@@ -85,6 +98,7 @@ class MultiplayerCoreTest {
         final List<String> warnings = new ArrayList<>();
         boolean multiplayer = true;
 
+        // 加入在线玩家并初始化位置与槽位
         UUID add() {
             UUID id = UUID.randomUUID();
 
@@ -96,6 +110,7 @@ class MultiplayerCoreTest {
             return id;
         }
 
+        // 按真实协议解码下行包并记录投递结果
         @Override
         public void sendToPlayer(UUID id, byte[] bytes) {
             if (failSends.contains(id)) throw new IllegalStateException("simulated network failure");
@@ -106,22 +121,26 @@ class MultiplayerCoreTest {
             }
         }
 
+        // 保存踢出原因并从在线集合移除玩家
         @Override
         public void disconnectPlayer(UUID id, String reason) {
             disconnected.put(id, reason);
             online.remove(id);
         }
 
+        // 区分集成服与多人服
         @Override
         public boolean isMultiplayer() {
             return multiplayer;
         }
 
+        // 查询模拟管理员名单
         @Override
         public boolean hasOpPermission(UUID id) {
             return ops.contains(id);
         }
 
+        // 按管理员、显式权限和默认授权顺序判定
         @Override
         public boolean hasPermission(UUID id, DirtyPermission p) {
             Map<DirtyPermission, Boolean> map;
@@ -132,43 +151,52 @@ class MultiplayerCoreTest {
             return p.defaultAllowInMultiplayer;
         }
 
+        // 排除离线玩家和假玩家
         @Override
         public boolean isRealPlayer(UUID id) {
             return online.contains(id) && !fake.contains(id);
         }
 
+        // 提供在线集合的独立副本
         @Override
         public Collection<UUID> getOnlinePlayers() {
             return new ArrayList<>(online);
         }
 
+        // 读取玩家维度
         @Override
         public String getDimensionKey(UUID id) {
             return dimensions.get(id);
         }
 
+        // 读取玩家坐标
         @Override
         public double[] getPlayerPos(UUID id) {
             return positions.get(id);
         }
 
+        // 读取当前穿戴的护甲标识
         @Override
         public String[] getEquippedArmorIds(UUID id) {
             return equipped.get(id);
         }
 
+        // 忽略不参与断言的普通日志
         @Override
         public void logInfo(String message) {}
 
+        // 收集存储和网络警告
         @Override
         public void logWarn(String message, Throwable ex) {
             warnings.add(message);
         }
 
+        // 仅清空已投递消息，保留会话状态
         void clear() {
             for (List<Message> list : sent.values()) list.clear();
         }
 
+        // 逆序查找指定类型的最后一条消息
         <T extends Message> T last(UUID id, Class<T> type) {
             List<Message> list = sent.get(id);
 
@@ -178,6 +206,7 @@ class MultiplayerCoreTest {
             return null;
         }
 
+        // 统计指定类型的下行次数
         int count(UUID id, Class<? extends Message> type) {
             int count = 0;
 
@@ -188,6 +217,7 @@ class MultiplayerCoreTest {
         }
     }
 
+    // 构造局部沾灰图层
     private static SoilLayer dirty() {
         SoilLayer s = new SoilLayer();
 
@@ -195,18 +225,21 @@ class MultiplayerCoreTest {
         return s;
     }
 
+    // 按固定种子生成全像素随机污渍
     private static SoilLayer full(long seed) {
+        float d;
         SoilLayer s = new SoilLayer();
         Random r = new Random(seed);
-        float d;
 
         for (int i = 0; i < LegPixel.Const.COUNT; i++) {
+            // 避免随机浓度落入空像素范围
             d = 0.01f + r.nextFloat() * 0.99f;
             s.restorePixel(i, d, d * r.nextFloat(), r.nextInt(), r.nextInt(256));
         }
         return s;
     }
 
+    // 构造同时包含手动与自然效果的气候
     private static Climate climate() {
         Climate c = new Climate();
 
@@ -217,10 +250,24 @@ class MultiplayerCoreTest {
         return c;
     }
 
+    // 普通上传只能改变模拟数据，期望值保留服务端初始授权状态
+    private static PlayerPersistenceData acceptedPlayer() {
+        PlayerPersistenceData data = player();
+        Climate climate = climate();
+
+        climate.wetCommand.set(0, 0);
+        climate.dryCommand.set(0, 0);
+        climate.refresh();
+        return new PlayerPersistenceData(data.inner(), data.outer(), climate.snapshot(), true,
+            data.contacts(), data.dustBudget(), data.stain0(), data.stain1());
+    }
+
+    // 构造非默认预算与接触计数的玩家档案
     private static PlayerPersistenceData player() {
         return new PlayerPersistenceData(full(1), full(2), climate().snapshot(), false, 9876543210L, 0.1234, 0.5678, 0.9012);
     }
 
+    // 按完整或视觉精度逐像素比对图层
     private static void assertLayer(SoilLayer expected, SoilLayer actual, boolean visual) {
         for (int i = 0; i < LegPixel.Const.COUNT; i++) {
             assertEquals(expected.dirty(i), actual.dirty(i), "pixel " + i);
@@ -237,6 +284,7 @@ class MultiplayerCoreTest {
         }
     }
 
+    // 比对气候、累计预算及皮肤层
     private static void assertPlayer(PlayerPersistenceData a, PlayerPersistenceData b) {
         assertLayer(a.inner(), b.inner(), false);
         assertLayer(a.outer(), b.outer(), false);
@@ -248,6 +296,7 @@ class MultiplayerCoreTest {
         assertEquals(a.stain1(), b.stain1());
     }
 
+    // 比对可选装备的标识与污渍
     private static void assertArmorSnapshot(EquippedArmorSnapshot a, EquippedArmorSnapshot b) {
         if (a == null) {
             assertNull(b);
@@ -258,17 +307,20 @@ class MultiplayerCoreTest {
         }
     }
 
+    // 构造指定位置的物品快照
     private static PluginArmorMemory.SlotEntry slot(String key, int slotKind, String signature) {
         return new PluginArmorMemory.SlotEntry(key, slotKind, signature);
     }
 
+    // 在无掉落物干扰时推进容器追踪
     private static void memoryTick(PluginArmorMemory memory, boolean open, PluginArmorMemory.SlotEntry... slots) {
         memory.tick(
             Arrays.asList(slots), open, 1, Collections.emptyList(), Collections.emptyList(),
-            0, 0, 0, (cx, cz) -> LOADED.contains(PluginArmorMemory.chunkKey(cx, cz))
+            0, 0, 0, (cx, cz) -> Const.LOADED.contains(PluginArmorMemory.chunkKey(cx, cz))
         );
     }
 
+    // 创建穿戴脏靴的单边会话
     private static PluginArmorMemory memoryWithDirtyBoots() {
         PluginArmorMemory m = new PluginArmorMemory();
 
@@ -277,10 +329,12 @@ class MultiplayerCoreTest {
         return m;
     }
 
+    // 构造与靴子签名一致的掉落物
     private static PluginArmorMemory.WorldDropSnapshot drop() {
         return new PluginArmorMemory.WorldDropSnapshot(42, "boots", 1, 0, 0, 0, 0);
     }
 
+    // 模拟掉落、拾取及区块可见性变化
     private static void dropTick(
         PluginArmorMemory m,
         boolean visible,
@@ -302,16 +356,40 @@ class MultiplayerCoreTest {
         );
     }
 
+    // 使用独立临时存档创建服务端核心
     private DirtyShoeServerCore core(FakeBridge b) {
         return new DirtyShoeServerCore(b, new WorldDirtyStorage(temp, b::logWarn));
     }
 
+    // 控制台统计覆盖待握手和已认证会话，查询不改变认证状态或发送额外数据
+    @Test
+    void sessionCountTracksConnectionsWithoutSideEffects() throws Exception {
+        int sent;
+        FakeBridge bridge = new FakeBridge();
+        DirtyShoeServerCore core = core(bridge);
+        UUID player = bridge.add();
+
+        assertEquals(0, core.sessionCount());
+        core.onPlayerJoin(player);
+        sent = bridge.sent.get(player).size();
+        assertEquals(1, core.sessionCount());
+        assertFalse(core.isAuthenticated(player));
+        assertEquals(sent, bridge.sent.get(player).size());
+        core.onPayload(player, DirtyShoeProtocol.encode(new ClientHello(DirtyShoeProtocol.Const.PROTOCOL_VERSION)));
+        assertEquals(1, core.sessionCount());
+        assertTrue(core.isAuthenticated(player));
+        core.onPlayerLeave(player);
+        assertEquals(0, core.sessionCount());
+    }
+
+    // 按真实上行编码验证玩家握手
     private static void handshake(DirtyShoeServerCore core, UUID id) throws Exception {
         core.onPlayerJoin(id);
         core.onPayload(id, DirtyShoeProtocol.encode(new ClientHello(1)));
         assertTrue(core.isAuthenticated(id));
     }
 
+    // 编码上传玩家及可选装备数据
     private static void upload(
         DirtyShoeServerCore core,
         UUID id,
@@ -324,12 +402,14 @@ class MultiplayerCoreTest {
         core.onPayload(id, DirtyShoeProtocol.encode(new SyncSelf(p, bootsId, boots, legsId, legs)));
     }
 
+    // 恢复像素时钳制越界字段并保留原色和修订号语义
     @Test
     void soilRestorationClampsAndPreservesOriginalAndVersion() {
+        long v;
         SoilLayer s = new SoilLayer();
         SoilLayer dest = new SoilLayer();
-        long v = s.version;
 
+        v = s.version;
         s.restorePixel(-1, 1, 1, 0, 1);
         s.restorePixel(448, 1, 1, 0, 1);
         assertEquals(v, s.version);
@@ -367,6 +447,7 @@ class MultiplayerCoreTest {
         }
     }
 
+    // 恢复全部物理标量，死亡时只清除皮肤污渍
     @Test
     void soilStateRestoresAllScalarsAndDeathClearsSkinOnly() {
         SoilState s = new SoilState(0);
@@ -398,6 +479,7 @@ class MultiplayerCoreTest {
         assertEquals(0, s.stainBudget(1));
     }
 
+    // 气候快照恢复后继续推进应与原状态一致
     @Test
     void climateSnapshotRestoresEveryFieldAndContinuesExactly() {
         Climate a = climate();
@@ -407,6 +489,7 @@ class MultiplayerCoreTest {
         b.restore(a.snapshot());
         assertEquals(a.snapshot(), b.snapshot());
         for (int i = 0; i < 100; i++) {
+            // 在相同时间点切换环境并比较恢复前后的演进
             a.tick(0.05, i < 20, i > 70, false, i % 3 == 0 ? 1 : 0, 0.35, i % 2 == 0, i < 40 ? 0.3 : 0);
             b.tick(0.05, i < 20, i > 70, false, i % 3 == 0 ? 1 : 0, 0.35, i % 2 == 0, i < 40 ? 0.3 : 0);
             assertEquals(a.snapshot(), b.snapshot());
@@ -421,6 +504,7 @@ class MultiplayerCoreTest {
         assertEquals(beforeClear, a.snapshot());
     }
 
+    // 核验完整与精简图层的字节布局及全像素往返
     @Test
     void fullAndVisualLayerBinaryLayoutAndAll448PixelRoundTrips() throws Exception {
         SoilLayer single = new SoilLayer();
@@ -454,14 +538,15 @@ class MultiplayerCoreTest {
         assertEquals(2, bytes.size());
     }
 
+    // 玩家与本地档案恢复不能覆盖当前贴图原色
     @Test
     void playerAndLocalPersistenceRoundTripsAndApplyNeverOverwritesTextureOriginals() throws Exception {
         PlayerPersistenceData p = player();
+        PlayerPersistenceData captured;
         SoilState state = new SoilState(1);
         Climate c = new Climate();
         ClientServerPersistenceData data;
         ClientServerPersistenceData copy;
-        PlayerPersistenceData captured;
 
         assertPlayer(p, DirtyShoeCodec.decodePlayerData(DirtyShoeCodec.encodePlayerData(p)));
         for (boolean withArmor : new boolean[]{false, true}) {
@@ -485,6 +570,7 @@ class MultiplayerCoreTest {
         assertFalse(captured.inner().isEmpty());
     }
 
+    // 逐项核验协议操作码、可选护甲与消息字段
     @Test
     void everyProtocolMessageRoundTripsWithFieldsAndOptionalArmor() throws Exception {
         UUID id = UUID.randomUUID();
@@ -580,6 +666,7 @@ class MultiplayerCoreTest {
         assertTrue(DirtyShoeProtocol.Const.CHANNEL_ID.length() <= 20);
     }
 
+    // 压缩与不可压缩的完整上行包均须满足长度限制
     @Test
     void protocolCompressionAndIncompressibleFullC2SStayBelow32KB() throws Exception {
         SoilLayer all = new SoilLayer();
@@ -603,14 +690,15 @@ class MultiplayerCoreTest {
         assertArrayEquals(data, DirtyShoeCodec.decompress(DirtyShoeCodec.compress(data)));
     }
 
+    // 拒绝截断、膨胀、越界及文件类型错配的输入
     @Test
     void malformedAndOversizePacketsAndWrongFileTypesAreRejected() throws Exception {
         byte[] oversizedC2S = new byte[32768];
         byte[] invalidIndex = new byte[]{0, 1, 1, (byte) 192};
-        ByteArrayOutputStream duplicate = new ByteArrayOutputStream();
-        DataOutputStream out = new DataOutputStream(duplicate);
-        ByteArrayOutputStream bomb = new ByteArrayOutputStream();
         byte[] framedBomb;
+        ByteArrayOutputStream duplicate = new ByteArrayOutputStream();
+        ByteArrayOutputStream bomb = new ByteArrayOutputStream();
+        DataOutputStream out = new DataOutputStream(duplicate);
 
         assertThrows(IOException.class, () -> DirtyShoeProtocol.decode(new byte[0]));
         assertThrows(IOException.class, () -> DirtyShoeProtocol.decode(new byte[]{99, 0}));
@@ -644,6 +732,7 @@ class MultiplayerCoreTest {
         assertThrows(IOException.class, () -> DirtyShoeProtocol.decode(framedBomb));
     }
 
+    // 地址规范化须稳定，原子替换不能残留临时文件
     @Test
     void atomicFilesNormalizeIpv6HashAndReplaceWithoutTempLeaks() throws Exception {
         Path file = temp.resolve("nested/data.dat");
@@ -680,13 +769,14 @@ class MultiplayerCoreTest {
         }
     }
 
+    // 验证跨世界隔离、异步落盘与配置重载
     @Test
     void worldIsolationArmorRestartAsyncAndConfigSaveWork() {
         UUID id = UUID.randomUUID();
         WorldDirtyStorage a = new WorldDirtyStorage(temp.resolve("A"), WorldDirtyStorage::warn);
         WorldDirtyStorage b = new WorldDirtyStorage(temp.resolve("B"), WorldDirtyStorage::warn);
-        Map<String, SoilLayer> armor = new LinkedHashMap<>();
         WorldDirtyStorage restarted;
+        Map<String, SoilLayer> armor = new LinkedHashMap<>();
         DirtyShoeConfig config;
         DirtyShoeConfig reloadedConfig;
 
@@ -712,13 +802,14 @@ class MultiplayerCoreTest {
         assertFalse(reloadedConfig.armorCheck);
     }
 
+    // 损坏或不可写的存档应记录警告并安全降级
     @Test
     void corruptedAndUnwritableStorageIsSafeAndLogged() throws Exception {
         List<String> warnings = new ArrayList<>();
         WorldDirtyStorage storage = new WorldDirtyStorage(temp, (m, e) -> warnings.add(m));
+        WorldDirtyStorage bad;
         UUID id = UUID.randomUUID();
         Path badRoot = temp.resolve("not-directory");
-        WorldDirtyStorage bad;
         ClientLocalStorage client;
         ClientLocalStorage valid;
 
@@ -739,6 +830,7 @@ class MultiplayerCoreTest {
         assertTrue(warnings.size() >= 6);
     }
 
+    // 单边存档按服务器隔离，仅恢复签名匹配的穿戴物
     @Test
     void clientLocalServersAreIsolatedAndOnlyMatchingEquippedSignaturesRestore() {
         UUID id = UUID.randomUUID();
@@ -776,6 +868,7 @@ class MultiplayerCoreTest {
         assertTrue(m.equippedBoots().soil.isEmpty());
     }
 
+    // 背包、光标与打开的容器之间移动不能复制脏污
     @Test
     void pluginInventoryCursorAndOpenContainerMovesPreserveOnePiece() {
         PluginArmorMemory m = memoryWithDirtyBoots();
@@ -795,7 +888,9 @@ class MultiplayerCoreTest {
         assertSame(piece, m.equippedBoots());
     }
 
+    // 关闭或切换容器只使留在其中的装备失效
     @Test
+    @Timeout(10)
     void pluginClosingOrReplacingContainerInvalidatesOnlyArmorLeftInside() {
         PluginArmorMemory m;
 
@@ -806,16 +901,23 @@ class MultiplayerCoreTest {
             else memoryTick(m, false);
             memoryTick(m, true, slot("box", SlotKind.EXTERNAL_CONTAINER, "boots"));
             assertTrue(m.pieceForSlot("box").soil.isEmpty());
+            memoryTick(m, true, slot("cursor", SlotKind.CURSOR, "boots"));
+            memoryTick(m, true, slot("feet", SlotKind.EQUIPPED_FEET, "boots"));
+            memoryTick(m, false, slot("feet", SlotKind.EQUIPPED_FEET, "boots"));
+            assertNotNull(m.equippedBoots());
+            assertTrue(m.equippedBoots().soil.isEmpty());
+            assertNull(m.pieceForSlot("box"));
         }
         m = memoryWithDirtyBoots();
         memoryTick(m, true, slot("box", SlotKind.EXTERNAL_CONTAINER, "boots"));
         m.tick(
             List.of(slot("box", SlotKind.EXTERNAL_CONTAINER, "boots")), true, 2,
-            List.of(), List.of(), 0, 0, 0, (cx, cz) -> LOADED.contains(PluginArmorMemory.chunkKey(cx, cz))
+            List.of(), List.of(), 0, 0, 0, (cx, cz) -> Const.LOADED.contains(PluginArmorMemory.chunkKey(cx, cz))
         );
         assertTrue(m.pieceForSlot("box").soil.isEmpty());
     }
 
+    // 自行丢弃后拾回应保留污渍并容忍实体延迟出现
     @Test
     void pluginOwnDropPickupAndDelayedEntitySpawnPreserve() {
         PluginArmorMemory m;
@@ -825,33 +927,35 @@ class MultiplayerCoreTest {
             m = memoryWithDirtyBoots();
             p = m.equippedBoots();
             if (delayed) memoryTick(m, false);
-            dropTick(m, true, false, 0, LOADED, List.of());
-            dropTick(m, false, true, 0, LOADED, List.of());
+            dropTick(m, true, false, 0, Const.LOADED, List.of());
+            dropTick(m, false, true, 0, Const.LOADED, List.of());
             assertSame(p, m.equippedBoots());
             assertFalse(p.soil.isEmpty());
         }
     }
 
+    // 他人拾取、区块卸载、离开范围或超时均应终止追踪
     @Test
     void pluginOtherPlayerPickupUnloadedChunkRangeAndExpiryInvalidateImmediately() {
         PluginArmorMemory m;
 
         for (int path = 0; path < 5; path++) {
             m = memoryWithDirtyBoots();
-            dropTick(m, true, false, 0, LOADED, List.of());
-            if (path == 0) dropTick(m, false, true, 0, LOADED, List.of(new PluginArmorMemory.OtherPlayerPos(1, 0, 0)));
+            dropTick(m, true, false, 0, Const.LOADED, List.of());
+            if (path == 0) dropTick(m, false, true, 0, Const.LOADED, List.of(new PluginArmorMemory.OtherPlayerPos(1, 0, 0)));
             if (path == 1) dropTick(m, false, true, 0, Set.of(), List.of());
-            if (path == 2) dropTick(m, false, true, 100, LOADED, List.of());
-            if (path == 3) dropTick(m, false, true, 10, LOADED, List.of());
+            if (path == 2) dropTick(m, false, true, 100, Const.LOADED, List.of());
+            if (path == 3) dropTick(m, false, true, 10, Const.LOADED, List.of());
             if (path == 4) {
-                for (int i = 0; i < 6000; i++) dropTick(m, true, false, 0, LOADED, List.of());
-                dropTick(m, false, true, 0, LOADED, List.of());
+                for (int i = 0; i < 6000; i++) dropTick(m, true, false, 0, Const.LOADED, List.of());
+                dropTick(m, false, true, 0, Const.LOADED, List.of());
             }
             assertNotNull(m.equippedBoots());
             assertTrue(m.equippedBoots().soil.isEmpty(), "invalidation path " + path);
         }
     }
 
+    // 跨维度仅保留穿戴物，清空背包及掉落追踪历史
     @Test
     void pluginDimensionChangeKeepsEquippedButClearsAllInventoryContainerDropAndHistory() {
         PluginArmorMemory m = memoryWithDirtyBoots();
@@ -881,18 +985,19 @@ class MultiplayerCoreTest {
         assertFalse(m.equippedBoots().soil.isEmpty());
         assertFalse(m.equippedLeggings().soil.isEmpty());
         m = memoryWithDirtyBoots();
-        dropTick(m, true, false, 0, LOADED, List.of());
+        dropTick(m, true, false, 0, Const.LOADED, List.of());
         m.onDimensionChanged();
-        dropTick(m, false, true, 0, LOADED, List.of());
+        dropTick(m, false, true, 0, Const.LOADED, List.of());
         assertTrue(m.equippedBoots().soil.isEmpty());
         m = memoryWithDirtyBoots();
         memoryTick(m, false);
         m.onDimensionChanged();
-        dropTick(m, true, false, 0, LOADED, List.of());
-        dropTick(m, false, true, 0, LOADED, List.of());
+        dropTick(m, true, false, 0, Const.LOADED, List.of());
+        dropTick(m, false, true, 0, Const.LOADED, List.of());
         assertTrue(m.equippedBoots().soil.isEmpty());
     }
 
+    // 相同签名不能复制污渍，导出快照不得共享可变图层
     @Test
     void pluginIdenticalSignaturesNeverDuplicateSoilAndExportIsDetached() {
         PluginArmorMemory m = memoryWithDirtyBoots();
@@ -910,19 +1015,21 @@ class MultiplayerCoreTest {
         assertNull(exported[1]);
     }
 
+    // 附近相同掉落物不得抢占背包中移动的护甲
     @Test
     void pluginNearbyIdenticalWorldDropCannotStealSoilDuringInventoryMove() {
         PluginArmorMemory m = memoryWithDirtyBoots();
         PluginArmorMemory.Piece original = m.equippedBoots();
 
         m.tick(List.of(slot("feet", SlotKind.EQUIPPED_FEET, "boots")), false, 0, List.of(drop()),
-            List.of(), 0, 0, 0, (cx, cz) -> LOADED.contains(PluginArmorMemory.chunkKey(cx, cz)));
+            List.of(), 0, 0, 0, (cx, cz) -> Const.LOADED.contains(PluginArmorMemory.chunkKey(cx, cz)));
         m.tick(List.of(slot("inv", SlotKind.PLAYER_INVENTORY, "boots")), false, 0, List.of(drop()),
-            List.of(), 0, 0, 0, (cx, cz) -> LOADED.contains(PluginArmorMemory.chunkKey(cx, cz)));
+            List.of(), 0, 0, 0, (cx, cz) -> Const.LOADED.contains(PluginArmorMemory.chunkKey(cx, cz)));
         assertSame(original, m.pieceForSlot("inv"));
         assertFalse(m.pieceForSlot("inv").soil.isEmpty());
     }
 
+    // 拾取包晚于实体移除时仍须保守匹配
     @Test
     void pluginPickupInventoryPacketMayArriveAfterEntityRemovalButRemainsConservative() {
         PluginArmorMemory m;
@@ -931,24 +1038,25 @@ class MultiplayerCoreTest {
         for (boolean otherAppears : new boolean[]{false, true}) {
             m = memoryWithDirtyBoots();
             original = m.equippedBoots();
-            dropTick(m, true, false, 0, LOADED, List.of());
-            dropTick(m, false, false, 0, LOADED, List.of());
-            dropTick(m, false, true, 0, LOADED,
+            dropTick(m, true, false, 0, Const.LOADED, List.of());
+            dropTick(m, false, false, 0, Const.LOADED, List.of());
+            dropTick(m, false, true, 0, Const.LOADED,
                 otherAppears ? List.of(new PluginArmorMemory.OtherPlayerPos(1, 0, 0)) : List.of());
             if (otherAppears) assertTrue(m.equippedBoots().soil.isEmpty());
             else assertSame(original, m.equippedBoots());
         }
     }
 
+    // 限制压缩边界、稀疏映射大小与编码预算
     @Test
     void compressionBoundaryAndSparseMapHeapAndEncoderLimitsAreBounded() throws Exception {
         byte[] raw = new byte[DirtyShoeCodec.Const.MAX_DECOMPRESSED_BYTES];
+        byte[] unsupportedVersion;
+        byte[] truncated;
         ByteArrayOutputStream bytes = new ByteArrayOutputStream();
         DataOutputStream out = new DataOutputStream(bytes);
         Map<String, SoilLayer> armor = new HashMap<>();
         SoilLayer soil = full(1);
-        byte[] unsupportedVersion;
-        byte[] truncated;
 
         new Random(42).nextBytes(raw);
         assertArrayEquals(raw, DirtyShoeCodec.decompress(DirtyShoeCodec.compress(raw)));
@@ -971,6 +1079,7 @@ class MultiplayerCoreTest {
         assertThrows(IOException.class, () -> DirtyShoeCodec.decompress(Arrays.copyOf(truncated, truncated.length - 8)));
     }
 
+    // 握手超时只断开未安装模组的真实玩家
     @Test
     void serverMissingModTimesOutAtExactly100TicksAndFakePlayersAreNeverKicked() {
         FakeBridge b = new FakeBridge();
@@ -998,6 +1107,7 @@ class MultiplayerCoreTest {
         assertFalse(b.disconnected.containsKey(becomesFake));
     }
 
+    // 拒绝协议不匹配、未认证及方向错误的消息
     @Test
     void serverRejectsProtocolMismatchAndUnauthenticatedOrWrongDirectionMessages() throws Exception {
         FakeBridge b = new FakeBridge();
@@ -1022,6 +1132,86 @@ class MultiplayerCoreTest {
         assertTrue(c.isAuthenticated(good));
     }
 
+    // 使用 1.0 和 1.0.1 实际编码的相同帧，验证旧端与 1.0.2 同服同步
+    @Test
+    void legacyFramesAndCurrentClientShareOneServer() throws Exception {
+        byte[] hello = HexFormat.of().parseHex(Const.LEGACY_HELLO);
+        FakeBridge bridge = new FakeBridge();
+        UUID legacy = bridge.add();
+        UUID current = bridge.add();
+        DirtyShoeServerCore core = core(bridge);
+        RemoteVisual visual;
+
+        assertArrayEquals(hello, DirtyShoeProtocol.encode(new ClientHello(DirtyShoeProtocol.Const.PROTOCOL_VERSION)));
+        handshake(core, current);
+        core.onPlayerJoin(legacy);
+        core.onPayload(legacy, hello);
+        assertTrue(core.isAuthenticated(legacy));
+        assertNotNull(bridge.last(legacy, RestoreSelf.class));
+        bridge.equipped.put(legacy, new String[]{"boot", null});
+        core.onPayload(legacy, HexFormat.of().parseHex(Const.LEGACY_SYNC));
+        core.tick();
+        visual = bridge.last(current, RemoteVisual.class);
+        assertEquals(legacy, visual.playerUuid());
+        assertEquals("boot", visual.bootsId());
+        assertTrue(visual.innerVisual().dirty(7));
+        assertTrue(visual.bootsVisual().dirty(13));
+        upload(core, current, player(), null, null, null, null);
+        core.tick();
+        assertEquals(current, bridge.last(legacy, RemoteVisual.class).playerUuid());
+        assertFalse(bridge.last(legacy, RemoteVisual.class).innerVisual().isEmpty());
+        assertTrue(bridge.disconnected.isEmpty());
+    }
+
+    // 已采样的远端皮肤与装备仍须刷新污渍版本，重复包不能触发额外重绘
+    @Test
+    void sampledRemoteLayersAdvanceOnlyOnVisualChanges() {
+        long skinVersion;
+        long armorVersion;
+        SoilLayer source = dirty();
+        RemoteVisual visual = new RemoteVisual(UUID.randomUUID(), true, source, new SoilLayer(), "boot", source, null, null);
+        RemotePlayerState remote = new RemotePlayerState(visual);
+
+        remote.soil.inner.sampled = remote.soil.boots.sampled = true;
+        remote.soil.inner.original[1] = 0;
+        skinVersion = remote.soil.inner.version;
+        armorVersion = remote.soil.boots.version;
+        source.hit(0, 0xabcdef, false);
+        source.hit(1, 0xabcdef, false);
+        remote.update(visual);
+        remote.update(visual);
+        assertEquals(skinVersion + 1, remote.soil.inner.version);
+        assertEquals(armorVersion + 1, remote.soil.boots.version);
+        assertFalse(remote.soil.inner.exists(1));
+        assertTrue(remote.soil.boots.dirty(1));
+        source.clear();
+        remote.update(visual);
+        assertEquals(skinVersion + 2, remote.soil.inner.version);
+        assertEquals(armorVersion + 2, remote.soil.boots.version);
+        assertTrue(remote.soil.inner.isEmpty());
+        assertTrue(remote.soil.boots.isEmpty());
+    }
+
+    // 远端换件时旧装备透明遮罩和污渍不能传给新标识，脱下后清除引用
+    @Test
+    void remoteEquipmentIdentityResetsSampledMask() {
+        UUID id = UUID.randomUUID();
+        SoilLayer clean = new SoilLayer();
+        RemotePlayerState remote = new RemotePlayerState(new RemoteVisual(id, true, clean, clean, "old", dirty(), null, null));
+
+        remote.soil.boots.sampled = true;
+        remote.soil.boots.original[0] = 0;
+        remote.update(new RemoteVisual(id, true, clean, clean, "new", clean, null, null));
+        assertEquals("new", remote.bootsId);
+        assertFalse(remote.soil.boots.sampled);
+        assertEquals(SoilLayer.Const.DEFAULT_ORIGINAL_ARGB, remote.soil.boots.original[0]);
+        assertTrue(remote.soil.boots.isEmpty());
+        remote.update(new RemoteVisual(id, true, clean, clean, null, null, null, null));
+        assertNull(remote.bootsId);
+        assertNull(remote.soil.boots);
+    }
+
+    // 握手恢复穿戴数据并双向同步附近玩家的外观
     @Test
     void serverHandshakeRestoresPlayerEquippedArmorAndBothDirectionsOfNearbyVisuals() throws Exception {
         FakeBridge b = new FakeBridge();
@@ -1060,14 +1250,15 @@ class MultiplayerCoreTest {
         assertTrue(c.playerData(n).inner().isEmpty());
     }
 
+    // 首包不能抢先清空继承的护甲，视觉在帧末发送
     @Test
     void serverArmorInheritanceProtectsAgainstEmptyUploadBeforeHydrationTickAndAfterRestart() throws Exception {
         FakeBridge b = new FakeBridge();
         DirtyShoeServerCore c = core(b);
+        DirtyShoeServerCore restarted;
         UUID a = b.add();
         UUID n = b.add();
         RemoteVisual inherited;
-        DirtyShoeServerCore restarted;
 
         handshake(c, a);
         handshake(c, n);
@@ -1082,6 +1273,8 @@ class MultiplayerCoreTest {
         assertLayer(full(8), c.armorData("shared"), false);
         assertNotNull(b.last(n, ArmorData.class));
         assertLayer(full(8), b.last(n, ArmorData.class).soil(), false);
+        assertNull(b.last(a, RemoteVisual.class));
+        c.tick();
         inherited = b.last(a, RemoteVisual.class);
         assertEquals(n, inherited.playerUuid());
         assertLayer(full(8), inherited.bootsVisual(), true);
@@ -1096,6 +1289,7 @@ class MultiplayerCoreTest {
         assertTrue(new WorldDirtyStorage(temp, WorldDirtyStorage::warn).loadArmor().isEmpty());
     }
 
+    // 切换穿戴物无需等待客户端上传即可恢复并广播
     @Test
     void serverTickHydratesBothNewlyEquippedArmorIdsAndBroadcastsWithoutClientUpload() throws Exception {
         FakeBridge b = new FakeBridge();
@@ -1128,6 +1322,7 @@ class MultiplayerCoreTest {
         assertLayer(full(4), c.armorData("l"), false);
     }
 
+    // 死亡期间拒绝迟到同步，仅由真实重生事件恢复可见性
     @Test
     void serverVisualTrackingDistanceDimensionDeathAndLogoutClearCaches() throws Exception {
         FakeBridge b = new FakeBridge();
@@ -1163,7 +1358,7 @@ class MultiplayerCoreTest {
         assertTrue(c.playerData(n).inner().isEmpty());
         assertTrue(c.playerData(n).outer().isEmpty());
         assertEquals(new Climate().snapshot(), c.playerData(n).climate());
-        assertFalse(c.playerData(n).armorCheck());
+        assertTrue(c.playerData(n).armorCheck());
         assertEquals(0, c.playerData(n).contacts());
         assertEquals(0, c.playerData(n).dustBudget());
         assertEquals(0, c.playerData(n).stain0());
@@ -1172,7 +1367,13 @@ class MultiplayerCoreTest {
         b.clear();
         c.tick();
         assertNull(b.last(a, RemoteVisual.class));
-        upload(c, n, PlayerPersistenceData.empty(), "persist", dirty(), null, null);
+        upload(c, n, player(), "persist", new SoilLayer(), null, null);
+        c.onFinalPlayerSync(n, DirtyShoeProtocol.encode(new SyncSelf(player(), "persist", new SoilLayer(), null, null)));
+        c.tick();
+        assertTrue(c.playerData(n).inner().isEmpty());
+        assertFalse(c.armorData("persist").isEmpty());
+        assertNull(b.last(a, RemoteVisual.class));
+        c.onPlayerRespawn(n);
         assertNotNull(b.last(a, RemoteVisual.class));
         b.clear();
         b.online.remove(n);
@@ -1182,16 +1383,17 @@ class MultiplayerCoreTest {
         assertFalse(new WorldDirtyStorage(temp, WorldDirtyStorage::warn).loadArmor().get("persist").isEmpty());
     }
 
+    // 多人管理操作须授权，单人模式保留管理能力
     @Test
     void serverMultiplayerDeniesAdminAndArmorCheckWithoutPermissionButHonorsNodesAndSingleplayer() throws Exception {
         FakeBridge b = new FakeBridge();
         DirtyShoeServerCore c = core(b);
         UUID normal = b.add();
         UUID op = b.add();
+        UUID single;
         CommandAction command;
         CommandResult result;
         Map<DirtyPermission, Boolean> nodeMap;
-        UUID single;
 
         b.ops.add(op);
         handshake(c, normal);
@@ -1211,7 +1413,7 @@ class MultiplayerCoreTest {
         c.saveAll();
         assertFalse(new WorldDirtyStorage(temp, WorldDirtyStorage::warn).loadPlayer(op).armorCheck());
 
-        // Reject invalid command arguments even from OP.
+        // 管理员也必须通过指令参数校验
         c.onMessage(op, new CommandAction(Action.SET_COVERAGE, 2.5, 0, false));
         assertFalse(b.last(op, CommandResult.class).success());
         assertEquals(DirtyShoeServerCore.Const.INVALID_ARGUMENTS, b.last(op, CommandResult.class).message());
@@ -1249,17 +1451,21 @@ class MultiplayerCoreTest {
         assertFalse(b.last(normal, CommandResult.class).success());
     }
 
+    // 验证外部权限桥及左腿护甲纹理镜像
     @Test
     void permissionBridgeResolvesBukkitAndArmorUMirrorsLeftLeg() {
         Map<String, Boolean> bukkitPerms = new HashMap<>();
         Object mockPlayer = new Object() {
+            // 提供反射查询的模拟外部玩家
             @SuppressWarnings("unused")
             public Object getBukkitEntity() {
                 return new Object() {
+                    // 辨别权限节点是否显式设置
                     public boolean isPermissionSet(String n) {
                         return bukkitPerms.containsKey(n);
                     }
 
+                    // 读取模拟外部权限的授权值
                     public boolean hasPermission(String n) {
                         return Boolean.TRUE.equals(bukkitPerms.get(n));
                     }
@@ -1283,13 +1489,14 @@ class MultiplayerCoreTest {
         }
     }
 
+    // 按服务端授权后的状态验证自动保存、退出保存与强制保存
     @Test
     void serverAutosavesAt600TicksAndLogoutAndForceSavePersist() throws Exception {
         FakeBridge b = new FakeBridge();
         DirtyShoeServerCore c = core(b);
+        DirtyShoeServerCore restarted;
         UUID id = b.add();
         WorldDirtyStorage storage = new WorldDirtyStorage(temp, WorldDirtyStorage::warn);
-        DirtyShoeServerCore restarted;
 
         handshake(c, id);
         b.equipped.put(id, new String[]{"b", "l"});
@@ -1298,7 +1505,7 @@ class MultiplayerCoreTest {
         for (int i = 0; i < 599; i++) c.tick();
         assertFalse(Files.exists(storage.playerPath(id)));
         c.tick();
-        assertPlayer(player(), storage.loadPlayer(id));
+        assertPlayer(acceptedPlayer(), storage.loadPlayer(id));
         assertEquals(2, storage.loadArmor().size());
         upload(c, id, PlayerPersistenceData.empty(), "b", dirty(), "l", full(6));
         c.onPlayerLogout(id);
@@ -1308,9 +1515,10 @@ class MultiplayerCoreTest {
         assertTrue(b.last(id, RestoreSelf.class).playerData().inner().isEmpty());
         upload(restarted, id, player(), "b", dirty(), "l", full(6));
         restarted.saveAll();
-        assertPlayer(player(), storage.loadPlayer(id));
+        assertPlayer(acceptedPlayer(), storage.loadPlayer(id));
     }
 
+    // 恢复包投递失败时禁止空层覆盖并重试视觉发送
     @Test
     void serverFailedHydrationSendCannotEnableEmptyOverwriteAndVisualSendsAreRetried() throws Exception {
         FakeBridge b = new FakeBridge();
@@ -1351,6 +1559,7 @@ class MultiplayerCoreTest {
         assertNotNull(b.last(a, RemoteClear.class));
     }
 
+    // 验证写入失败后的重试以及缺失位置时的视觉清理
     @Test
     void serverFailedSaveIsRetriedAndAbsentPlayersOrPositionsAreSafe() throws Exception {
         FakeBridge b = new FakeBridge();
@@ -1368,7 +1577,7 @@ class MultiplayerCoreTest {
         Files.delete(blocked);
         Files.createDirectory(blocked);
         c.saveDirty();
-        assertPlayer(player(), new WorldDirtyStorage(blocked, WorldDirtyStorage::warn).loadPlayer(id));
+        assertPlayer(acceptedPlayer(), new WorldDirtyStorage(blocked, WorldDirtyStorage::warn).loadPlayer(id));
         other = b.add();
         handshake(c, id);
         handshake(c, other);
@@ -1381,5 +1590,162 @@ class MultiplayerCoreTest {
         c.onPlayerJoin(null);
         c.onPlayerDeath(UUID.randomUUID());
         c.onDimensionChanged(UUID.randomUUID());
+    }
+
+    // 验证装备跨玩家洗净、旧包重试和权威空层确认后的重新沾染
+    @Test
+    @Timeout(10)
+    void transferredArmorRequiresCurrentEchoBeforeWriteback() throws Exception {
+        FakeBridge bridge = new FakeBridge();
+        UUID first = bridge.add();
+        UUID second = bridge.add();
+        DirtyShoeServerCore core = core(bridge);
+        PlayerPersistenceData data = PlayerPersistenceData.empty();
+        SoilLayer clean = new SoilLayer();
+
+        handshake(core, first);
+        handshake(core, second);
+        bridge.equipped.put(first, new String[]{"shared", null});
+        upload(core, first, data, "shared", dirty(), null, null);
+        bridge.equipped.put(first, new String[2]);
+        bridge.equipped.put(second, new String[]{"shared", null});
+        core.tick();
+        upload(core, second, data, "shared", bridge.last(second, ArmorData.class).soil(), null, null);
+        upload(core, second, data, "shared", clean, null, null);
+        assertNull(core.armorData("shared"));
+        bridge.equipped.put(second, new String[2]);
+        bridge.equipped.put(first, new String[]{"shared", null});
+        core.tick();
+        assertTrue(bridge.last(first, ArmorData.class).soil().isEmpty());
+        upload(core, first, data, "shared", dirty(), null, null);
+        assertNull(core.armorData("shared"));
+        upload(core, first, data, "shared", clean, null, null);
+        upload(core, first, data, "shared", dirty(), null, null);
+        assertNotNull(core.armorData("shared"));
+    }
+
+    // 手动时长和护甲开关只接受已鉴权指令，气候变动不重复广播视觉
+    @Test
+    void serverOwnsEffectsAndCoalescesVisuals() throws Exception {
+        FakeBridge bridge = new FakeBridge();
+        UUID owner = bridge.add();
+        UUID viewer = bridge.add();
+        DirtyShoeServerCore core = core(bridge);
+
+        handshake(core, owner);
+        handshake(core, viewer);
+        bridge.clear();
+        upload(core, owner, player(), null, null, null, null);
+        upload(core, owner, player(), null, null, null, null);
+        assertPlayer(acceptedPlayer(), core.playerData(owner));
+        assertNull(bridge.last(viewer, RemoteVisual.class));
+        core.tick();
+        assertEquals(1, bridge.count(viewer, RemoteVisual.class));
+        bridge.ops.add(owner);
+        core.onMessage(owner, new CommandAction(Action.EFFECT_WET, 1, 2, false));
+        bridge.ops.remove(owner);
+        core.tick();
+        upload(core, owner, player(), null, null, null, null);
+        assertEquals(0.95, core.playerData(owner).climate().wetManualRemaining(), 1e-9);
+        for (int i = 0; i < 19; i++) core.tick();
+        assertEquals(0, core.playerData(owner).climate().wetManualLevel());
+        assertEquals(1, bridge.count(viewer, RemoteVisual.class));
+    }
+
+    // 旧字典迁移后空分片必须屏蔽旧记录，损坏文件不能被自动保存覆盖
+    @Test
+    void legacyArmorMigratesAndDamagedFilesStayIntact() throws Exception {
+        byte[] bad = {1, 2, 3};
+        UUID id = UUID.randomUUID();
+        WorldDirtyStorage storage = new WorldDirtyStorage(temp, (message, error) -> {});
+        Path shard;
+
+        AtomicFiles.writeAtomic(storage.armorPath(), DirtyShoeCodec.encodeArmorStore(Map.of("shared", dirty())));
+        assertTrue(storage.loadArmor().containsKey("shared"));
+        storage.markArmorDirty("shared", null);
+        assertTrue(storage.saveDirtyArmor());
+        assertTrue(storage.loadArmor().isEmpty());
+        try (var files = Files.list(temp.resolve("dirtyshoe/armor"))) {
+            shard = files.findFirst().orElseThrow();
+        }
+        Files.write(shard, bad);
+        storage.loadArmor();
+        storage.markArmorDirty("shared", dirty());
+        assertFalse(storage.saveDirtyArmor());
+        assertArrayEquals(bad, Files.readAllBytes(shard));
+        AtomicFiles.writeAtomic(storage.playerPath(id), bad);
+        storage.loadPlayer(id);
+        assertFalse(storage.savePlayer(id, PlayerPersistenceData.empty()));
+        assertArrayEquals(bad, Files.readAllBytes(storage.playerPath(id)));
+    }
+
+    // 非法相位、负计数、上行方向错误以及压缩流尾部垃圾均须拒绝
+    @Test
+    @Timeout(10)
+    void invalidScalarsAndCompressedTailsAreRejected() throws Exception {
+        byte[] valid = DirtyShoeCodec.encodePlayerData(player());
+        Climate.Snapshot invalid = new Climate.Snapshot(0, 0, 0, 0, Double.MAX_VALUE, 1,
+            false, false, false, false, 0, 0, 0, 0, 0, 0, 0, 0);
+        Climate climate = new Climate();
+        PlayerPersistenceData bad = new PlayerPersistenceData(new SoilLayer(), new SoilLayer(), invalid, true, 0, 0, 0, 0);
+        PlayerPersistenceData negative = new PlayerPersistenceData(new SoilLayer(), new SoilLayer(), climate.snapshot(), true, -1, 0, 0, 0);
+
+        climate.restore(invalid);
+        assertTrue(climate.snapshot().valid());
+        assertThrows(IOException.class, () -> PlayerPersistenceData.copyAndValidate(bad));
+        assertThrows(IOException.class, () -> DirtyShoeCodec.encodePlayerData(negative));
+        assertThrows(IOException.class, () -> DirtyShoeCodec.decodePlayerData(Arrays.copyOf(valid, valid.length + 1)));
+        assertThrows(IOException.class, () -> DirtyShoeCodec.decodePlayerData(Arrays.copyOf(valid, valid.length + 4096)));
+        assertThrows(IOException.class, () -> DirtyShoeProtocol.decodeClient(DirtyShoeProtocol.encode(new RemoteClear(UUID.randomUUID()))));
+    }
+
+    // 旧客户端回传前已改变污渍时，以有序握手确认下发而不采纳冲突包
+    @Test
+    void legacyClientAcknowledgesHydrationWithHandshake() throws Exception {
+        FakeBridge bridge = new FakeBridge();
+        UUID owner = bridge.add();
+        WorldDirtyStorage storage = new WorldDirtyStorage(temp, WorldDirtyStorage::warn);
+        DirtyShoeServerCore core;
+        PlayerPersistenceData data = PlayerPersistenceData.empty();
+
+        assertTrue(storage.saveArmor(Map.of("legacy", dirty())));
+        core = core(bridge);
+        handshake(core, owner);
+        bridge.clear();
+        bridge.equipped.put(owner, new String[]{"legacy", null});
+        core.tick();
+        upload(core, owner, data, "legacy", new SoilLayer(), null, null);
+        assertNotNull(bridge.last(owner, ServerHello.class));
+        assertNotNull(core.armorData("legacy"));
+        core.onMessage(owner, new ClientHello(DirtyShoeProtocol.Const.PROTOCOL_VERSION));
+        upload(core, owner, data, "legacy", new SoilLayer(), null, null);
+        assertNull(core.armorData("legacy"));
+    }
+
+    // 总量超过旧文件上限仍应完整保存，并且只改写发生变化的分片
+    @Test
+    void shardedStorageExceedsSingleFileLimit() throws Exception {
+        long unchanged;
+        WorldDirtyStorage storage = new WorldDirtyStorage(temp, WorldDirtyStorage::warn);
+        SoilLayer layer = full(8);
+        Map<String, SoilLayer> armor = new LinkedHashMap<>();
+        List<Path> files;
+        Path stable;
+
+        for (int i = 0; i < 500; i++) armor.put("armor-" + i, layer);
+        assertThrows(IOException.class, () -> DirtyShoeCodec.encodeArmorStore(armor));
+        assertTrue(storage.saveArmor(armor));
+        assertEquals(armor.keySet(), storage.loadArmor().keySet());
+        try (var stream = Files.list(temp.resolve("dirtyshoe/armor"))) {
+            files = stream.toList();
+        }
+        assertTrue(files.size() > 1);
+        stable = files.get(0);
+        if (DirtyShoeCodec.decodeArmorStore(Files.readAllBytes(stable)).containsKey("armor-0")) stable = files.get(1);
+        unchanged = Files.getLastModifiedTime(stable).toMillis();
+        storage.markArmorDirty("armor-0", null);
+        assertTrue(storage.saveDirtyArmor());
+        assertEquals(unchanged, Files.getLastModifiedTime(stable).toMillis());
+        assertFalse(storage.loadArmor().containsKey("armor-0"));
     }
 }

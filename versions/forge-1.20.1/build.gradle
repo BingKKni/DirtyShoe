@@ -13,6 +13,9 @@ sourceSets {
     main {
         java.srcDirs = [
             rootProject.file('common/src/main/java'),
+            rootProject.file('versions/mc-server-common/src/main/java'),
+            rootProject.file('versions/mc-server-common/src/brigadier/java'),
+            rootProject.file('versions/mc-client-common/src/main/java'),
             rootProject.file('versions/mc-abgr-common/src/main/java'),
             file('src/main/java')
         ]
@@ -23,10 +26,17 @@ sourceSets {
     }
 }
 
+apply from: rootProject.file('gradle/dirtyshoe-tests.gradle')
+
 legacyForge {
     version = '1.20.1-47.3.0'
 
     runs {
+        server {
+            server()
+            programArguments.add('nogui')
+        }
+
         client {
             client()
             programArguments.addAll('--username', 'DirtyShoeTest')
@@ -66,7 +76,7 @@ processResources {
     filesMatching('META-INF/mods.toml') { expand props }
 }
 
-// LegacyForge keeps the named input in devlibs; only reobfJar publishes to libs.
+// 开发映射产物留在开发目录，发布目录仅放重映射后的模组
 tasks.named('jar', Jar) {
     archiveFileName = "DirtyShoe-1.20.1-${project.version}-Forge-dev.jar"
     destinationDirectory = layout.buildDirectory.dir('devlibs')

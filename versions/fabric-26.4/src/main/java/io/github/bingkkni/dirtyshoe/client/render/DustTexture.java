@@ -46,6 +46,11 @@ public final class DustTexture implements AutoCloseable {
         return SKINS.get(id);
     }
 
+    // 检测同一纹理对象替换底图时的来源变化
+    static Object identity(Skin source) {
+        return source;
+    }
+
     // 从下载快照还原独立画布，静态贴图直接读取资源包
     static NativeImage read(Identifier id, Skin skin) {
         NativeImage image;

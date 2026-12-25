@@ -29,12 +29,14 @@ import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.level.Level;
 import net.minecraft.world.level.storage.LevelResource;
 import net.minecraftforge.common.util.FakePlayer;
+import net.minecraftforge.event.RegisterCommandsEvent;
 import net.minecraftforge.event.TickEvent;
 import net.minecraftforge.event.entity.living.LivingDeathEvent;
 import net.minecraftforge.event.entity.player.PlayerEvent;
 import net.minecraftforge.event.level.LevelEvent;
 import net.minecraftforge.event.server.ServerStartingEvent;
 import net.minecraftforge.event.server.ServerStoppingEvent;
+import net.minecraftforge.eventbus.api.EventPriority;
 import net.minecraftforge.eventbus.api.IEventBus;
 import net.minecraftforge.server.permission.PermissionAPI;
 import net.minecraftforge.server.permission.events.PermissionGatherEvent;
@@ -53,9 +55,9 @@ public final class DirtyShoeServer implements DirtyShoeServerCore.ServerBridge {
         private Const() {}
     }
 
-    private static final Logger LOG = LoggerFactory.getLogger("DirtyShoe/Server");
-    private static final Map<MinecraftServer, DirtyShoeServer> INSTANCES = new IdentityHashMap<>();
-    private static final EnumMap<DirtyPermission, PermissionNode<Boolean>> PERMISSION_NODES = createPermissionNodes();
+    private static final Logger LOG = LoggerFactory.getLogger("DirtyShoe/Server"); // 服务端日志
+    private static final Map<MinecraftServer, DirtyShoeServer> INSTANCES = new IdentityHashMap<>(); // 各运行中服务端的适配器
+    private static final EnumMap<DirtyPermission, PermissionNode<Boolean>> PERMISSION_NODES = createPermissionNodes(); // 权限节点查表
 
     private final MinecraftServer server;
     public final DirtyShoeServerCore core;
@@ -93,52 +95,69 @@ public final class DirtyShoeServer implements DirtyShoeServerCore.ServerBridge {
         bus.addListener((PermissionGatherEvent.Nodes event) -> {
             for (PermissionNode<Boolean> node : PERMISSION_NODES.values()) event.addNodes(node);
         });
+        bus.addListener((RegisterCommandsEvent event) ->
+            DirtyShoeServerCommands.register(event.getDispatcher(), event.getCommandSelection()));
         bus.addListener((ServerStartingEvent event) -> start(event.getServer()));
         bus.addListener((ServerStoppingEvent event) -> stop(event.getServer()));
         bus.addListener((LevelEvent.Save event) -> {
+            DirtyShoeServer adapter;
+
             if (event.getLevel() instanceof ServerLevel level && level.dimension() == Level.OVERWORLD) {
-                DirtyShoeServer adapter = get(level.getServer());
+                adapter = get(level.getServer());
                 if (adapter != null) adapter.core.saveDirty();
             }
         });
         bus.addListener((PlayerEvent.PlayerLoggedInEvent event) -> {
+            DirtyShoeServer adapter;
+
             if (event.getEntity() instanceof ServerPlayer player) {
-                DirtyShoeServer adapter = get(player.level().getServer());
+                adapter = get(player.level().getServer());
                 if (adapter != null) adapter.join(player);
             }
         });
         bus.addListener((PlayerEvent.PlayerLoggedOutEvent event) -> {
+            DirtyShoeServer adapter;
+
             if (event.getEntity() instanceof ServerPlayer player && !(player instanceof FakePlayer)) {
-                DirtyShoeServer adapter = get(player.level().getServer());
+                adapter = get(player.level().getServer());
                 if (adapter != null) adapter.leave(player);
             }
         });
         bus.addListener((PlayerEvent.PlayerRespawnEvent event) -> {
+            DirtyShoeServer adapter;
+
             // 仅处理死亡重生，跳过通关末地传送门返回
             if (!event.isEndConquered() && event.getEntity() instanceof ServerPlayer player) {
-                DirtyShoeServer adapter = get(player.level().getServer());
+                adapter = get(player.level().getServer());
                 if (adapter != null) adapter.respawn(player);
             }
         });
         bus.addListener((PlayerEvent.PlayerChangedDimensionEvent event) -> {
+            DirtyShoeServer adapter;
+
             if (event.getEntity() instanceof ServerPlayer player) {
-                DirtyShoeServer adapter = get(player.level().getServer());
+                adapter = get(player.level().getServer());
                 if (adapter != null && adapter.isRealPlayer(player.getUUID())) {
                     adapter.core.onDimensionChanged(player.getUUID());
                 }
             }
         });
-        bus.addListener((LivingDeathEvent event) -> {
+        bus.addListener(EventPriority.LOWEST, (LivingDeathEvent event) -> {
+            DirtyShoeServer adapter;
+
+            if (event.isCanceled()) return;
             if (event.getEntity() instanceof ServerPlayer player) {
-                DirtyShoeServer adapter = get(player.level().getServer());
+                adapter = get(player.level().getServer());
                 if (adapter != null && adapter.isRealPlayer(player.getUUID())) {
                     adapter.core.onPlayerDeath(player.getUUID());
                 }
             }
         });
         bus.addListener((TickEvent.ServerTickEvent event) -> {
+            DirtyShoeServer adapter;
+
             if (event.phase == TickEvent.Phase.END) {
-                DirtyShoeServer adapter = get(event.getServer());
+                adapter = get(event.getServer());
                 if (adapter != null) adapter.tick();
             }
         });
@@ -360,17 +379,13 @@ public final class DirtyShoeServer implements DirtyShoeServerCore.ServerBridge {
     // 检查能否通过 Forge SimpleChannel 向指定玩家发包
     @Override
     public boolean canSend(UUID uuid) {
-        ServerPlayer p = player(uuid);
-
-        return isRealPlayer(uuid) && DirtyShoeNetwork.available(p.connection.connection);
+        return isRealPlayer(uuid) && DirtyShoeNetwork.available(player(uuid).connection.connection);
     }
 
     // 以指定提示文案断开玩家连接
     @Override
     public void disconnectPlayer(UUID uuid, String reason) {
-        ServerPlayer p = player(uuid);
-
-        if (isRealPlayer(uuid)) p.connection.disconnect(Component.literal(reason));
+        if (isRealPlayer(uuid)) player(uuid).connection.disconnect(Component.literal(reason));
     }
 
     // 发送编码后的协议字节给玩家；通道不可用时抛出异常避免核心误标护甲已水合

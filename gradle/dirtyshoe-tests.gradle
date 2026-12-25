@@ -1,0 +1,29 @@
+// 所有目标在各自的游戏类路径和工具链下运行同一套核心测试
+sourceSets.test.java.srcDir rootProject.file('common/src/test/java')
+sourceSets.test.java.srcDir rootProject.file('versions/mc-server-common/src/test/java')
+sourceSets.test.java.srcDir rootProject.file('versions/mc-client-common/src/test/java')
+if (project.name.startsWith('fabric-')) {
+    sourceSets.test.java.srcDir rootProject.file('versions/fabric-26-common/src/test/java')
+} else {
+    // 模组开发插件只向主源码集添加原版游戏类路径
+    sourceSets.test.compileClasspath += sourceSets.main.compileClasspath
+    sourceSets.test.runtimeClasspath += sourceSets.main.runtimeClasspath
+}
+
+// 像素读写接口和延迟提交模型按共享渲染源码目录选择
+if (sourceSets.main.java.srcDirs.contains(rootProject.file('versions/mc-abgr-common/src/main/java'))) {
+    sourceSets.test.java.srcDir rootProject.file('versions/mc-abgr-common/src/test/java')
+} else {
+    sourceSets.test.java.srcDir rootProject.file('versions/mc-client-common/src/modernTest/java')
+}
+
+dependencies {
+    testImplementation 'org.junit.jupiter:junit-jupiter:5.13.4'
+    testRuntimeOnly 'org.junit.platform:junit-platform-launcher:1.13.4'
+}
+
+test {
+    useJUnitPlatform()
+    // 原生库解压缓存放在构建目录，不向源码树写入平台二进制文件
+    workingDir = layout.buildDirectory.get().asFile
+}

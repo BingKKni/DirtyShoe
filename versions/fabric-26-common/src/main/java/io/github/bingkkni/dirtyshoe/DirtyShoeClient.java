@@ -19,7 +19,7 @@ import org.slf4j.LoggerFactory;
 
 // Fabric 26.x 客户端入口与会话生命周期管理器，跨代理服 PLAY 重配置保持状态连续
 public final class DirtyShoeClient implements ClientModInitializer {
-    public static final Logger LOG = LoggerFactory.getLogger("DirtyShoe");
+    public static final Logger LOG = LoggerFactory.getLogger("DirtyShoe"); // 客户端日志
     private static DirtyShoeEngine engine;
     private static GroundRules rules;
     private static Connection sessionConnection;
@@ -90,7 +90,11 @@ public final class DirtyShoeClient implements ClientModInitializer {
         rules = GroundRules.load();
         ClientCommandRegistrationCallback.EVENT.register((dispatcher, registry) -> dispatcher.register(DirtyCommands.buildCommandTree()));
         ClientPlayNetworking.registerGlobalReceiver(DirtyShoePayload.TYPE, (payload, context) -> {
-            Connection connection = context.client().getConnection().getConnection();
+            var handler = context.client().getConnection();
+            Connection connection;
+
+            if (handler == null) return;
+            connection = handler.getConnection();
             if (sessionConnection != connection) {
                 reset("new payload connection");
                 sessionConnection = connection;

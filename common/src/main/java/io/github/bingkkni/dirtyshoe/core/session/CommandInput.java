@@ -1,5 +1,6 @@
 package io.github.bingkkni.dirtyshoe.core.session;
 
+import io.github.bingkkni.dirtyshoe.core.physics.Climate;
 import io.github.bingkkni.dirtyshoe.core.protocol.DirtyShoeProtocol;
 import java.util.List;
 import java.util.OptionalDouble;
@@ -11,9 +12,9 @@ public final class CommandInput {
         public static final double MIN_PERCENT = 0.0; // 允许输入的最小百分比
         public static final double MAX_PERCENT = 100.0; // 允许输入的最大百分比
         public static final int MIN_LEVEL = 0; // 允许设置的最低效果等级
-        public static final int MAX_LEVEL = 255; // 允许设置的最高效果等级
+        public static final int MAX_LEVEL = Climate.Const.MAX_LEVEL; // 允许设置的最高效果等级
         public static final long MIN_DURATION_SECONDS = 1L; // 非永久效果允许的最短持续秒数
-        public static final double PERMANENT_DURATION = -1.0; // 永久效果内部时长标记
+        public static final double PERMANENT_DURATION = Climate.Const.PERMANENT; // 永久效果内部时长标记
         public static final String INFINITY_LITERAL = "infinity"; // 表示永久时长的指令关键字
         public static final List<String> PERCENT_SUGGESTIONS = List.of("0%", "25%", "50%", "75%", "100%"); // 百分比补全候选
         public static final List<Integer> LEVEL_SUGGESTIONS = List.of(0, 1, 2, 3, 4, 5, 255); // 等级补全候选
@@ -52,7 +53,8 @@ public final class CommandInput {
         if (Const.INFINITY_LITERAL.equals(input)) return OptionalDouble.of(Const.PERMANENT_DURATION);
         try {
             seconds = Long.parseLong(input);
-            return seconds >= Const.MIN_DURATION_SECONDS ? OptionalDouble.of(seconds) : OptionalDouble.empty();
+            return seconds >= Const.MIN_DURATION_SECONDS && seconds <= Climate.Const.MAX_DURATION
+                ? OptionalDouble.of(seconds) : OptionalDouble.empty();
         } catch (NumberFormatException ex) {
             return OptionalDouble.empty();
         }
@@ -60,13 +62,13 @@ public final class CommandInput {
 
     // 校验网络收到的指令参数合法性，杜绝伪造包传入越界比例或非法等级
     public static boolean isValidAction(byte actionType, double doubleValue, int intValue) {
+        if (!Double.isFinite(doubleValue)) return false;
         return switch (actionType) {
             case DirtyShoeProtocol.Action.SET_COVERAGE, DirtyShoeProtocol.Action.SET_CONCENTRATION ->
-                Double.isFinite(doubleValue) && doubleValue >= 0.0 && doubleValue <= 1.0;
+                doubleValue >= 0.0 && doubleValue <= 1.0;
             case DirtyShoeProtocol.Action.EFFECT_WET, DirtyShoeProtocol.Action.EFFECT_DRY ->
                 intValue >= Const.MIN_LEVEL && intValue <= Const.MAX_LEVEL
-                    && Double.isFinite(doubleValue)
-                    && (intValue == 0 || doubleValue == Const.PERMANENT_DURATION || doubleValue > 0.0);
+                    && (intValue == 0 && doubleValue == 0.0 || Climate.Manual.validDuration(doubleValue));
             case DirtyShoeProtocol.Action.ARMOR_CHECK, DirtyShoeProtocol.Action.HELP, DirtyShoeProtocol.Action.CURRENT ->
                 true;
             default -> false;

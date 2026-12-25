@@ -25,16 +25,20 @@ final class DustTexture implements AutoCloseable {
             ? access.dirtyshoe$getLoadedTexture(id) : null;
     }
 
+    // 检测同一纹理对象替换底图时的来源变化
+    static Object identity(AbstractTexture source) {
+        return source instanceof DynamicTexture dynamic ? dynamic.getPixels() : source;
+    }
+
     // 从动态画布、可重载纹理或资源包中取得独立的原生图像
     static NativeImage read(Identifier id, AbstractTexture source) {
-        var resources = Minecraft.getInstance().getResourceManager();
         NativeImage copy;
 
         if (source instanceof DynamicTexture dynamic) {
             copy = copyImage(dynamic.getPixels());
             if (copy != null) return copy;
         } else if (source instanceof ReloadableTexture reloadable) {
-            try (var contents = reloadable.loadContents(resources)) {
+            try (var contents = reloadable.loadContents(Minecraft.getInstance().getResourceManager())) {
                 copy = copyImage(contents.image());
                 if (copy != null) return copy;
             } catch (Exception ignored) {}

@@ -4,19 +4,14 @@ import com.google.gson.JsonElement;
 import com.google.gson.JsonPrimitive;
 import com.mojang.serialization.JsonOps;
 import io.github.bingkkni.dirtyshoe.GameAccess;
-import io.github.bingkkni.dirtyshoe.core.physics.SoilLayer;
 import io.github.bingkkni.dirtyshoe.core.session.PluginArmorMemory;
 import io.github.bingkkni.dirtyshoe.core.storage.AtomicFiles;
 import java.lang.ref.WeakReference;
 import java.util.ArrayList;
 import java.util.Collections;
-import java.util.HashMap;
-import java.util.HashSet;
-import java.util.IdentityHashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
-import java.util.Set;
 import java.util.StringJoiner;
 import java.util.WeakHashMap;
 import net.minecraft.client.Minecraft;
@@ -27,13 +22,12 @@ import net.minecraft.core.component.DataComponents;
 import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.nbt.CompoundTag;
 import net.minecraft.world.entity.EquipmentSlot;
-import net.minecraft.world.entity.item.ItemEntity;
 import net.minecraft.world.item.Item;
 import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.item.component.CustomData;
 
 // 1.21 客户端护甲追踪器：服务端同步模式按权威 ID 绑定，插件服单边模式交由 PluginArmorMemory 按规范签名追踪
-public final class EquipmentTracker {
+public final class EquipmentTracker extends EquipmentCache {
     // 护甲 ID 键名、签名缓存上限与装备槽位常量
     public static final class Const {
         public static final String ARMOR_ID_KEY = "dirtyshoe_id"; // 服务端写入物品自定义数据的唯一 ID 键名
@@ -43,13 +37,10 @@ public final class EquipmentTracker {
         private Const() {}
     }
 
-    // 单件护甲标识及其独立脏污层绑定对
-    public record Piece(String id, SoilLayer soil) {}
-
     // 用于 LRU 缓存查找的物品与组件补丁复合键
     private record SigKey(Item item, DataComponentPatch patch) {}
 
-    private static final Map<CustomData, String> SERVER_ID_CACHE = Collections.synchronizedMap(new WeakHashMap<>());
+    private static final Map<CustomData, String> SERVER_ID_CACHE = Collections.synchronizedMap(new WeakHashMap<>()); // 按组件弱引用缓存护甲标识
     private static WeakReference<HolderLookup.Provider> signatureRegistries = new WeakReference<>(null);
     private static final Map<SigKey, String> SIGNATURE_CACHE = new LinkedHashMap<>(128, 0.75f, true) {
         // 超出缓存上限时自动淘汰最久未访问条目
@@ -57,67 +48,16 @@ public final class EquipmentTracker {
         protected boolean removeEldestEntry(Map.Entry<SigKey, String> eldest) {
             return size() > Const.SIGNATURE_CACHE_LIMIT;
         }
-    };
-
-    public final PluginArmorMemory pluginMemory = new PluginArmorMemory();
-    private final Map<String, Piece> pieces = new HashMap<>();
-    public final Set<String> hydratedIds = new HashSet<>();
-    private final Set<String> locallyModified = new HashSet<>();
-    private final IdentityHashMap<ItemStack, Piece> equipped = new IdentityHashMap<>();
-    private boolean synced;
-
-    // 切换至服务端同步模式并清空单边模式残留状态，避免两个标识域混用
-    public void serverMode() {
-        if (!synced) {
-            clear();
-            synced = true;
-        }
-    }
-
-    // 清空全部护甲追踪、水合标记与当前穿戴绑定
-    public void clear() {
-        pluginMemory.clearAll();
-        pieces.clear();
-        hydratedIds.clear();
-        locallyModified.clear();
-        equipped.clear();
-    }
-
-    // 接收服务端下发的护甲权威脏污数据并标记该护甲已完成水合
-    public void hydrate(String id, SoilLayer soil) {
-        if (id == null) return;
-        pieces.computeIfAbsent(id, k -> new Piece(k, new SoilLayer())).soil().copyFrom(soil);
-        hydratedIds.add(id);
-    }
-
-    // 标记当前穿戴中的护甲已被本地指令主动修改，允许上报清空后的空白层
-    public void markEquippedModified() {
-        for (Piece piece : equipped.values()) locallyModified.add(piece.id());
-    }
-
-    // 决定某件护甲是否应随 SyncSelf 上传：未水合的干净件暂不上传防覆盖服务端，曾脏过或已水合的件洗净后仍需上传空层
-    public SoilLayer upload(Piece piece) {
-        if (piece == null) return null;
-        if (!piece.soil().isEmpty()) {
-            // 一旦在本地变脏并准备上传，记入本地修改集合，确保后续洗回干净时能把空状态同步回服务端
-            locallyModified.add(piece.id());
-            return piece.soil();
-        }
-        return hydratedIds.contains(piece.id()) || locallyModified.contains(piece.id()) ? piece.soil() : null;
-    }
+    }; // 按访问顺序缓存物品签名
 
     // 每客户端 tick 刷新当前穿戴护甲绑定；单边模式下同步扫描背包、外部容器、光标与周围掉落物
     public void tick(Minecraft mc) {
-        double radius;
-        double maxDistSqr;
         boolean external;
         String id;
-        String signature;
         ItemStack stack;
         ItemStack boots;
         ItemStack legs;
         List<PluginArmorMemory.SlotEntry> entries;
-        List<PluginArmorMemory.WorldDropSnapshot> drops;
         List<PluginArmorMemory.OtherPlayerPos> others;
 
         if (mc.player == null || mc.level == null) return;
@@ -126,8 +66,9 @@ public final class EquipmentTracker {
             for (EquipmentSlot slot : Const.ARMOR_SLOTS) {
                 stack = mc.player.getItemBySlot(slot);
                 id = eligible(stack) ? serverId(stack) : "";
-                if (!id.isEmpty()) equipped.put(stack, pieces.computeIfAbsent(id, k -> new Piece(k, new SoilLayer())));
+                if (!id.isEmpty()) equipped.put(stack, piece(id));
             }
+            trim();
             return;
         }
         entries = new ArrayList<>();
@@ -155,26 +96,12 @@ public final class EquipmentTracker {
             }
         }
         add(entries, "cursor", PluginArmorMemory.SlotKind.CURSOR, mc.player.containerMenu.getCarried());
-        radius = pluginMemory.dropSearchRadius();
-        // 预计算搜索半径平方用于快速筛除包围盒角落的远距实体
-        maxDistSqr = radius * radius;
-        drops = new ArrayList<>();
-        for (ItemEntity drop : mc.level.getEntitiesOfClass(ItemEntity.class, mc.player.getBoundingBox().inflate(radius))) {
-            if (drop.distanceToSqr(mc.player) > maxDistSqr) continue;
-            signature = canonicalSignature(drop.getItem());
-            if (signature == null) continue;
-            // 右移换算掉落物所在区块坐标用于判断区块加载状态
-            drops.add(new PluginArmorMemory.WorldDropSnapshot(
-                drop.getId(), signature, drop.getX(), drop.getY(), drop.getZ(),
-                drop.blockPosition().getX() >> 4, drop.blockPosition().getZ() >> 4
-            ));
-        }
         others = new ArrayList<>();
         for (var p : mc.level.players()) {
             if (p != mc.player) others.add(new PluginArmorMemory.OtherPlayerPos(p.getX(), p.getY(), p.getZ()));
         }
         pluginMemory.tick(
-            entries, external, mc.player.containerMenu.containerId, drops, others,
+            entries, external, mc.player.containerMenu.containerId, drops(mc, entries), others,
             mc.player.getX(), mc.player.getY(), mc.player.getZ(), mc.level.getChunkSource()::hasChunk
         );
         bind(boots, pluginMemory.equippedBoots(), "feet");

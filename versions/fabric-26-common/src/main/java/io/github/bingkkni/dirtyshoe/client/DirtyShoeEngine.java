@@ -2,7 +2,6 @@ package io.github.bingkkni.dirtyshoe.client;
 
 import io.github.bingkkni.dirtyshoe.client.render.DirtyTextures;
 import io.github.bingkkni.dirtyshoe.core.physics.Climate;
-import io.github.bingkkni.dirtyshoe.core.physics.LegPixel;
 import io.github.bingkkni.dirtyshoe.core.physics.RemotePlayerState;
 import io.github.bingkkni.dirtyshoe.core.physics.SoilState;
 import java.util.HashMap;
@@ -17,15 +16,6 @@ import net.minecraft.world.phys.Vec3;
 
 // Fabric 26.x 客户端主物理驱动引擎，按游戏 tick 串联装备追踪、位移结算、流体/积雪清洗与贴图刷新
 public final class DirtyShoeEngine implements AutoCloseable {
-    // 当前流体清洗会话介质类型状态码
-    public static final class WashKind {
-        public static final int NONE = 0; // 未处于流体清洗状态
-        public static final int WATER = 1; // 清澈水体清洗
-        public static final int LAVA = 2; // 岩浆高温灼清
-
-        private WashKind() {}
-    }
-
     // 单 tick 步长、位移判定阈值与环境倍率常量
     public static final class Const {
         public static final double TICK_SECONDS = 0.05; // 单个游戏 tick 对应的模拟秒数
@@ -48,16 +38,12 @@ public final class DirtyShoeEngine implements AutoCloseable {
     public final DirtyShoeSession session = new DirtyShoeSession(this);
     public final GroundRules rules;
     private final BlockPos.MutableBlockPos rainPos = new BlockPos.MutableBlockPos();
-    private final boolean[] cleanWaterScratch = new boolean[LegPixel.Const.COUNT];
+    private final ContactPhysics contacts = new ContactPhysics(soil, climate);
     private Vec3 previous;
     private Object previousDimension;
     private boolean jumping;
     private boolean jumpDry;
     private double jumpDistance;
-    private SoilState.WashSession wash;
-    private SoilState.WashSession snowWash;
-    private SoilState.WashSession powderSnowWash;
-    private int washKind = WashKind.NONE;
     private int tick;
     public double ground = 1.0;
     public double dimension = 1.0;
@@ -65,7 +51,7 @@ public final class DirtyShoeEngine implements AutoCloseable {
     public double currentMultiplier = 1.0;
     public boolean inWater;
     public boolean inLava;
-    public FluidContact contact = FluidContact.EMPTY;
+    public FluidContact contact = ContactPhysics.Const.EMPTY;
     public volatile boolean refreshTextures;
 
     // 构造客户端模拟引擎并同步配置中的护甲沾灰开关
@@ -92,10 +78,7 @@ public final class DirtyShoeEngine implements AutoCloseable {
 
     // 清空水/岩浆、积雪与细雪的全部清洗会话
     private void resetWashSessions() {
-        wash = null;
-        washKind = WashKind.NONE;
-        snowWash = null;
-        powderSnowWash = null;
+        contacts.resetWashSessions();
     }
 
     // 玩家起跳时记录本次滞空起点并判断是否处于干燥环境
@@ -111,12 +94,9 @@ public final class DirtyShoeEngine implements AutoCloseable {
         double distance;
         double snowWet;
         double multiplier;
-        double modifier;
-        double walked;
         boolean moving;
         boolean exposed;
         boolean canMove;
-        boolean anyClean;
         var player = mc.player;
         Vec3 now;
         Vec3 delta;
@@ -146,6 +126,7 @@ public final class DirtyShoeEngine implements AutoCloseable {
         delta = previous == null ? Vec3.ZERO : now.subtract(previous);
         previous = now;
         if (delta.lengthSqr() > Const.TELEPORT_DIST_SQ) {
+            resetWashSessions();
             delta = Vec3.ZERO;
             jumping = false;
             jumpDistance = 0.0;
@@ -176,8 +157,9 @@ public final class DirtyShoeEngine implements AutoCloseable {
         currentMultiplier = multiplier;
         if (canMove) {
             if (jumping) {
+                // 将滞空期间水平位移累积到落地结算
                 jumpDistance += horizontal;
-                jumpDry &= !climate.moist(inWater, rain);
+                jumpDry &= !climate.moist(inWater, rain) && !inLava;
                 if (player.onGround()) {
                     // 落地瞬间结算整段滞空水平距离；干燥跳跃额外触发浮尘抖落
                     soil.walk(jumpDistance, multiplier * (jumpDry ? Const.DRY_JUMP_FACTOR : 1.0));
@@ -195,70 +177,10 @@ public final class DirtyShoeEngine implements AutoCloseable {
             jumping = false;
             jumpDistance = 0.0;
         }
-        // 岩浆优先于水体清洗；水体仅允许非浑水像素执行清洗
-        if (contact.hasLava) {
-            beginWash(WashKind.LAVA);
-            wash.observe(soil.layers(), contact.lava);
-            if (!player.isSpectator()) wash.wash(soil.layers(), contact.lava, distance, 0.30);
-        } else if (contact.hasWater) {
-            anyClean = false;
-            for (int i = 0; i < cleanWaterScratch.length; i++) {
-                cleanWaterScratch[i] = contact.water[i] && !contact.dirty[i];
-                anyClean |= cleanWaterScratch[i];
-            }
-            if (anyClean) {
-                beginWash(WashKind.WATER);
-                wash.observe(soil.layers(), cleanWaterScratch);
-                if (!player.isSpectator() && horizontal > Const.MOVE_EPSILON) {
-                    wash.wash(soil.layers(), cleanWaterScratch, player.isSwimming() ? distance : horizontal, player.isSwimming() ? 0.01 : 0.05);
-                }
-            } else {
-                wash = null;
-                washKind = WashKind.NONE;
-            }
-        } else {
-            wash = null;
-            washKind = WashKind.NONE;
-        }
-        if (contact.hasSnow) {
-            if (snowWash == null) snowWash = new SoilState.WashSession(System.nanoTime());
-            snowWash.observe(soil.layers(), contact.snow);
-            if (!player.isSpectator() && distance > Const.MOVE_EPSILON) {
-                snowWash.wash(soil.layers(), contact.snow, distance, 0.02);
-            }
-        } else {
-            snowWash = null;
-        }
-        if (contact.hasPowderSnow) {
-            if (powderSnowWash == null) powderSnowWash = new SoilState.WashSession(System.nanoTime());
-            powderSnowWash.observe(soil.layers(), contact.powderSnow);
-            if (!player.isSpectator() && distance > Const.MOVE_EPSILON) {
-                powderSnowWash.wash(soil.layers(), contact.powderSnow, distance, 0.05);
-            }
-        } else {
-            powderSnowWash = null;
-        }
-        if (contact.hasDirty && !player.isSpectator()) {
-            modifier = climate.stainMultiplier();
-            // 静止浸泡浑水持续以较低覆盖上限缓慢染色
-            soil.stain(contact.dirty, 0.008 * Const.TICK_SECONDS / 0.5 * modifier, 0.5, contact.waterColor);
-            if (canMove && horizontal > Const.MOVE_EPSILON) {
-                // 浑水中走动或游泳时按步距以更高覆盖上限加速浸染
-                walked = player.isSwimming() ? distance : horizontal;
-                soil.stain(contact.dirty, (player.isSwimming() ? 0.006 : 0.004) * walked / 0.5 * modifier, 0.8, contact.waterColor);
-            }
-        }
+        contacts.tick(contact, player.isSpectator(), player.isSwimming(), canMove, horizontal, distance);
         // 隔 tick 节流重建本地动态皮肤贴图以平衡实时性与显存上传开销
         if ((++tick & 1) == 0 || !textures.hasLocalSkin()) textures.rebuildLocalSkin(soil);
         session.afterTick(mc);
-    }
-
-    // 切换或初始化指定流体清洗会话，介质切换时重建会话避免旧基准干扰
-    private void beginWash(int kind) {
-        if (wash == null || kind != washKind) {
-            wash = new SoilState.WashSession(System.nanoTime());
-            washKind = kind;
-        }
     }
 
     // 关闭引擎：先冲刷断线同步，再释放全部显存贴图与远端/护甲缓存

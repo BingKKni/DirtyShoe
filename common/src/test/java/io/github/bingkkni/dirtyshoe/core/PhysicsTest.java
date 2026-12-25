@@ -11,19 +11,24 @@ import io.github.bingkkni.dirtyshoe.core.session.CommandInput;
 import java.util.Arrays;
 import java.util.List;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.Timeout;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+// 验证沾染、清洗、气候与地表规则
 class PhysicsTest {
+    // 汇总图层浓度用于比较清洗效果
     private static double totalDepth(SoilLayer layer) {
         double sum = 0.0;
 
+        // 累加各像素残留的污渍浓度
         for (float depth : layer.depth) sum += depth;
         return sum;
     }
 
+    // 关闭护甲检查时绕过装备并保留其原有污渍
     @Test
     void armorToggleBypassesEquipmentAndRestoresItsExistingSoil() {
         SoilState s = new SoilState(42L);
@@ -56,6 +61,7 @@ class PhysicsTest {
         assertEquals(4, s.layers().size());
     }
 
+    // 天气按共享时钟推进并在边界处限制增量
     @Test
     void weatherUsesFiveTickClockAcrossBoundariesAndCaps() {
         Climate c = new Climate();
@@ -79,6 +85,7 @@ class PhysicsTest {
         assertEquals(0.0, c.wet, 1e-8);
     }
 
+    // 静止时降低天气变化和离水衰减速率
     @Test
     void stationaryRatesAreThirtyPercentIncludingWaterResidue() {
         Climate c = new Climate();
@@ -100,6 +107,7 @@ class PhysicsTest {
         assertEquals(0.012, thunder.wet, 1e-8);
     }
 
+    // 潮湿加成与干燥减免应适配不同地面倍率
     @Test
     void wetGroundFormulaMatchesExamplesAndAllSurfaceTypes() {
         Climate c = new Climate();
@@ -122,14 +130,15 @@ class PhysicsTest {
         assertEquals(0.5, c.ordinaryMultiplier(0.5), 1e-8);
     }
 
+    // 随机清洗分散淡化像素并保留浮尘占比
     @Test
     void randomCleaningFadesScatteredPixelsAndPreservesLooseProportion() {
+        int changed = 0;
+        long version;
+        boolean late = false;
         SoilLayer layer = new SoilLayer();
         boolean[] mask = new boolean[LegPixel.Const.COUNT];
         SoilState.WashSession wash = new SoilState.WashSession(42L);
-        long version;
-        int changed = 0;
-        boolean late = false;
 
         for (int i = 0; i < 100; i++) {
             layer.hit(i, 0, true);
@@ -151,6 +160,7 @@ class PhysicsTest {
         assertTrue(layer.version > version);
     }
 
+    // 按像素选择保护层，短距离移动应累计预算
     @Test
     void layerPriorityIsLocalAndSmallTravelAccumulates() {
         SoilLayer outer = new SoilLayer();
@@ -173,6 +183,7 @@ class PhysicsTest {
         assertEquals(0.3, inner.depth[0], 1e-6);
     }
 
+    // 岩浆只清洗接触范围内的污渍
     @Test
     void lavaWashesTenPixelsInTwoBlocksWithoutTouchingDrySkin() {
         SoilLayer layer = new SoilLayer();
@@ -189,6 +200,7 @@ class PhysicsTest {
         assertEquals(0.0, layer.coverage(i -> wet[i]));
     }
 
+    // 清水按固定基准累计小数预算，不逐步向上取整
     @Test
     void waterUsesFractionalFixedBudgetAndNeverRoundsEveryStepUp() {
         SoilLayer layer = new SoilLayer();
@@ -206,6 +218,7 @@ class PhysicsTest {
         assertEquals(0.0, layer.concentration());
     }
 
+    // 优先洗净外层再扣减被遮挡的内层污渍
     @Test
     void cleaningStartsOutsideAndPreservesCoveredInnerLayerUntilBudgetReachesIt() {
         SoilLayer outer = new SoilLayer();
@@ -220,6 +233,7 @@ class PhysicsTest {
         assertTrue(inner.dirty(0));
     }
 
+    // 降雨和残留湿度取最大值并连续衰减
     @Test
     void rainAndWetnessTakeMaximumAndDecayContinuously() {
         Climate c = new Climate();
@@ -239,6 +253,7 @@ class PhysicsTest {
         assertEquals(0.35, Climate.decay(12.0, 0.75), 1e-8);
     }
 
+    // 显示取整不能改变下界干燥和手动效果的强度比较
     @Test
     void displayRoundingDoesNotQuantizeTheNetherOrManualComparison() {
         Climate c = new Climate();
@@ -258,6 +273,7 @@ class PhysicsTest {
         assertEquals(0.0, c.ordinaryMultiplier(1.0));
     }
 
+    // 被环境遮盖的手动效果独立计时并可重新显现
     @Test
     void hiddenManualEffectKeepsItsOwnCountdownAndReturnsAfterEnvironmentWeakens() {
         Climate c = new Climate();
@@ -275,6 +291,7 @@ class PhysicsTest {
         assertEquals(0.0, c.wet);
     }
 
+    // 岩浆逐步积累防护，入水后加快消退
     @Test
     void lavaBuildsGraduallyAndWaterQuenchesIt() {
         Climate c = new Climate();
@@ -293,6 +310,7 @@ class PhysicsTest {
         assertEquals(0.0, c.dry, 1e-8);
     }
 
+    // 逐次命中增浓递减，护甲达到保护阈值后才向内渗透
     @Test
     void hitsDarkenByThirtyTwentyTwentyThenFiveAndArmorProtectsUntilSeventy() {
         SoilState state = new SoilState(42L);
@@ -312,6 +330,7 @@ class PhysicsTest {
         assertEquals(0.95, state.boots.depth[0], 1e-6);
     }
 
+    // 跳跃不能抖落黏附灰尘与浑水沉积
     @Test
     void jumpingCannotRemoveAdheredDustOrSwampStains() {
         SoilLayer l = new SoilLayer();
@@ -323,6 +342,7 @@ class PhysicsTest {
         assertEquals(0.3, l.depth[1], 1e-6);
     }
 
+    // 浑水局部覆盖受限且不会洗掉更重的污渍
     @Test
     void swampCoverageIsCappedLocallyAndExistingHigherCoverageIsNotWashedAway() {
         SoilState s = new SoilState(1L);
@@ -338,6 +358,7 @@ class PhysicsTest {
         assertEquals(0.8, s.inner.coverage(i -> mask[i]), 1e-8);
     }
 
+    // 指令独立调整覆盖范围与浓度
     @Test
     void commandsKeepCoverageAndConcentrationIndependent() {
         SoilState s = new SoilState(1L);
@@ -352,6 +373,7 @@ class PhysicsTest {
         assertFalse(s.setConcentration(0.3));
     }
 
+    // 干净入水后新沾的灰尘仍应参与清洗
     @Test
     void waterCanWashDustThatArrivesAfterEnteringWithCleanSkin() {
         SoilLayer l = new SoilLayer();
@@ -366,6 +388,7 @@ class PhysicsTest {
         assertFalse(l.dirty(0));
     }
 
+    // 原色影响附着率但不能重分类既有污渍
     @Test
     void sourceColorsControlAdhesionWithoutReclassifyingDirtyPixels() {
         assertEquals(1.08, SoilLayer.colorMultiplier(0xffffffff));
@@ -375,6 +398,7 @@ class PhysicsTest {
         assertEquals(1.0, SoilLayer.colorMultiplier(0xffe8b98c));
     }
 
+    // 积雪按活跃系数衰减，显示按标准步长折算
     @Test
     void snowAndPowderSnowWetnessDecayAlignsWithFiveTickClock() {
         Climate c = new Climate();
@@ -401,29 +425,33 @@ class PhysicsTest {
         assertEquals(0.4925, still.wet, 1e-8);
         still.tick(0.75, false, false, false, 0.0, 1.0, false, 0.0);
         assertEquals(0.47, still.wet, 1e-8);
-        assertTrue(still.remaining(true) > 15.0);
+        assertEquals(4.75, still.remaining(true), 1e-8);
     }
 
+    // 积雪和细雪按各自速率与接触掩码清洗
     @Test
     void snowWashingRespectsContactMaskAndConfiguredRates() {
+        double beforePowder;
+        double lowerBefore;
+        double upperAfter = 0.0;
+        double upperBefore = 0.0;
         SoilLayer layer = new SoilLayer();
         boolean[] lower = new boolean[LegPixel.Const.COUNT];
         boolean[] all = new boolean[LegPixel.Const.COUNT];
-        double upperBefore = 0.0;
-        double upperAfter = 0.0;
-        double lowerBefore;
-        double beforePowder;
 
         for (int i = 0; i < LegPixel.Const.COUNT; i++) {
             layer.hit(i, 0, true);
             lower[i] = LegPixel.ALL.get(i).height() <= 2.0;
         }
         for (int i = 0; i < LegPixel.Const.COUNT; i++) {
+            // 统计未接触积雪的初始污渍
             if (!lower[i]) upperBefore += layer.depth[i];
         }
+        // 从总量扣除未接触区域以求得清洗基准
         lowerBefore = totalDepth(layer) - upperBefore;
         new SoilState.WashSession(7L).wash(List.of(layer), lower, 0.5, 0.02);
         for (int i = 0; i < LegPixel.Const.COUNT; i++) {
+            // 对比未接触区域的清洗后残量
             if (!lower[i]) upperAfter += layer.depth[i];
         }
         assertEquals(upperBefore, upperAfter, 1e-6);
@@ -434,6 +462,7 @@ class PhysicsTest {
         assertEquals(beforePowder * 0.95, totalDepth(layer), 1e-4);
     }
 
+    // 跨版本地面规则应保持匹配优先级
     @Test
     void surfaceRulesCoverAllVersionsAndRespectPrecedence() {
         assertEquals(0.02, SurfaceRules.factorByBlockName("minecraft:tinted_glass"));
@@ -493,17 +522,19 @@ class PhysicsTest {
         assertEquals(1.0, SurfaceRules.factorByBlockName("minecraft:oak_planks"));
     }
 
+    // 清洗阈值附近的脏像素计数须与编码条目一致
     @Test
     void washThresholdKeepsDirtyCountExactAndEncodable() throws Exception {
         SoilLayer layer = new SoilLayer();
+        SoilLayer shaken = new SoilLayer();
         SoilState state = new SoilState(7L);
         SoilState reloaded = new SoilState(8L);
         boolean[] all = new boolean[LegPixel.Const.COUNT];
         SoilState.WashSession wash = new SoilState.WashSession(9L);
-        SoilLayer shaken = new SoilLayer();
         DirtyShoeCodec.PlayerPersistenceData saved;
         DirtyShoeCodec.PlayerPersistenceData decoded;
 
+        // 使用存档量化后的浓度构造清洗边界
         layer.restorePixel(0, 19661 / 65535f, 0, SoilLayer.Const.DEFAULT_TINT_RGB, 1);
         layer.restorePixel(1, 32768 / 65535f, 0, SoilLayer.Const.DEFAULT_TINT_RGB, 2);
         layer.restorePixel(2, 45875 / 65535f, 0, SoilLayer.Const.DEFAULT_TINT_RGB, 3);
@@ -539,6 +570,7 @@ class PhysicsTest {
         assertEquals(0.0f, shaken.loose[5]);
     }
 
+    // 拒绝非法指令参数并核对等级格式
     @Test
     void commandInputRejectsInvalidInputsAndFormatsLevels() {
         assertEquals(0.5, CommandInput.parsePercent("50%").orElseThrow(), 1e-8);
@@ -558,5 +590,161 @@ class PhysicsTest {
         assertEquals("11", CommandInput.formatLevel(11));
         assertTrue(CommandInput.isProgrammerArt(List.of("vanilla", "minecraft:programmer_art")));
         assertFalse(CommandInput.isProgrammerArt(List.of("vanilla")));
+    }
+
+    // 离水后走停交替，草地、玻璃和泥巴只影响沾灰而不能修改剩余时长
+    @Test
+    void wetCountdownIgnoresChangingSurfacesAndNeverJumps() {
+        double remaining = Climate.Const.WATER_DECAY_SECONDS;
+        double previous;
+        boolean moving;
+        Climate climate = new Climate();
+        SoilState soil = new SoilState(7L);
+        List<String> blocks = List.of("minecraft:grass_block", "minecraft:glass", "minecraft:mud");
+
+        climate.tick(0.05, true, false, false, 0, 1, true, 0);
+        climate.tick(0.05, false, false, false, 0, 1, true, 0);
+        assertEquals(remaining, climate.remaining(true), 1e-9);
+        for (int i = 0; i < 2000; i++) {
+            previous = climate.remaining(true);
+            moving = i % 2 == 0;
+            climate.tick(0.05, false, false, false, 0, 1, moving, 0);
+            // 相同位置的地面倍率只参与行走结算，残留按活动度独立衰减
+            soil.walk(moving ? 0.2 : 0, climate.ordinaryMultiplier(SurfaceRules.factorByBlockName(blocks.get(i % blocks.size()))));
+            remaining = Math.max(0, remaining - (moving ? 0.05 : 0.015));
+            assertTrue(climate.remaining(true) <= previous);
+            assertEquals(remaining, climate.remaining(true), 1e-8);
+        }
+        assertEquals(0, climate.remaining(true));
+        assertFalse(soil.inner.isEmpty());
+    }
+
+    // 手动干燥在加成与减成地面上均按固定时钟倒计时，站定也不减速
+    @Test
+    void manualDryCountdownUsesRealSecondsOnEverySurface() {
+        double ground;
+        boolean moving;
+        Climate climate = new Climate();
+        SoilState soil = new SoilState(9L);
+
+        for (String block : List.of("minecraft:glass", "minecraft:mud")) {
+            ground = SurfaceRules.factorByBlockName(block);
+            climate.dryCommand.set(2, 60);
+            climate.refresh();
+            for (int i = 0; i < 1200; i++) {
+                assertEquals(2, Climate.level(climate.dry));
+                // 用绝对帧号校验剩余时长，不累计浮点误差
+                assertEquals(60 - i * 0.05, climate.remaining(false), 1e-8);
+                assertEquals(ground * 0.5, climate.ordinaryMultiplier(ground), 1e-9);
+                moving = i % 2 == 0;
+                soil.walk(moving ? 0.2 : 0, climate.ordinaryMultiplier(ground));
+                climate.tick(0.05, false, false, false, 0, 1, moving, 0);
+            }
+            assertEquals(0, climate.dryCommand.level);
+            assertEquals(0, climate.remaining(false));
+        }
+    }
+
+    // 下界和末地离浆时即使防护饱和也不能短暂显示有限时长
+    @Test
+    void saturatedLavaCannotHidePermanentDimensionDryness() {
+        Climate climate = new Climate();
+
+        for (double dimension : new double[]{0.35, 0.4}) {
+            climate.clear();
+            climate.tick(2, false, true, false, 0, dimension, true, 0);
+            assertEquals(1, climate.dry);
+            for (int i = 0; i < 200; i++) {
+                climate.tick(0.05, false, false, false, 0, dimension, true, 0);
+                assertEquals(Climate.Const.PERMANENT, climate.remaining(false));
+            }
+            assertEquals(1 - dimension, climate.dry, 1e-9);
+            climate.tick(0.05, false, false, false, 0, 1, true, 0);
+            assertEquals(0, climate.remaining(false));
+        }
+    }
+
+    // 非法时长应忽略，极端有限时长应直接快进并保留时钟余量
+    @Test
+    @Timeout(10)
+    void extremeClimateStepsPreserveClockPhase() {
+        Climate climate = new Climate();
+        Climate.Snapshot initial = climate.snapshot();
+
+        climate.tick(Double.NaN, true, false, false, 1, 1, true, 0);
+        climate.tick(Double.POSITIVE_INFINITY, true, false, false, 1, 1, true, 0);
+        climate.tick(-1, true, false, false, 1, 1, true, 0);
+        assertEquals(initial, climate.snapshot());
+        assertTrue(CommandInput.parseDuration(Long.toString(Long.MAX_VALUE)).isEmpty());
+        climate.tick(0.125, false, false, false, 0, 1, true, 0);
+        climate.tick(Double.MAX_VALUE, false, true, false, 1, 1, true, 1);
+        assertEquals(0.125, climate.snapshot().interval(), 1e-9);
+        assertTrue(climate.snapshot().valid());
+        assertEquals(Climate.Const.THUNDER_CAP, climate.wet);
+        climate.tick(0.25, false, false, false, 0.75, 1, true, 0);
+        assertEquals(Climate.Const.THUNDER_CAP - Climate.Const.RAIN_DECAY, climate.wet, 1e-9);
+        climate.tick(Double.MAX_VALUE, false, false, false, 0, 1, false, 0);
+        assertEquals(0, climate.wet);
+        assertTrue(climate.snapshot().valid());
+    }
+
+    // 旧靴的基准和未走满的步距不能转移到新靴，隐藏裤腿不参与清洗和抖落
+    @Test
+    @Timeout(10)
+    void washResetsOnReplacementAndRespectsVisibility() {
+        float before;
+        boolean[] mask = new boolean[LegPixel.Const.COUNT];
+        SoilState state = new SoilState(7L);
+        SoilState.WashSession wash = new SoilState.WashSession(9L);
+
+        Arrays.fill(mask, true);
+        state.boots = new SoilLayer();
+        for (int i = 0; i < 50; i++) state.boots.hit(i, 0, true);
+        wash.wash(state.layers(), mask, 0.4, 0.5);
+        state.boots = new SoilLayer();
+        state.boots.hit(0, 0, true);
+        before = state.boots.depth[0];
+        wash.wash(state.layers(), mask, 0.1, 0.5);
+        assertEquals(before, state.boots.depth[0]);
+        wash.wash(state.layers(), mask, 0.4, 0.5);
+        // 新靴只扣除自身基准对应的清洗量
+        assertEquals(before / 2.0, state.boots.depth[0], 1e-6);
+        state.boots = null;
+        state.outer.original[0] = SoilLayer.Const.DEFAULT_ORIGINAL_ARGB;
+        state.outer.hit(0, 0, true);
+        state.inner.hit(0, 0, true);
+        before = state.outer.depth[0];
+        state.leftOuter = state.rightOuter = false;
+        state.shake();
+        wash.wash(state.layers(), mask, 1, 1);
+        assertEquals(before, state.outer.depth[0]);
+        assertTrue(state.inner.isEmpty());
+        state.leftOuter = state.rightOuter = true;
+        wash.wash(state.layers(), mask, 1, 1);
+        assertTrue(state.outer.isEmpty());
+    }
+
+    // 透明遮罩和积压预算不应被网络更新或极端物理输入污染
+    @Test
+    @Timeout(10)
+    void sampledMaskAndBoundedBudgets() {
+        boolean[] mask = new boolean[LegPixel.Const.COUNT];
+        SoilState state = new SoilState(9L);
+        SoilLayer source = new SoilLayer();
+
+        source.hit(0, 0, false);
+        source.setDepth(10);
+        assertEquals(1.0f, source.depth[0]);
+        state.outer.sampled = true;
+        state.outer.copyVisualIfChanged(source);
+        assertFalse(state.outer.exists(0));
+        state.walk(Double.MAX_VALUE, 10);
+        state.walk(Double.NaN, 10);
+        Arrays.fill(mask, true);
+        state.stain(mask, Double.MAX_VALUE, 0.5, 0);
+        state.stain(mask, Double.MAX_VALUE, 1, 0);
+        assertTrue(SoilState.validBudget(state.stainBudget(SoilState.Const.CHANNEL_LOW)));
+        assertTrue(SoilState.validBudget(state.dustBudget()));
+        assertTrue(SoilState.validBudget(state.stainBudget(SoilState.Const.CHANNEL_HIGH)));
     }
 }

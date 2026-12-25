@@ -21,6 +21,9 @@ public final class Climate {
         public static final double MOVING_ACTIVITY = 1.0; // 移动状态下的气候变化活跃系数
         public static final double STATIONARY_ACTIVITY = 0.3; // 静止状态下的气候变化活跃系数
         public static final double PERMANENT = -1.0; // 表示持续中或永久效果的剩余时长标记
+        public static final double MAX_DURATION = 31536000.0; // 有限指令时长上限，保证逐帧扣减仍有足够精度
+        private static final double TIME_EPSILON = 1e-9; // 时钟边界容差
+        private static final double DIMENSION_EPSILON = 1e-6; // 维度持续干燥判定容差
         public static final int MAX_LEVEL = 255; // 展示与指令允许的最高效果等级
 
         private Const() {}
@@ -46,24 +49,48 @@ public final class Climate {
         double wetManualRemaining,
         int dryManualLevel,
         double dryManualRemaining
-    ) {}
+    ) {
+        // 检查线上与持久化气候字段的业务范围，不接受异常时钟相位
+        public boolean valid() {
+            return Double.isFinite(waterAge) && waterAge >= 0.0
+                && rainBonus >= 0.0 && rainBonus <= Const.THUNDER_CAP
+                && snowBonus >= 0.0 && snowBonus <= 1.0 && lavaProtection >= 0.0 && lavaProtection <= 1.0
+                && interval >= 0.0 && interval < Const.TICK_INTERVAL
+                && activity > 0.0 && activity <= Const.MOVING_ACTIVITY
+                && automaticWet >= 0.0 && automaticWet <= Const.THUNDER_CAP
+                && automaticDry >= 0.0 && automaticDry <= 1.0
+                && wet >= 0.0 && wet <= Const.MAX_LEVEL * Const.TICK_INTERVAL && dry >= 0.0 && dry <= 1.0
+                && Manual.valid(wetManualLevel, wetManualRemaining) && Manual.valid(dryManualLevel, dryManualRemaining);
+        }
+    }
 
     // 指令手动施加的潮湿或干燥效果状态
     public static final class Manual {
         public int level;
         public double remaining;
 
+        // 指令和快照统一限制非永久时长
+        public static boolean validDuration(double duration) {
+            return duration == Const.PERMANENT || duration > 0.0 && duration <= Const.MAX_DURATION;
+        }
+
+        // 空效果不能携带计时，永久效果只接受协议约定的标记
+        public static boolean valid(int level, double duration) {
+            return level == 0 ? duration == 0.0 : level > 0 && level <= Const.MAX_LEVEL && validDuration(duration);
+        }
+
         // 设置手动效果等级与持续秒数，等级归零时同步清除剩余时长
         public void set(int level, double duration) {
-            this.level = level;
-            this.remaining = level == 0 ? 0.0 : duration;
+            this.level = valid(level, duration) ? level : 0;
+            this.remaining = this.level == 0 ? 0.0 : duration;
         }
 
         // 推进非永久手动效果倒计时并在归零时自动清除
         public void tick(double dt) {
-            if (level != 0 && remaining >= 0.0) {
+            if (level != 0 && remaining >= 0.0 && dt > 0.0 && Double.isFinite(dt)) {
+                // 手动效果按真实时间扣减，不套用环境活跃系数
                 remaining -= dt;
-                if (remaining <= 0.0) {
+                if (remaining <= Const.TIME_EPSILON) {
                     level = 0;
                     remaining = 0.0;
                 }
@@ -77,6 +104,7 @@ public final class Climate {
     private double lavaProtection;
     private double interval;
     private double activity = Const.MOVING_ACTIVITY;
+    private boolean dimensionDry;
     private boolean wasWater;
     private boolean wasLava;
     private boolean wasRain;
@@ -99,44 +127,43 @@ public final class Climate {
         boolean moving,
         double snow
     ) {
+        double steps;
+        double change;
         double cap;
         boolean thunder;
 
-        // 静止态下降低所有环境潮湿/干燥变化与蒸发速率
+        if (!Double.isFinite(seconds) || seconds <= 0.0 || !Double.isFinite(rain)
+                || !(dimension >= 0.0 && dimension <= 1.0) || !(snow >= 0.0 && snow <= 1.0)) return;
         activity = moving ? Const.MOVING_ACTIVITY : Const.STATIONARY_ACTIVITY;
+        dimensionDry = dimension < 1.0 - Const.DIMENSION_EPSILON;
         wetCommand.tick(seconds);
         dryCommand.tick(seconds);
-        // 刚离开水体时重置离水计时，否则按活跃系数推进蒸发时长
-        if (wasWater && !water) waterAge = 0.0;
-        else waterAge += seconds * activity;
-        if (snow > 0.0 && snowBonus < snow) snowBonus = snow;
-        // 跨环境过渡共享同一气候时钟相位，不因环境切换重置步进计时器
-        interval += seconds;
-        while (interval + 1e-9 >= Const.TICK_INTERVAL) {
-            // 扣除一个气候时钟周期并推进各项环境加成与衰减
+        // 刚离水时重置计时，超长时间推进避免溢出
+        waterAge = wasWater && !water ? 0.0 : Math.min(Double.MAX_VALUE, waterAge + seconds * activity);
+        snowBonus = Math.max(snowBonus, snow);
+        // 直接取余保留共享时钟相位，避免极大时长逐步相减失去精度
+        steps = Math.floor(seconds / Const.TICK_INTERVAL);
+        interval += seconds % Const.TICK_INTERVAL;
+        if (interval + Const.TIME_EPSILON >= Const.TICK_INTERVAL) {
+            // 仅对小数余量进位，避免超大步长吞掉旧相位
             interval = Math.max(0.0, interval - Const.TICK_INTERVAL);
-            if (rain > 0.0) {
-                thunder = rain >= 1.0;
-                cap = thunder ? Const.THUNDER_CAP : Const.RAIN_CAP;
-                // 降雨加成向当前天气上限平滑靠拢（雷转小雨时缓慢回落）
-                rainBonus = rainBonus > cap
-                    ? Math.max(cap, rainBonus - Const.RAIN_DECAY * activity)
-                    : Math.min(cap, rainBonus + (thunder ? Const.THUNDER_GAIN : Const.RAIN_GAIN) * activity);
-            } else {
-                // 停雨后降雨潮湿加成按活跃系数逐步衰减
-                rainBonus = Math.max(0.0, rainBonus - Const.RAIN_DECAY * activity);
-            }
-            if (snow > 0.0) {
-                // 从高潮湿雪层进入低潮湿雪层时平滑回落至目标值
-                snowBonus = snowBonus > snow ? Math.max(snow, snowBonus - Const.SNOW_DECAY * activity) : snow;
-            } else {
-                // 离雪后踩雪潮湿加成按活跃系数逐步衰减
-                snowBonus = Math.max(0.0, snowBonus - Const.SNOW_DECAY * activity);
-            }
-            // 岩浆中逐步积累干燥防护，离浆后按是否入水选择不同衰减速度
+            steps++;
+        }
+        if (steps > 0.0) {
+            // 同一环境内各分量单调接近目标，合并所有有效步长后只需钳制一次
+            change = Math.min(Double.MAX_VALUE, steps) * activity;
+            thunder = rain >= 1.0;
+            cap = thunder ? Const.THUNDER_CAP : rain > 0.0 ? Const.RAIN_CAP : 0.0;
+            // 雷暴转小雨时从上方向普通雨量上限回落
+            rainBonus = rainBonus > cap
+                ? Math.max(cap, rainBonus - Const.RAIN_DECAY * change)
+                : Math.min(cap, rainBonus + (thunder ? Const.THUNDER_GAIN : Const.RAIN_GAIN) * change);
+            // 离雪或进入低湿雪层时保留渐退过程
+            snowBonus = Math.max(snow, snowBonus - Const.SNOW_DECAY * change);
+            // 岩浆中累积防护，离开后按介质衰减
             lavaProtection = lava
-                ? Math.min(1.0, lavaProtection + Const.LAVA_GAIN * activity)
-                : Math.max(0.0, lavaProtection - (water ? Const.LAVA_DECAY_WATER : Const.LAVA_DECAY_AIR) * activity);
+                ? Math.min(1.0, lavaProtection + Const.LAVA_GAIN * change)
+                : Math.max(0.0, lavaProtection - (water ? Const.LAVA_DECAY_WATER : Const.LAVA_DECAY_AIR) * change);
         }
         // 取浑水、踩雪、降雨与出水残留四者最大值作为自动潮湿值
         automaticWet = Math.max(
@@ -160,6 +187,7 @@ public final class Climate {
 
     // 计算浑水浸染倍率（仅受手动潮湿与干燥影响，不受自然雨雪驱动）
     public double stainMultiplier() {
+        // 手动湿度强化沉积，干燥按比例抵消
         return (1.0 + wetCommand.level * Const.TICK_INTERVAL) * (1.0 - dry);
     }
 
@@ -190,16 +218,17 @@ public final class Climate {
         double system = wetEffect ? automaticWet : automaticDry;
         Manual manual = wetEffect ? wetCommand : dryCommand;
 
+        // 手动等级不低于环境强度时展示独立倒计时
         if (manual.level > 0 && manual.level * Const.TICK_INTERVAL >= system - 1e-8) return manual.remaining;
         if (wetEffect) {
             if (wasRain || wasSnow || (wasWater && automaticWet >= 0.5)) return Const.PERMANENT;
             // 取离水残留、降雨与积雪三者中最后消散的时长
             return Math.max(
-                Math.max(0.0, Const.WATER_DECAY_SECONDS - waterAge) / activity,
+                Math.max(0.0, Const.WATER_DECAY_SECONDS - waterAge),
                 Math.max(recoveryTime(rainBonus, Const.RAIN_DECAY), recoveryTime(snowBonus, Const.SNOW_DECAY))
             );
         }
-        if (wasLava || automaticDry > lavaProtection + 0.0001) return Const.PERMANENT;
+        if (wasLava || dimensionDry) return Const.PERMANENT;
         return recoveryTime(lavaProtection, wasWater ? Const.LAVA_DECAY_WATER : Const.LAVA_DECAY_AIR);
     }
 
@@ -208,7 +237,7 @@ public final class Climate {
         // 先算剩余衰减步数，再扣除当前时钟周期已经走过的时间
         return value <= 0.0
             ? 0.0
-            : Math.max(0.0, Math.ceil(value / (step * activity) - 1e-9) * Const.TICK_INTERVAL - interval);
+            : Math.max(0.0, Math.ceil(value / step - 1e-9) * Const.TICK_INTERVAL - interval);
     }
 
     // 取环境自动值与手动指令值的较大者，刷新当前生效的潮湿/干燥系数
@@ -229,6 +258,9 @@ public final class Climate {
 
     // 从快照完整恢复所有内部计时器与状态标志
     public void restore(Snapshot s) {
+        if (s == null || !s.valid()) s = new Climate().snapshot();
+        // 旧快照没有维度字段，仅能从超过岩浆防护的部分推断
+        dimensionDry = s.automaticDry() > s.lavaProtection() + Const.DIMENSION_EPSILON;
         waterAge = s.waterAge();
         rainBonus = s.rainBonus();
         snowBonus = s.snowBonus();

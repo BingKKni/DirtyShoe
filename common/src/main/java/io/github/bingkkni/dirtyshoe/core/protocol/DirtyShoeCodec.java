@@ -75,33 +75,14 @@ public final class DirtyShoeCodec {
             return capture(new SoilState(0L), new Climate());
         }
 
-        // 校验全部浮点标量为有限值并深拷贝净化像素数组，防止客户端传入 NaN 或共享可变数组
+        // 校验玩家标量并深拷贝净化像素数组，避免信任外部状态
         public static PlayerPersistenceData copyAndValidate(PlayerPersistenceData p) throws IOException {
-            Climate.Snapshot s;
-
-            if (p == null || p.inner == null || p.outer == null || p.climate == null) {
-                throw new IOException("Null player data");
-            }
-            s = p.climate;
-            requireFinite(s.waterAge());
-            requireFinite(s.rainBonus());
-            requireFinite(s.snowBonus());
-            requireFinite(s.lavaProtection());
-            requireFinite(s.interval());
-            requireFinite(s.activity());
-            requireFinite(s.automaticWet());
-            requireFinite(s.automaticDry());
-            requireFinite(s.wet());
-            requireFinite(s.dry());
-            requireFinite(s.wetManualRemaining());
-            requireFinite(s.dryManualRemaining());
-            requireFinite(p.dustBudget);
-            requireFinite(p.stain0);
-            requireFinite(p.stain1);
+            if (p == null) throw new IOException("Null player data");
+            p.validate();
             return new PlayerPersistenceData(
                 sanitizeLayer(p.inner),
                 sanitizeLayer(p.outer),
-                s,
+                p.climate,
                 p.armorCheck,
                 p.contacts,
                 p.dustBudget,
@@ -110,9 +91,12 @@ public final class DirtyShoeCodec {
             );
         }
 
-        // 校验双精度数值不能为 NaN 或无穷大
-        private static void requireFinite(double value) throws IOException {
-            if (!Double.isFinite(value)) throw new IOException("Non-finite scalar");
+        // 预算只保存未结算的小数部分，防止异常积压随存档传递
+        private void validate() throws IOException {
+            if (inner == null || outer == null || climate == null || !climate.valid() || contacts < 0
+                    || !SoilState.validBudget(dustBudget) || !SoilState.validBudget(stain0) || !SoilState.validBudget(stain1)) {
+                throw new IOException("Invalid player state");
+            }
         }
 
         // 按线协议量化精度重建干净的脏污层，与网络编解码保持一致且脱离调用方引用
@@ -186,8 +170,8 @@ public final class DirtyShoeCodec {
     }
 
     // 线程局部复用压缩与解压器，避免高频编解码反复分配原生 zlib 内存
-    private static final ThreadLocal<Deflater> DEFLATER = ThreadLocal.withInitial(() -> new Deflater(Deflater.BEST_SPEED));
-    private static final ThreadLocal<Inflater> INFLATER = ThreadLocal.withInitial(Inflater::new);
+    private static final ThreadLocal<Deflater> DEFLATER = ThreadLocal.withInitial(() -> new Deflater(Deflater.BEST_SPEED)); // 按线程复用压缩器
+    private static final ThreadLocal<Inflater> INFLATER = ThreadLocal.withInitial(Inflater::new); // 按线程复用解压器
 
     private DirtyShoeCodec() {}
 
@@ -230,23 +214,47 @@ public final class DirtyShoeCodec {
         int read;
         byte[] buffer = new byte[4096];
         ByteArrayOutputStream bytes;
+        ByteArrayInputStream input;
         Inflater inflater;
 
         if (length > Const.MAX_ENCODED_BYTES) throw new IOException("Compressed data exceeds limit");
+        // 按压缩长度预估初始缓冲容量，不按外部输入无限预分配
         bytes = new ByteArrayOutputStream(Math.min(Math.max(64, length * 2), 8192));
         inflater = INFLATER.get();
         inflater.reset();
-        try (var in = new InflaterInputStream(new ByteArrayInputStream(compressed, offset, length), inflater)) {
+        input = new ByteArrayInputStream(compressed, offset, length);
+        try (var in = new InflaterInputStream(input, inflater)) {
             while ((read = in.read(buffer)) != -1) {
                 if (bytes.size() > Const.MAX_DECOMPRESSED_BYTES - read) {
                     throw new IOException("Inflated data exceeds limit");
                 }
                 bytes.write(buffer, 0, read);
             }
+            // 同时检查解压器预读的尾部与底层尚未读入的数据
+            if (!inflater.finished() || inflater.getRemaining() != 0 || input.available() != 0) {
+                throw new IOException("Invalid compressed stream");
+            }
         } finally {
             inflater.reset();
         }
         return bytes.toByteArray();
+    }
+
+    // 按线协议量化精度比较污渍，视觉对比忽略浮尘和命中次数
+    public static boolean sameLayer(SoilLayer a, SoilLayer b, boolean visual) {
+        int scale = visual ? 255 : 65535;
+
+        if (a == b) return true;
+        if (a == null || a.isEmpty()) return b == null || b.isEmpty();
+        if (b == null || a.dirtyCount() != b.dirtyCount()) return false;
+        for (int i = 0; i < LegPixel.Const.COUNT; i++) {
+            if (a.dirty(i) != b.dirty(i)) return false;
+            if (!a.dirty(i)) continue;
+            // 非空像素在线上至少保留最小非零浓度
+            if (a.tint[i] != b.tint[i] || Math.max(1, quantize(a.depth[i], scale)) != Math.max(1, quantize(b.depth[i], scale))) return false;
+            if (!visual && (a.hits(i) != b.hits(i) || quantize(a.loose[i], scale) != quantize(b.loose[i], scale))) return false;
+        }
+        return true;
     }
 
     // 将浮点比例量化为指定量程的整型值
@@ -338,6 +346,7 @@ public final class DirtyShoeCodec {
 
     // 序列化完整气候快照的全部字段
     public static void writeClimate(DataOutput out, Climate.Snapshot s) throws IOException {
+        if (s == null || !s.valid()) throw new IOException("Invalid climate");
         out.writeDouble(s.waterAge());
         out.writeDouble(s.rainBonus());
         out.writeDouble(s.snowBonus());
@@ -358,14 +367,17 @@ public final class DirtyShoeCodec {
         out.writeDouble(s.dryManualRemaining());
     }
 
-    // 反序列化气候快照并确保所有双精度数值有限
+    // 反序列化气候快照并校验物理范围及手动时长
     public static Climate.Snapshot readClimate(DataInput in) throws IOException {
-        return new Climate.Snapshot(
+        Climate.Snapshot snapshot = new Climate.Snapshot(
             readFinite(in), readFinite(in), readFinite(in), readFinite(in), readFinite(in), readFinite(in),
             in.readBoolean(), in.readBoolean(), in.readBoolean(), in.readBoolean(),
             readFinite(in), readFinite(in), readFinite(in), readFinite(in),
             in.readInt(), readFinite(in), in.readInt(), readFinite(in)
         );
+
+        if (!snapshot.valid()) throw new IOException("Invalid climate");
+        return snapshot;
     }
 
     // 读取单个双精度浮点数并拦截 NaN 与无穷大
@@ -378,6 +390,7 @@ public final class DirtyShoeCodec {
 
     // 写入完整玩家持久化数据
     public static void writePlayerData(DataOutput out, PlayerPersistenceData p) throws IOException {
+        p.validate();
         writeLayerFull(out, p.inner());
         writeLayerFull(out, p.outer());
         writeClimate(out, p.climate());
@@ -390,7 +403,7 @@ public final class DirtyShoeCodec {
 
     // 读取完整玩家持久化数据
     public static PlayerPersistenceData readPlayerData(DataInput in) throws IOException {
-        return new PlayerPersistenceData(
+        PlayerPersistenceData data = new PlayerPersistenceData(
             readLayerFull(in),
             readLayerFull(in),
             readClimate(in),
@@ -400,6 +413,9 @@ public final class DirtyShoeCodec {
             readFinite(in),
             readFinite(in)
         );
+
+        data.validate();
+        return data;
     }
 
     // 写入可选的已穿戴护甲快照
@@ -446,6 +462,7 @@ public final class DirtyShoeCodec {
     public static void writeArmorStore(DataOutput out, Map<String, SoilLayer> armor) throws IOException {
         int count = 0;
 
+        // 文件头只统计需要实际写出的非空层
         for (SoilLayer soil : armor.values()) {
             if (soil != null && !soil.isEmpty()) count++;
         }

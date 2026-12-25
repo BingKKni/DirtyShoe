@@ -7,18 +7,13 @@ jar { archiveFileName = "DirtyShoe-26.4-${project.version}-Fabric.jar" }
 
 repositories { mavenCentral() }
 
-// 复用核心与平台适配测试，报告单独输出到当前版本目录
-sourceSets.test.java.srcDirs = [rootProject.file('common/src/test/java'), rootProject.file('versions/fabric-26-common/src/test/java')]
-dependencies {
-    testImplementation 'org.junit.jupiter:junit-jupiter:5.13.4'
-    testRuntimeOnly 'org.junit.platform:junit-platform-launcher:1.13.4'
-}
-test { useJUnitPlatform() }
-
 sourceSets {
     main {
         java.srcDirs = [
             rootProject.file('common/src/main/java'),
+            rootProject.file('versions/mc-server-common/src/main/java'),
+            rootProject.file('versions/mc-client-common/src/main/java'),
+            rootProject.file('versions/mc-client-common/src/modern/java'),
             rootProject.file('versions/fabric-26-common/src/main/java'),
             rootProject.file('versions/fabric-26-common/src/hud/java'),
             file('src/main/java')
@@ -30,6 +25,8 @@ sourceSets {
         ]
     }
 }
+
+apply from: rootProject.file('gradle/dirtyshoe-tests.gradle')
 
 dependencies {
     minecraft 'com.mojang:minecraft:26.4'

@@ -2,6 +2,7 @@ package io.github.bingkkni.dirtyshoe.mixin;
 
 import io.github.bingkkni.dirtyshoe.client.ClientRuntime;
 import io.github.bingkkni.dirtyshoe.client.DirtyShoeEngine;
+import io.github.bingkkni.dirtyshoe.client.render.SkinCache;
 import net.minecraft.client.renderer.entity.player.AvatarRenderer;
 import net.minecraft.client.renderer.entity.state.AvatarRenderState;
 import net.minecraft.resources.Identifier;
@@ -16,8 +17,10 @@ public abstract class AvatarRendererMixin {
     // 在 getTextureLocation 返回前将原皮肤 ID 替换为带污渍的动态贴图 ID
     @Inject(method = "getTextureLocation(Lnet/minecraft/client/renderer/entity/state/AvatarRenderState;)Lnet/minecraft/resources/Identifier;", at = @At("RETURN"), cancellable = true)
     private void dirtyshoe$skin(AvatarRenderState state, CallbackInfoReturnable<Identifier> cir) {
+        Identifier original = cir.getReturnValue();
         DirtyShoeEngine engine = ClientRuntime.engine();
 
-        if (engine != null) cir.setReturnValue(engine.textures.skin(state, cir.getReturnValue()));
+        if (engine == null || original == null) return;
+        SkinCache.replaceIfChanged(cir, engine.textures.skin(state, original));
     }
 }

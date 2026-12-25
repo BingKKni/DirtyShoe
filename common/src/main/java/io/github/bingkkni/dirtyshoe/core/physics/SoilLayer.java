@@ -31,6 +31,13 @@ public final class SoilLayer {
     private final byte[] hits = new byte[LegPixel.Const.COUNT];
     private int dirtyCount;
     public long version;
+    public boolean sampled;
+    SoilState outerOwner;
+
+    // 自然物理只处理贴图存在且未被玩家隐藏的像素
+    boolean visible(int i) {
+        return outerOwner == null ? exists(i) : outerOwner.outerVisible(i);
+    }
 
     // 初始化干净的脏污层并填充默认占位底色与默认灰尘色调
     public SoilLayer() {
@@ -38,7 +45,7 @@ public final class SoilLayer {
         Arrays.fill(tint, Const.DEFAULT_TINT_RGB);
     }
 
-    // 获取指定像素的无符号命中次数，越界返回 0
+    // 获取指定像素的无符号命中次数，越界视为未命中
     public int hits(int i) {
         return i >= 0 && i < hits.length ? Byte.toUnsignedInt(hits[i]) : 0;
     }
@@ -84,6 +91,7 @@ public final class SoilLayer {
         loose[i] = Math.min(depth[i], clamp(l));
         tint[i] = rgb & 0xffffff;
         hits[i] = (byte) Math.max(0, Math.min(Const.MAX_HITS_BYTE, h));
+        // 仅在跨越可见阈值时增减脏像素计数
         nowDirty = dirty(i);
         if (!wasDirty && nowDirty) dirtyCount++;
         else if (wasDirty && !nowDirty) dirtyCount--;
@@ -128,9 +136,11 @@ public final class SoilLayer {
         System.arraycopy(incoming.tint, 0, tint, 0, tint.length);
         Arrays.fill(hits, (byte) 0);
         dirtyCount = incoming.dirtyCount;
-        // 远端贴图可能尚未加载完成，先补齐占位底色保证收到的脏污立即可渲染
-        for (int i = 0; i < depth.length; i++) {
-            if (dirty(i) && !exists(i)) original[i] = Const.DEFAULT_ORIGINAL_ARGB;
+        // 采样后保留透明遮罩，但仍须通知渲染器重新上传污渍
+        if (!sampled) {
+            for (int i = 0; i < depth.length; i++) {
+                if (dirty(i) && !exists(i)) original[i] = Const.DEFAULT_ORIGINAL_ARGB;
+            }
         }
         version++;
         return true;
@@ -140,7 +150,7 @@ public final class SoilLayer {
     public void applyVisualPixel(int i, float d, int rgb) {
         if (i < 0 || i >= depth.length) return;
         restorePixel(i, d, 0.0f, rgb, 0);
-        if (dirty(i) && !exists(i)) original[i] = Const.DEFAULT_ORIGINAL_ARGB;
+        if (!sampled && dirty(i) && !exists(i)) original[i] = Const.DEFAULT_ORIGINAL_ARGB;
     }
 
     // 计算满足掩码条件的有效像素中已沾污的面积比例
@@ -166,10 +176,12 @@ public final class SoilLayer {
         if (dirtyCount == 0) return 0.0;
         for (int i = 0; i < depth.length; i++) {
             if (exists(i) && dirty(i)) {
+                // 仅累计有效且可见的污渍
                 sum += depth[i];
                 n++;
             }
         }
+        // 平均浓度不含空白像素
         return n == 0 ? 0.0 : sum / n;
     }
 
@@ -259,7 +271,7 @@ public final class SoilLayer {
 
         if (dirtyCount == 0) return;
         for (int i = 0; i < depth.length; i++) {
-            if (loose[i] <= 0.0f) continue;
+            if (loose[i] <= 0.0f || !visible(i)) continue;
             wasDirty = dirty(i);
             // 按当前剩余浮尘量的固定比例计算单次抖落损失
             loss = loose[i] * Const.SHAKE_DECAY;
@@ -278,6 +290,7 @@ public final class SoilLayer {
 
     // 将所有已脏像素统一调整到目标浓度（由指令调用）
     public void setDepth(float value) {
+        value = clamp(value);
         for (int i = 0; i < depth.length; i++) {
             if (!dirty(i)) continue;
             // 用否定大于判断可同时拦截 NaN 与低于脏污阈值的数值
@@ -313,6 +326,7 @@ public final class SoilLayer {
         r = Math.round(((a >> 16) & 255) * (1.0f - f) + ((b >> 16) & 255) * f);
         g = Math.round(((a >> 8) & 255) * (1.0f - f) + ((b >> 8) & 255) * f);
         bl = Math.round((a & 255) * (1.0f - f) + (b & 255) * f);
+        // 将插值后的通道打包成 RGB
         return (r << 16) | (g << 8) | bl;
     }
 

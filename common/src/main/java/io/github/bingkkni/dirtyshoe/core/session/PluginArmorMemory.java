@@ -2,13 +2,15 @@ package io.github.bingkkni.dirtyshoe.core.session;
 
 import io.github.bingkkni.dirtyshoe.core.physics.SoilLayer;
 import io.github.bingkkni.dirtyshoe.core.protocol.DirtyShoeCodec;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.HashMap;
 import java.util.IdentityHashMap;
-import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 
 // 插件服或原版服单边模式下的会话级一对一护甲污渍追踪器，保证同名多件护甲绝不复制污渍
 public final class PluginArmorMemory {
@@ -27,8 +29,7 @@ public final class PluginArmorMemory {
     public static final class Const {
         public static final long DROP_EXPIRE_TICKS = 6000L; // 追踪地面掉落物的最长存活 tick 数
         public static final long HISTORY_BRIDGE_TICKS = 2L; // 跨 tick 桥接实体生成或拾取延迟的窗口长度
-        public static final double SEARCH_RADIUS_IDLE = 5.0; // 无已追踪掉落物时的近距离搜索半径
-        public static final double SEARCH_RADIUS_ACTIVE = 96.0; // 存在已追踪掉落物时的远距离追踪半径
+        public static final double SEARCH_RADIUS_IDLE = 5.0; // 新掉落物近距离搜索半径
         public static final double TRACK_RANGE_SQ = 96.0 * 96.0; // 保持掉落物追踪的最大距离平方
         public static final double SPAWN_RANGE_SQ = 4.0 * 4.0; // 绑定新生成掉落物的最大距离平方
         public static final double OWN_PICKUP_RANGE_SQ = 2.5 * 2.5; // 判定本人拾取的最大距离平方
@@ -114,9 +115,19 @@ public final class PluginArmorMemory {
         return !drops.isEmpty();
     }
 
-    // 返回本 tick 扫描地面掉落物的半径（平时小范围扫省性能，有已丢出脏护甲时扩大追踪）
-    public double dropSearchRadius() {
-        return drops.isEmpty() ? Const.SEARCH_RADIUS_IDLE : Const.SEARCH_RADIUS_ACTIVE;
+    // 槽位均未移动且无延迟桥接时，不可能有新的本地装备掉落
+    public boolean needsDropSearch(List<SlotEntry> entries) {
+        Located previous;
+
+        if (!history.isEmpty()) return true;
+        if (slots.isEmpty()) return false;
+        if (entries.size() != slots.size()) return true;
+        for (SlotEntry entry : entries) {
+            previous = slots.get(entry.slotKey());
+            if (previous == null || previous.slotKind() != entry.slotKind()
+                    || !previous.piece().signature.equals(entry.signature())) return true;
+        }
+        return false;
     }
 
     // 每客户端 tick 按保守一对一规则匹配穿戴槽、背包、光标、打开容器与世界掉落物之间的护甲流转
@@ -131,19 +142,20 @@ public final class PluginArmorMemory {
         double selfZ,
         ChunkLoadedPredicate chunkLoaded
     ) {
-        boolean fromPlayer;
         Drop drop;
         Located old;
         Piece piece;
-        Pending pending;
         WorldDropSnapshot now;
         WorldDropSnapshot at;
-        Iterator<Pending> pendingIterator;
-        Iterator<Pending> historyIterator;
+        Set<Piece> used = Collections.newSetFromMap(new IdentityHashMap<>());
+        Set<Piece> fromPlayer = Collections.newSetFromMap(new IdentityHashMap<>());
+        Map<String, ArrayDeque<Piece>> available = new HashMap<>();
+        Map<String, ArrayDeque<Piece>> delayed = new HashMap<>();
         List<Piece> candidates = new ArrayList<>(slots.size() + 2);
         Map<Integer, WorldDropSnapshot> visible;
         Map<Piece, Pending> pickups = new IdentityHashMap<>();
         Map<Integer, Drop> nextDrops = new LinkedHashMap<>();
+        // 按可见槽位数预留重建后的映射空间
         Map<String, Located> nextSlots = new LinkedHashMap<>(entries.size() * 2);
 
         ticks++;
@@ -154,25 +166,23 @@ public final class PluginArmorMemory {
         if (worldDrops.isEmpty()) {
             visible = Collections.emptyMap();
         } else {
+            // 按本轮可见数量建立实体索引
             visible = new LinkedHashMap<>(worldDrops.size() * 2);
             for (WorldDropSnapshot snapshot : worldDrops) visible.put(snapshot.entityId(), snapshot);
         }
-        for (Located located : slots.values()) candidates.add(located.piece());
-        // 清理过期桥接记录，并将仍在窗口内且确认属于本人拾取的掉落物重新放回候选池
-        pendingIterator = history.iterator();
-        while (pendingIterator.hasNext()) {
-            pending = pendingIterator.next();
-            if (pending.until() < ticks) {
-                pendingIterator.remove();
-                continue;
-            }
-            if (pending.pickup() != null) {
-                if (chunkLoaded.isLoaded(pending.pickup().chunkX(), pending.pickup().chunkZ())
-                        && ownPickup(pending.pickup(), selfX, selfY, selfZ, otherPlayers)) {
-                    candidates.add(pending.piece());
-                    pickups.put(pending.piece(), pending);
-                }
-                pendingIterator.remove();
+        for (Located located : slots.values()) {
+            candidates.add(located.piece());
+            if (located.slotKind() != SlotKind.EXTERNAL_CONTAINER) fromPlayer.add(located.piece());
+        }
+        // 历史候选按原顺序分组，拾取记录只允许本轮参与槽位匹配
+        for (Pending pending : history) {
+            if (pending.until() < ticks) continue;
+            if (pending.pickup() == null) {
+                delayed.computeIfAbsent(pending.piece().signature, ignored -> new ArrayDeque<>()).add(pending.piece());
+            } else if (chunkLoaded.isLoaded(pending.pickup().chunkX(), pending.pickup().chunkZ())
+                    && ownPickup(pending.pickup(), selfX, selfY, selfZ, otherPlayers)) {
+                candidates.add(pending.piece());
+                pickups.put(pending.piece(), pending);
             }
         }
         // 更新已追踪掉落物：过期、区块卸载或超距作废；消失且确认近身无人竞争则视为本人拾取
@@ -198,9 +208,13 @@ public final class PluginArmorMemory {
             if (s.signature() == null || (s.slotKind() == SlotKind.EXTERNAL_CONTAINER && !externalContainerOpen)) continue;
             old = slots.get(s.slotKey());
             if (old != null && old.slotKind() == s.slotKind() && old.piece().signature.equals(s.signature())
-                    && candidates.remove(old.piece())) {
+                    && used.add(old.piece())) {
                 nextSlots.put(s.slotKey(), old);
             }
+        }
+        // 同签名队列保持原槽位、历史拾取、新拾取的相对顺序
+        for (Piece candidate : candidates) {
+            if (!used.contains(candidate)) available.computeIfAbsent(candidate.signature, ignored -> new ArrayDeque<>()).add(candidate);
         }
         // 第二优先级：优先匹配背包、装备与容器内部的本地槽位移动，强于附近地面同签名掉落物
         for (SlotEntry s : entries) {
@@ -208,7 +222,7 @@ public final class PluginArmorMemory {
                     || (s.slotKind() == SlotKind.EXTERNAL_CONTAINER && !externalContainerOpen)) {
                 continue;
             }
-            piece = take(candidates, s.signature());
+            piece = take(available, s.signature(), used);
             if (piece != null) nextSlots.put(s.slotKey(), new Located(s.slotKind(), piece));
         }
         // 第三优先级：将剩余候选件绑定到近身新出现的掉落物实体，禁止重绑已失效的旧实体 ID
@@ -218,18 +232,8 @@ public final class PluginArmorMemory {
                     || distanceSq(selfX, selfY, selfZ, s.x(), s.y(), s.z()) > Const.SPAWN_RANGE_SQ) {
                 continue;
             }
-            piece = take(candidates, s.signature());
-            if (piece == null) {
-                historyIterator = history.iterator();
-                while (historyIterator.hasNext()) {
-                    pending = historyIterator.next();
-                    if (pending.piece().signature.equals(s.signature())) {
-                        piece = pending.piece();
-                        historyIterator.remove();
-                        break;
-                    }
-                }
-            }
+            piece = take(available, s.signature(), used);
+            if (piece == null) piece = take(delayed, s.signature(), used);
             if (piece != null) nextDrops.put(s.entityId(), new Drop(piece, ticks, s));
         }
         // 仍未匹配的新槽位分配全新干净实例，杜绝单件污渍复制到多件
@@ -241,16 +245,11 @@ public final class PluginArmorMemory {
             nextSlots.put(s.slotKey(), new Located(s.slotKind(), new Piece(s.signature())));
         }
         // 仅对刚离开玩家身上但实体尚未同步出现的护甲保留短暂桥接窗口，绝不长期缓存历史物品
+        history.removeIf(pending -> pending.until() < ticks || pending.pickup() != null || used.contains(pending.piece()));
         for (Piece candidate : candidates) {
-            fromPlayer = false;
-            for (Located prev : slots.values()) {
-                if (prev.piece() == candidate && prev.slotKind() != SlotKind.EXTERNAL_CONTAINER) {
-                    fromPlayer = true;
-                    break;
-                }
-            }
+            if (used.contains(candidate)) continue;
             if (pickups.containsKey(candidate)) history.add(pickups.get(candidate));
-            else if (fromPlayer) history.add(new Pending(candidate, ticks + Const.HISTORY_BRIDGE_TICKS, null));
+            else if (fromPlayer.contains(candidate)) history.add(new Pending(candidate, ticks + Const.HISTORY_BRIDGE_TICKS, null));
         }
         slots = nextSlots;
         drops = nextDrops;
@@ -267,19 +266,21 @@ public final class PluginArmorMemory {
         return true;
     }
 
-    // 从候选列表消费第一个规范签名匹配的护甲实例
-    private static Piece take(List<Piece> candidates, String signature) {
+    // 按签名顺序消费候选，身份标记避免同一件装备重复匹配
+    private static Piece take(Map<String, ArrayDeque<Piece>> index, String signature, Set<Piece> used) {
+        ArrayDeque<Piece> queue = index.get(signature);
         Piece piece;
-        Iterator<Piece> it = candidates.iterator();
 
-        while (it.hasNext()) {
-            piece = it.next();
-            if (piece.signature.equals(signature)) {
-                it.remove();
-                return piece;
-            }
+        if (queue == null) return null;
+        while ((piece = queue.pollFirst()) != null) {
+            if (used.add(piece)) return piece;
         }
         return null;
+    }
+
+    // 提供当前帧只读实体编号，供版本适配层直接定位已知掉落物
+    public Set<Integer> trackedDropIds() {
+        return Collections.unmodifiableSet(drops.keySet());
     }
 
     // 查询指定槽位键当前绑定的护甲实例

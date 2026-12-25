@@ -89,18 +89,9 @@ public final class DirtyTextures implements AutoCloseable {
     }
 
     // 单个玩家对应的原皮肤缓存、护甲采样状态与已生成动态贴图集合
-    private static final class PlayerRenderEntry {
-        final Map<String, Generated> generated = new HashMap<>();
+    private static final class PlayerRenderEntry extends SkinCache<Generated> {
         final PreparedArmor[] preparedArmor = {new PreparedArmor(), new PreparedArmor()};
-        ResourceLocation skinSource;
-        Object sourceTexture;
-        NativeImage capturedSource;
-        boolean skinLookupDone;
-        NativeImage skin;
-        long skinVersion = Long.MIN_VALUE;
         long lastSkinUploadNanos;
-        SoilState soilSource;
-        SoilState sampledSoil;
     }
 
     // 重入锁标志：防止 prepareSkin 调用 player.getSkinTextureLocation() 时再次触发 AbstractClientPlayerMixin 形成无限递归
@@ -110,7 +101,6 @@ public final class DirtyTextures implements AutoCloseable {
     private final Map<ArmorItem, String[]> defaultArmorTextures = new IdentityHashMap<>();
     private final Map<UUID, PlayerRenderEntry> players = new HashMap<>();
     private final Map<ResourceLocation, RenderType> armorTypes = new HashMap<>();
-    private int serial;
     private int evictTicks;
 
     // 供 AbstractClientPlayerMixin 查询当前是否处于读取原始皮肤路径的重入保护期
@@ -152,7 +142,8 @@ public final class DirtyTextures implements AutoCloseable {
             }
         }
         entry = players.computeIfAbsent(selfId, k -> new PlayerRenderEntry());
-        prepareSkin(entry, originalSkinLocation(mc.player), state, rebuild);
+        prepareSkin(entry, originalSkinLocation(mc.player), state);
+        if (rebuild && entry.prepareSkinUpload(state, false)) rebuildSkin(entry, state);
         for (EquipmentSlot slot : Const.ARMOR_SLOTS) {
             stack = mc.player.getItemBySlot(slot);
             piece = tracker.equipped(stack);
@@ -163,48 +154,31 @@ public final class DirtyTextures implements AutoCloseable {
     }
 
     // 加载并归一化玩家皮肤底图（优先取 HttpTextureMixin 拦截的在线皮肤副本），并采样腿部内外层底色
-    private void prepareSkin(PlayerRenderEntry entry, ResourceLocation id, SoilState state, boolean rebuild) {
+    private void prepareSkin(PlayerRenderEntry entry, ResourceLocation id, SoilState state) {
         Minecraft mc = Minecraft.getInstance();
-        Object texture = mc.getTextureManager().getTexture(id);
-        NativeImage liveCaptured = texture instanceof CapturedSkin cs ? cs.dirtyshoe$getImage() : null;
+        // 只查询已加载纹理，下载未完成时不能注册缺图占位符
+        Object texture = mc.getTextureManager().getTexture(id, null);
+        NativeImage liveCaptured = texture instanceof CapturedSkin cs ? cs.dirtyshoe$getImage()
+            : texture instanceof DynamicTexture dynamic ? dynamic.getPixels() : null;
         NativeImage copy;
-        NativeImage original;
         NativeImage loaded;
         LegPixel pixel;
 
-        if (!id.equals(entry.skinSource) || texture != entry.sourceTexture || liveCaptured != entry.capturedSource || !entry.skinLookupDone) {
-            entry.skinSource = id;
-            entry.sourceTexture = texture;
-            entry.capturedSource = liveCaptured;
-            entry.skinLookupDone = true;
-            entry.sampledSoil = null;
-            if (entry.skin != null) {
-                entry.skin.close();
-                entry.skin = null;
-            }
+        if (entry.beginRead(id, texture, liveCaptured,
+                previous -> Minecraft.getInstance().getTextureManager().release(previous.id))) {
             try {
                 if (liveCaptured != null && liveCaptured.format() == NativeImage.Format.RGBA) {
+                    // 合成图只持有独立副本，防止下载纹理释放原图
                     copy = new NativeImage(liveCaptured.getWidth(), liveCaptured.getHeight(), false);
                     copy.copyFrom(liveCaptured);
                     entry.skin = TexturePixels.normalizeSkin(copy);
-                } else if (texture instanceof DynamicTexture dynamic) {
-                    original = dynamic.getPixels();
-                    if (original != null && original.format() == NativeImage.Format.RGBA) {
-                        copy = new NativeImage(original.getWidth(), original.getHeight(), false);
-                        copy.copyFrom(original);
-                        entry.skin = TexturePixels.normalizeSkin(copy);
-                    }
                 } else {
-                    var res = mc.getResourceManager().getResource(id);
-                    if (res.isPresent()) {
-                        try (var in = res.get().open()) {
-                            loaded = NativeImage.read(in);
-                            if (loaded.format() == NativeImage.Format.RGBA) entry.skin = TexturePixels.normalizeSkin(loaded);
-                            else loaded.close();
-                        }
+                    try (var in = mc.getResourceManager().open(id)) {
+                        loaded = NativeImage.read(in);
+                        if (loaded.format() == NativeImage.Format.RGBA) entry.skin = TexturePixels.normalizeSkin(loaded);
+                        else loaded.close();
                     }
                 }
-                entry.skinVersion = Long.MIN_VALUE;
             } catch (Exception ex) {
                 DirtyShoeClient.LOG.debug("Skin is not available yet: {}", id);
             }
@@ -213,12 +187,13 @@ public final class DirtyTextures implements AutoCloseable {
             if (entry.sampledSoil != state) {
                 for (int i = 0; i < LegPixel.Const.COUNT; i++) {
                     pixel = LegPixel.ALL.get(i);
+                    // 将腿部逻辑坐标映射到原始皮肤内外层
                     state.inner.original[i] = TexturePixels.sampleArgb(entry.skin, pixel.skinU(false), pixel.skinV(false), 64, 64);
                     state.outer.original[i] = TexturePixels.sampleArgb(entry.skin, pixel.skinU(true), pixel.skinV(true), 64, 64);
                 }
+                state.inner.sampled = state.outer.sampled = true;
                 entry.sampledSoil = state;
             }
-            if (rebuild) rebuildSkin(entry, state);
         }
     }
 
@@ -310,6 +285,7 @@ public final class DirtyTextures implements AutoCloseable {
 
         image = image(safeLocation(resolved));
         if (image == null) {
+            soil.sampled = false;
             Arrays.fill(soil.original, SoilLayer.Const.DEFAULT_ORIGINAL_ARGB);
             prep.standardModel = true;
             soil.version++;
@@ -338,6 +314,7 @@ public final class DirtyTextures implements AutoCloseable {
             v = 16 + p.v();
             pixel = TexturePixels.sampleArgb(image, u, v, 64, 32);
             outArgb = 0;
+            // 保留护甲原图的透明遮罩
             baseA = pixel >>> 24;
             if (baseA >= SoilLayer.Const.MIN_ALPHA) {
                 // 按染色三通道比例调制底图原色
@@ -348,6 +325,7 @@ public final class DirtyTextures implements AutoCloseable {
             }
             if (overlay != null) {
                 ov = TexturePixels.sampleArgb(overlay, u, v, 64, 32);
+                // 单独提取叠层透明度
                 ovA = ov >>> 24;
                 if (ovA >= SoilLayer.Const.MIN_ALPHA) {
                     // 按 Alpha 混合皮革无染色叠加层（扣带、铆钉等细节）
@@ -358,6 +336,7 @@ public final class DirtyTextures implements AutoCloseable {
             }
             soil.original[i] = outArgb;
         }
+        soil.sampled = true;
         soil.version++;
         return true;
     }
@@ -368,50 +347,34 @@ public final class DirtyTextures implements AutoCloseable {
 
         if (id == null) return null;
         if (images.containsKey(id)) return images.get(id);
-        try {
-            var res = Minecraft.getInstance().getResourceManager().getResource(id);
-            if (res.isEmpty()) {
+        try (var in = Minecraft.getInstance().getResourceManager().open(id)) {
+            value = NativeImage.read(in);
+            if (value.format() != NativeImage.Format.RGBA) {
+                value.close();
                 images.put(id, null);
                 return null;
             }
-            try (var in = res.get().open()) {
-                value = NativeImage.read(in);
-                if (value.format() != NativeImage.Format.RGBA) {
-                    value.close();
-                    images.put(id, null);
-                    return null;
-                }
-                images.put(id, value);
-                return value;
-            }
+            images.put(id, value);
+            return value;
         } catch (Exception ex) {
             images.put(id, null);
             return null;
         }
     }
 
-    // 带时间节流机制增量重绘动态皮肤贴图并上传显存（完全洗净时不受节流限制立即刷新）
+    // 仅对同一皮肤的连续沾灰限制显存上传频率
     private void rebuildSkin(PlayerRenderEntry entry, SoilState state) {
         long version;
         long now;
-        boolean bothClean;
         Generated g;
-        NativeImage target;
-        LegPixel pixel;
 
         // 组合皮肤内外层版本号作为脏重绘标记
         version = state.inner.version * 31L + state.outer.version;
         if (entry.skinVersion == version && entry.soilSource == state) return;
         g = entry.generated.get("skin");
-        bothClean = state.inner.isEmpty() && state.outer.isEmpty();
-        if (bothClean && g == null) {
-            entry.skinVersion = version;
-            entry.soilSource = state;
-            return;
-        }
         now = System.nanoTime();
-        // 非清零更新执行短周期上传节流，降低高频行走期间显存上传开销
-        if (g != null && entry.soilSource == state && !bothClean
+        // 换皮或洗净会清除来源标记，首次沾灰不受上传间隔限制
+        if (g != null && entry.soilSource == state
                 && now - entry.lastSkinUploadNanos < Const.SKIN_UPLOAD_INTERVAL_NANOS) {
             return;
         }
@@ -423,15 +386,7 @@ public final class DirtyTextures implements AutoCloseable {
             g = null;
         }
         if (g == null) g = make(entry, "skin", entry.skin.getWidth(), entry.skin.getHeight());
-        target = g.texture.getPixels();
-        target.copyFrom(entry.skin);
-        if (!bothClean) {
-            for (int i = 0; i < LegPixel.Const.COUNT; i++) {
-                pixel = LegPixel.ALL.get(i);
-                TexturePixels.blend(target, pixel.skinU(false), pixel.skinV(false), state.inner, i);
-                TexturePixels.blend(target, pixel.skinU(true), pixel.skinV(true), state.outer, i);
-            }
-        }
+        TexturePixels.composeSkin(entry.skin, g.texture.getPixels(), state);
         g.texture.upload();
         entry.skinVersion = version;
         entry.soilSource = state;
@@ -446,7 +401,6 @@ public final class DirtyTextures implements AutoCloseable {
         SoilState soil;
         RemotePlayerState remote;
         PlayerRenderEntry entry;
-        Generated g;
 
         // 过滤重入调用、非主线程调用以及已生成的 dirtyshoe 命名空间贴图
         if (original == null || readingOriginalSkin || "dirtyshoe".equals(original.getNamespace())) return original;
@@ -464,18 +418,18 @@ public final class DirtyTextures implements AutoCloseable {
             }
             soil = remote.soil;
         }
-        hasDirt = soil.inner.hasVisibleSoil() || soil.outer.hasVisibleSoil();
-        if (!hasDirt && player != mc.player) return original;
+        hasDirt = !soil.inner.isEmpty() || !soil.outer.isEmpty();
+        // 未曾合成的干净远端玩家无需读图，已有缓存仍需检查是否换源
+        if (!hasDirt && player != mc.player && !players.containsKey(player.getUUID())) return original;
         entry = players.computeIfAbsent(player.getUUID(), k -> new PlayerRenderEntry());
-        prepareSkin(entry, original, soil, hasDirt);
-        if (!soil.inner.hasVisibleSoil() && !soil.outer.hasVisibleSoil()) return original;
-        g = entry.generated.get("skin");
-        return g == null ? original : g.id;
+        prepareSkin(entry, original, soil);
+        if (entry.prepareSkinUpload(soil, false)) rebuildSkin(entry, soil);
+        return entry.skinOrOriginal(soil, original, texture -> texture.id);
     }
 
     // 分配透明画布并向 TextureManager 注册一张新的动态贴图
     private Generated make(PlayerRenderEntry entry, String key, int width, int height) {
-        ResourceLocation id = new ResourceLocation("dirtyshoe", "generated/" + serial++);
+        ResourceLocation id = new ResourceLocation("dirtyshoe", SkinCache.nextPath());
         NativeImage img = new NativeImage(width, height, true);
         DynamicTexture texture;
         Generated result;
@@ -535,7 +489,7 @@ public final class DirtyTextures implements AutoCloseable {
             if (remote == null || !remote.soil.armorCheck) return;
             soil = slot == EquipmentSlot.FEET ? remote.soil.boots : remote.soil.leggings;
             pieceId = slot == EquipmentSlot.FEET ? remote.bootsId : remote.leggingsId;
-            if (soil == null || pieceId == null) return;
+            if (soil == null || pieceId == null || !EquipmentTracker.matches(stack, pieceId)) return;
         }
         // 通过 Forge 钩子获取模组实际使用的护甲模型，非标准 HumanoidModel 直接跳过以防崩毁或错位
         actual = ForgeHooksClient.getArmorModel(entity, stack, slot, model);
@@ -570,16 +524,20 @@ public final class DirtyTextures implements AutoCloseable {
             oldX = part.xScale;
             oldY = part.yScale;
             oldZ = part.zScale;
-            part.xScale *= Const.ARMOR_SCALE_XZ;
-            part.zScale *= Const.ARMOR_SCALE_XZ;
-            part.yScale *= Const.ARMOR_SCALE_Y;
-            consumer = buffers.getBuffer(armorTypes.computeIfAbsent(g.id, DustRenderTypes::armor));
-            part.render(pose, consumer, light, OverlayTexture.NO_OVERLAY, 1.0f, 1.0f, 1.0f, 1.0f);
-            // 绘制完毕立即恢复原版模型缩放
-            part.xScale = oldX;
-            part.yScale = oldY;
-            part.zScale = oldZ;
-            pose.popPose();
+            try {
+                // 在原有姿态缩放基础上轻微外扩
+                part.xScale *= Const.ARMOR_SCALE_XZ;
+                part.zScale *= Const.ARMOR_SCALE_XZ;
+                part.yScale *= Const.ARMOR_SCALE_Y;
+                consumer = buffers.getBuffer(armorTypes.computeIfAbsent(g.id, DustRenderTypes::armor));
+                part.render(pose, consumer, light, OverlayTexture.NO_OVERLAY, 1.0f, 1.0f, 1.0f, 1.0f);
+            } finally {
+                // 模型或缓冲区抛错时也必须还原原版姿态
+                part.xScale = oldX;
+                part.yScale = oldY;
+                part.zScale = oldZ;
+                pose.popPose();
+            }
         }
     }
 

@@ -240,6 +240,14 @@ public final class DirtyShoeProtocol {
         return result;
     }
 
+    // 在进入解压器前拦截非上行操作码
+    public static Message decodeClient(byte[] payload) throws IOException {
+        if (payload == null || payload.length < 2 || !isClientToServer(Byte.toUnsignedInt(payload[0]))) {
+            throw new IOException("Invalid client opcode");
+        }
+        return decode(payload);
+    }
+
     // 校验帧头与长度上限并将二进制帧解码为对应协议消息
     public static Message decode(byte[] payload) throws IOException {
         int opcode;

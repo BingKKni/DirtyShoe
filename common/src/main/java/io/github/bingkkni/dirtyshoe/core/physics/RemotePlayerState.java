@@ -35,6 +35,7 @@ public final class RemotePlayerState {
         }
         if (!nextId.equals(currentId)) {
             buffer.clear();
+            buffer.sampled = false;
             Arrays.fill(buffer.original, SoilLayer.Const.DEFAULT_ORIGINAL_ARGB);
         }
         buffer.copyVisualIfChanged(incoming);

@@ -31,31 +31,38 @@ import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+// 验证游戏注册表、网络载荷和护甲身份的一致性
 class FabricAdapterTest {
-    private static final String[] SERVER_CLASSES = {
-        "/io/github/bingkkni/dirtyshoe/DirtyShoeMod.class",
-        "/io/github/bingkkni/dirtyshoe/server/DirtyShoeServer.class",
-        "/io/github/bingkkni/dirtyshoe/network/DirtyShoePayload.class",
-        "/io/github/bingkkni/dirtyshoe/network/DirtyShoePayload$1.class"
-    };
-    private static final String[] FORBIDDEN_REFS = {
-        "net/minecraft/client/",
-        "com/mojang/blaze3d/",
-        "DirtyShoeClient",
-        "ClientRuntime",
-        "DirtyShoeEngine",
-        "DirtyTextures"
-    };
+    // 服务端字节码检查清单
+    private static final class Const {
+        private static final String[] SERVER_CLASSES = { // 需要隔离的公共入口与服务端类
+            "/io/github/bingkkni/dirtyshoe/DirtyShoeMod.class",
+            "/io/github/bingkkni/dirtyshoe/server/DirtyShoeServer.class",
+            "/io/github/bingkkni/dirtyshoe/network/DirtyShoePayload.class",
+            "/io/github/bingkkni/dirtyshoe/network/DirtyShoePayload$1.class"
+        };
+        private static final String[] FORBIDDEN_REFS = { // 服务端禁止引用的客户端符号
+            "net/minecraft/client/",
+            "com/mojang/blaze3d/",
+            "DirtyShoeClient",
+            "ClientRuntime",
+            "DirtyShoeEngine",
+            "DirtyTextures"
+        };
+
+        private Const() {}
+    }
 
     private static RegistryAccess registries;
     private static HolderLookup.Provider componentRegistries;
 
+    // 初始化各版本的原版注册表与默认物品组件
     @BeforeAll
     static void bootstrap() throws Exception {
         Object initializers;
+        List<?> pending;
         Class<?> vanilla;
         Method create;
-        List<?> pending;
         Method apply;
 
         SharedConstants.tryDetectVersion();
@@ -77,10 +84,12 @@ class FabricAdapterTest {
         } catch (NoSuchFieldException ignored) {}
     }
 
+    // 用当前注册表编码规范装备签名
     private static String signature(ItemStack stack) {
         return EquipmentTracker.canonicalSignature(stack, componentRegistries);
     }
 
+    // 耐久、数量、身份标签与键插入顺序不能改变签名
     @Test
     void signatureIgnoresDurabilityIdCountAndNbtInsertionOrder() {
         ItemStack a = new ItemStack(Items.LEATHER_BOOTS);
@@ -105,6 +114,7 @@ class FabricAdapterTest {
         assertEquals(signature(a), signature(a.copy()));
     }
 
+    // 装备类型与自定义名称参与签名匹配
     @Test
     void signatureIncludesItemNamesAndOtherVanillaComponents() {
         ItemStack a = new ItemStack(Items.LEATHER_BOOTS);
@@ -127,9 +137,12 @@ class FabricAdapterTest {
             assertTrue(EquipmentTracker.eligible(stack));
             assertTrue(DirtyShoeServer.eligible(stack));
             assertEquals("", DirtyShoeServer.armorId(stack));
+            assertTrue(EquipmentTracker.matches(stack, "test-piece"));
             CustomData.update(DataComponents.CUSTOM_DATA, stack, tag -> tag.putString("dirtyshoe_id", "test-piece"));
             assertEquals("test-piece", DirtyShoeServer.armorId(stack));
             assertEquals("test-piece", EquipmentTracker.serverId(stack.copy()));
+            assertTrue(EquipmentTracker.matches(stack, "test-piece"));
+            assertFalse(EquipmentTracker.matches(stack, "unrelated"));
         }
         for (ItemStack stack : List.of(chest, ItemStack.EMPTY)) {
             assertFalse(EquipmentTracker.eligible(stack));
@@ -137,6 +150,7 @@ class FabricAdapterTest {
         }
     }
 
+    // 注册表缓冲区往返须保留载荷并完整消费输入
     @Test
     void payloadCodecIsLosslessOnRegistryBuffer() {
         RegistryFriendlyByteBuf buf = new RegistryFriendlyByteBuf(Unpooled.buffer(), registries);
@@ -154,6 +168,7 @@ class FabricAdapterTest {
         }
     }
 
+    // 已上传的脏装备在洗净后仍需上传空层
     @Test
     void uploadAllowsClearingPieceThatWasPreviouslyUploadedDirty() {
         EquipmentTracker tracker = new EquipmentTracker();
@@ -167,15 +182,16 @@ class FabricAdapterTest {
         assertSame(piece.soil(), tracker.upload(piece));
     }
 
+    // 从测试类路径检查服务端字节码隔离
     @Test
     void commonEntrypointAndServerBytecodeHaveNoClientDependencies() throws Exception {
         String bytes;
 
-        for (String path : SERVER_CLASSES) {
+        for (String path : Const.SERVER_CLASSES) {
             try (var in = getClass().getResourceAsStream(path)) {
                 assertNotNull(in, "Missing class resource " + path);
                 bytes = new String(in.readAllBytes(), StandardCharsets.ISO_8859_1);
-                for (String forbidden : FORBIDDEN_REFS) {
+                for (String forbidden : Const.FORBIDDEN_REFS) {
                     assertFalse(bytes.contains(forbidden), path + " references " + forbidden);
                 }
             }

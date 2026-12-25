@@ -2,7 +2,9 @@ package io.github.bingkkni.dirtyshoe;
 
 import io.github.bingkkni.dirtyshoe.network.DirtyShoePayload;
 import io.github.bingkkni.dirtyshoe.server.DirtyShoeServer;
+import io.github.bingkkni.dirtyshoe.server.DirtyShoeServerCommands;
 import net.fabricmc.api.ModInitializer;
+import net.fabricmc.fabric.api.command.v2.CommandRegistrationCallback;
 import net.fabricmc.fabric.api.entity.event.v1.ServerLivingEntityEvents;
 import net.fabricmc.fabric.api.entity.event.v1.ServerPlayerEvents;
 import net.fabricmc.fabric.api.event.lifecycle.v1.ServerLifecycleEvents;
@@ -23,10 +25,12 @@ public final class DirtyShoeMod implements ModInitializer {
             DirtyShoeServer adapter = DirtyShoeServer.get(context.server());
             if (adapter != null) adapter.onPayload(context.player(), payload.data());
         });
+        CommandRegistrationCallback.EVENT.register((dispatcher, registry, selection) ->
+            DirtyShoeServerCommands.register(dispatcher, selection));
         ServerLifecycleEvents.SERVER_STARTING.register(DirtyShoeServer::start);
         ServerLifecycleEvents.BEFORE_SAVE.register((server, flush, force) -> {
             DirtyShoeServer adapter = DirtyShoeServer.get(server);
-            if (adapter != null) adapter.core.saveAll();
+            if (adapter != null) adapter.core.saveDirty();
         });
         ServerLifecycleEvents.SERVER_STOPPING.register(DirtyShoeServer::stop);
         ServerPlayConnectionEvents.JOIN.register((handler, sender, server) -> {
@@ -47,8 +51,10 @@ public final class DirtyShoeMod implements ModInitializer {
             if (adapter != null && !alive) adapter.respawn(newPlayer);
         });
         ServerLivingEntityEvents.AFTER_DEATH.register((entity, source) -> {
+            DirtyShoeServer adapter;
+
             if (entity instanceof ServerPlayer player) {
-                DirtyShoeServer adapter = DirtyShoeServer.get(player.level().getServer());
+                adapter = DirtyShoeServer.get(player.level().getServer());
                 if (adapter != null && adapter.isRealPlayer(player.getUUID())) {
                     adapter.core.onPlayerDeath(player.getUUID());
                 }

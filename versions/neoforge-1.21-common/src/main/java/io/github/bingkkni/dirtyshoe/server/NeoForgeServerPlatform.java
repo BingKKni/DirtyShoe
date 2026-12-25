@@ -11,6 +11,7 @@ import net.minecraft.world.level.Level;
 import net.neoforged.bus.api.EventPriority;
 import net.neoforged.bus.api.IEventBus;
 import net.neoforged.neoforge.common.util.FakePlayer;
+import net.neoforged.neoforge.event.RegisterCommandsEvent;
 import net.neoforged.neoforge.event.entity.living.LivingDeathEvent;
 import net.neoforged.neoforge.event.entity.player.PlayerEvent;
 import net.neoforged.neoforge.event.level.LevelEvent;
@@ -51,6 +52,8 @@ public final class NeoForgeServerPlatform implements ServerPlatform {
         bus.addListener(PermissionGatherEvent.Nodes.class, event -> {
             for (PermissionNode<Boolean> node : PERMISSION_NODES.values()) event.addNodes(node);
         });
+        bus.addListener(RegisterCommandsEvent.class, event ->
+            DirtyShoeServerCommands.register(event.getDispatcher(), event.getCommandSelection()));
         bus.addListener(ServerStartingEvent.class, event -> DirtyShoeServer.start(event.getServer(), INSTANCE));
         bus.addListener(ServerStoppingEvent.class, event -> DirtyShoeServer.stop(event.getServer()));
         bus.addListener(LevelEvent.Save.class, event -> {

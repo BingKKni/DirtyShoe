@@ -2,6 +2,7 @@ package io.github.bingkkni.dirtyshoe.mixin;
 
 import io.github.bingkkni.dirtyshoe.client.ClientRuntime;
 import io.github.bingkkni.dirtyshoe.client.DirtyShoeEngine;
+import io.github.bingkkni.dirtyshoe.client.render.SkinCache;
 import net.minecraft.client.player.AbstractClientPlayer;
 import net.minecraft.client.renderer.entity.player.PlayerRenderer;
 import net.minecraft.resources.ResourceLocation;
@@ -16,8 +17,10 @@ public abstract class PlayerRendererMixin {
     // 在 getTextureLocation 返回前替换玩家皮肤纹理为合成后的动态污渍皮肤
     @Inject(method = "getTextureLocation(Lnet/minecraft/client/player/AbstractClientPlayer;)Lnet/minecraft/resources/ResourceLocation;", at = @At("RETURN"), cancellable = true)
     private void dirtyshoe$skin(AbstractClientPlayer player, CallbackInfoReturnable<ResourceLocation> cir) {
+        ResourceLocation original = cir.getReturnValue();
         DirtyShoeEngine engine = ClientRuntime.engine();
 
-        if (engine != null) cir.setReturnValue(engine.textures.skin(player, cir.getReturnValue()));
+        if (engine == null || original == null) return;
+        SkinCache.replaceIfChanged(cir, engine.textures.skin(player, original));
     }
 }
