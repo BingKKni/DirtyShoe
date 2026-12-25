@@ -33,8 +33,8 @@ In addition, we also support hybrid mod + plugin servers including Arclight / Ca
 
 | Minecraft Version | Mod Loader |
 | --- | --- |
-| `26.1.x`, `26.2`, `26.3` | Fabric |
-| `1.21.11` | Fabric, NeoForge |
+| `26.1.x`, `26.2`, `26.3`, `26.4.x` | Fabric |
+| `1.21.1`, `1.21.11` | Fabric, NeoForge |
 | `1.20.1` | Forge |
 
 > Fabric versions require **Fabric API**.

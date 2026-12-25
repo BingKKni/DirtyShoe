@@ -34,8 +34,8 @@
 
 | Minecraft 版本 | Mod 加载器 |
 | --- | --- |
-| `26.1.x`, `26.2`, `26.3` | Fabric |
-| `1.21.11` | Fabric、NeoForge |
+| `26.1.x`, `26.2`, `26.3`, `26.4.x` | Fabric |
+| `1.21.1`, `1.21.11` | Fabric、NeoForge |
 | `1.20.1` | Forge |
 
 > Fabric 版本需搭配 **Fabric API** 使用。
