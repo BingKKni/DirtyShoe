@@ -1,13 +1,19 @@
-# 通用设置
+# DirtyShoe -- By BingKKni
+
+#
 dirtRateMultiplier: 1.0
+# 是否启用护甲沾染计算，启用后，灰尘将优先附着在玩家的裤腿和靴子上，然后才是内侧皮肤
 armorCheck: true
+# 是否对玩家显示"潮湿"和"干燥"的药水效果图标？
 showHudEffects: true
+# 是否强制要求玩家安装 Mod？
 requireClientMod: false
-# follow_client 跟随玩家语言，server_only 固定使用 serverLocale
+# DirtyShoe 输出的消息文本根据什么决定？"follow_client"为跟随玩家客户端设置的语言，如果希望以服务器的语言文件为准，则填 "serverLocale"
 messageMode: follow_client
+# 详见 messages.yml 开头
 serverLocale: en_us
 
-# 单方块优先于标签，标签优先于材质和名称规则
+# 默认玩家行走在不同方块上的灰尘沾染速度，单方块优先于标签，标签优先于材质和名称规则
 blockDefaults:
   defaultFactor: 1.0
   glassIce: 0.02
@@ -26,10 +32,13 @@ blockTags: {}
 #  '#minecraft:wool': 0.5
 blocks: {}
 #  'minecraft:mud': 1.6
-# 可使用世界注册名或世界文件夹名
+
+# 默认玩家处在不同维度时给予的灰尘沾染速度效果，此处可使用世界注册名或世界文件夹名
 dimensions:
   'minecraft:the_nether': {wet: 0.0, dry: 0.65}
   'minecraft:the_end': {wet: 0.0, dry: 0.6}
+
+# 当玩家身处下雨环境时，分别给予多少灰尘沾染速度加成？灰尘沾染速度加成的逐步提升频率又是多少？
 rain:
   rainWetGain: 0.03
   thunderWetGain: 0.04
@@ -38,13 +47,16 @@ rain:
   rainWetDecay: 0.015
   rainDirtMultiplier: 1.0
   thunderDirtMultiplier: 1.0
+
+# 当玩家在哪些群系的水中行走时，反而会让玩家的腿脚更脏？
 dirtyWaterBiomes: ['minecraft:swamp', 'minecraft:mangrove_swamp']
 
-# 存储和通知设置在重启后生效。关闭同步时仅使用本地世界存档
+# DirtyShoe 应该将的相关数据存储在什么地方？以什么方式存储？
+# 部分设置仅在服务器重启后生效。若关闭同步，仅使用本地世界存档
 storage:
   type: file
   sync-enabled: true
-  # 每个子服使用不同标识，留空按进程生成
+  # 每个子服请使用不同标识
   server-id: ''
   # sqlite 和 h2 留空使用插件目录，远程库填写对应 JDBC 地址或 MongoDB URI
   # mysql 示例 jdbc:mysql://localhost:3306/dirtyshoe

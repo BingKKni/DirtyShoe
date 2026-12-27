@@ -1,4 +1,4 @@
-# 默认英文模板保留客户端翻译，修改后全局生效，lang/<locale>.yml 优先
+# 提示：还可在 DirtyShoe 插件文件夹下新建 lang/<locale>.yml
 effect.dirtyshoe.wet: "Wet"
 effect.dirtyshoe.dry: "Dry"
 dirtyshoe.command.not_in_world: "§cPlease enter a world first."
