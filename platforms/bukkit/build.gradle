@@ -1,0 +1,92 @@
+import java.util.zip.ZipFile
+
+plugins {
+    id 'java'
+}
+
+repositories {
+    mavenCentral()
+    maven {
+        url = 'https://hub.spigotmc.org/nexus/content/repositories/snapshots/'
+        content { includeGroup 'org.spigotmc' }
+    }
+}
+
+def drivers = [
+    'com.zaxxer:HikariCP:5.1.0',
+    'org.xerial:sqlite-jdbc:3.46.1.0',
+    'com.h2database:h2:2.3.232',
+    'com.mysql:mysql-connector-j:9.2.0',
+    'org.mariadb.jdbc:mariadb-java-client:3.5.3',
+    'org.postgresql:postgresql:42.7.7',
+    'org.mongodb:mongodb-driver-sync:5.2.1',
+    'redis.clients:jedis:5.2.0'
+]
+
+dependencies {
+    implementation project(':common')
+    (drivers + ['org.spigotmc:spigot-api:1.20.1-R0.1-SNAPSHOT', 'com.google.code.gson:gson:2.10.1']).each {
+        compileOnly it
+        testImplementation it
+    }
+    testImplementation platform('org.junit:junit-bom:5.13.4')
+    testImplementation 'org.junit.jupiter:junit-jupiter'
+    testImplementation 'de.bwaldvogel:mongo-java-server:1.47.0'
+    // 模拟副本集握手需要内存服务命令接口的通道类型
+    testCompileOnly 'io.netty:netty-transport:4.2.2.Final'
+    testImplementation 'org.mockito:mockito-core:5.15.2'
+    testRuntimeOnly 'org.junit.platform:junit-platform-launcher'
+}
+
+java.toolchain.languageVersion = JavaLanguageVersion.of(21)
+tasks.withType(JavaCompile).configureEach {
+    options.encoding = 'UTF-8'
+    options.release = 17
+}
+
+processResources {
+    inputs.property 'version', project.version
+    inputs.property 'drivers', drivers
+    filesMatching('plugin.yml') {
+        expand(version: project.version, libraries: drivers.collect { "  - $it" }.join('\n'))
+    }
+}
+
+jar {
+    archiveBaseName = 'DirtyShoe-Bukkit'
+    from(project(':common').sourceSets.main.output) {
+        exclude '**/ClientLocalStorage*.class', '**/ClientSessionState*.class', '**/ConfigEditorModel*.class'
+    }
+}
+
+test {
+    useJUnitPlatform()
+}
+
+// 构建时检查服务端字节码、资源完整性和驱动隔离
+tasks.register('verifyBukkitJar') {
+    dependsOn jar
+    def artifact = tasks.named('jar').flatMap { it.archiveFile }
+    inputs.file(artifact)
+    doLast {
+        new ZipFile(artifact.get().asFile).withCloseable { archive ->
+            def entries = archive.entries().toList()
+            def names = entries*.name
+            assert names.containsAll(['plugin.yml', 'config.yml', 'messages.yml'])
+            assert names.count { it.startsWith('assets/dirtyshoe/lang/') && it.endsWith('.json') } == 42
+            def descriptor = archive.getInputStream(archive.getEntry('plugin.yml')).getText('UTF-8')
+            assert descriptor.contains("api-version: '1.20'")
+            assert drivers.every { descriptor.contains("  - $it") }
+            entries.findAll { it.name.endsWith('.class') }.each { entry ->
+                def bytes = archive.getInputStream(entry).bytes
+                def constants = new String(bytes, 'ISO-8859-1')
+                assert entry.name.startsWith('io/github/bingkkni/dirtyshoe/')
+                assert bytes[6] == 0 && bytes[7] == 61
+                assert !['net/minecraft/', 'org/bukkit/craftbukkit/', 'com/mojang/blaze3d/', 'dirtyshoe/client/']
+                    .any { constants.contains(it) }
+            }
+        }
+    }
+}
+
+check.dependsOn verifyBukkitJar

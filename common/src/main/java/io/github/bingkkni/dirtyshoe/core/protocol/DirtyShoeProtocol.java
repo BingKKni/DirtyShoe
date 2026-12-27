@@ -3,13 +3,13 @@ package io.github.bingkkni.dirtyshoe.core.protocol;
 import io.github.bingkkni.dirtyshoe.core.physics.Climate;
 import io.github.bingkkni.dirtyshoe.core.physics.SkinMask;
 import io.github.bingkkni.dirtyshoe.core.physics.SoilLayer;
+import io.github.bingkkni.dirtyshoe.core.physics.WetParticleModel;
 import java.io.ByteArrayInputStream;
 import java.io.DataInput;
 import java.io.DataInputStream;
 import java.io.DataOutput;
 import java.io.DataOutputStream;
 import java.io.IOException;
-import java.io.InputStream;
 import java.util.UUID;
 
 // 服务端权威线协议 v2 编解码器，帧格式为 [操作码][压缩标志][有界消息体]
@@ -17,13 +17,13 @@ public final class DirtyShoeProtocol {
     // 协议版本、通道标识及传输压缩阈值常量
     public static final class Const {
         public static final int PROTOCOL_VERSION = 2; // 线协议版本号
-        public static final String CHANNEL_NAMESPACE = "dirtyshoe"; // 网络通道命名空间
-        public static final String CHANNEL_PATH = "sync"; // 网络通道路径名
-        public static final String CHANNEL_ID = CHANNEL_NAMESPACE + ":" + CHANNEL_PATH; // 完整网络通道标识
         public static final int COMPRESS_OFF = 0; // 未压缩帧标志
         public static final int COMPRESS_ON = 1; // 已启用 Zlib 压缩帧标志
         public static final int MIN_COMPRESS_BYTES = 8; // 尝试压缩的最小原始字节阈值
         public static final int MAX_C2S_BYTES = 32768; // 客户端上行自定义负载硬上限
+        public static final String CHANNEL_NAMESPACE = "dirtyshoe"; // 网络通道命名空间
+        public static final String CHANNEL_PATH = "sync"; // 网络通道路径名
+        public static final String CHANNEL_ID = CHANNEL_NAMESPACE + ":" + CHANNEL_PATH; // 完整网络通道标识
 
         private Const() {}
     }
@@ -70,7 +70,8 @@ public final class DirtyShoeProtocol {
         String bootsId,
         SoilLayer bootsVisual,
         String leggingsId,
-        SoilLayer leggingsVisual
+        SoilLayer leggingsVisual,
+        int wetParticleLevel
     ) implements Message {}
 
     // 通知客户端清除离场、超距、跨维度或死亡的远端玩家缓存
@@ -104,6 +105,12 @@ public final class DirtyShoeProtocol {
         return value;
     }
 
+    // 本端只生成当前协议的握手，禁止将收到的异版版本头回写到线上
+    private static void writeVersion(DataOutput out, int version) throws IOException {
+        if (version != Const.PROTOCOL_VERSION) throw new IOException("Unsupported outgoing protocol version");
+        out.writeInt(version);
+    }
+
     // 读取定长皮肤遮罩并严格校验字节长度与字段范围
     private static SkinMask readSkinMask(DataInput in) throws IOException {
         byte[] bytes = new byte[SkinMask.Const.ENCODED_BYTES];
@@ -125,7 +132,7 @@ public final class DirtyShoeProtocol {
 
     // 读取可选护甲 ID 与视觉精简脏污层
     private static DirtyShoeCodec.EquippedArmorSnapshot readArmor(DataInput in) throws IOException {
-        if (!in.readBoolean()) return null;
+        if (!DirtyShoeCodec.readFlag(in)) return null;
         return new DirtyShoeCodec.EquippedArmorSnapshot(
             DirtyShoeCodec.readString(in),
             DirtyShoeCodec.readLayerVisual(in)
@@ -150,10 +157,10 @@ public final class DirtyShoeProtocol {
 
         if (message instanceof ServerHello m) {
             opcode = Opcode.SERVER_HELLO;
-            out.writeInt(m.protocolVersion());
+            writeVersion(out, m.protocolVersion());
         } else if (message instanceof ClientHello m) {
             opcode = Opcode.CLIENT_HELLO;
-            out.writeInt(m.protocolVersion());
+            writeVersion(out, m.protocolVersion());
             out.writeBoolean(m.skinMask() != null);
             if (m.skinMask() != null) out.write(m.skinMask().encode());
         } else if (message instanceof SkinUpdate m) {
@@ -174,6 +181,7 @@ public final class DirtyShoeProtocol {
             DirtyShoeCodec.writeLayerVisual(out, m.outerVisual());
             writeArmor(out, m.bootsId(), m.bootsVisual());
             writeArmor(out, m.leggingsId(), m.leggingsVisual());
+            out.writeByte(checkParticleLevel(m.wetParticleLevel()));
         } else if (message instanceof RemoteClear m) {
             opcode = Opcode.REMOTE_CLEAR;
             writeUuid(out, m.playerUuid());
@@ -205,12 +213,22 @@ public final class DirtyShoeProtocol {
         return decode(payload);
     }
 
+    // 下行同样在解压前校验方向，不能把上行握手或遮罩当作服务端消息
+    public static Message decodeServer(byte[] payload) throws IOException {
+        if (payload == null || payload.length < 2) throw new IOException("Invalid server packet");
+        return switch (Byte.toUnsignedInt(payload[0])) {
+            case Opcode.SERVER_HELLO, Opcode.SELF_STATE, Opcode.REMOTE_VISUAL, Opcode.REMOTE_CLEAR -> decode(payload);
+            default -> throw new IOException("Invalid server opcode");
+        };
+    }
+
     // 校验帧头与长度上限并将二进制帧解码为对应协议消息
     public static Message decode(byte[] payload) throws IOException {
         int opcode;
         int flag;
+        int version;
         int rawLength;
-        InputStream bodyStream;
+        ByteArrayInputStream bodyStream;
         DataInputStream in;
         Message result;
 
@@ -224,16 +242,28 @@ public final class DirtyShoeProtocol {
             throw new IOException("C2S payload exceeds limit");
         }
         if (flag == Const.COMPRESS_ON) {
-            bodyStream = new ByteArrayInputStream(DirtyShoeCodec.decompress(payload, 2, payload.length - 2));
+            bodyStream = new ByteArrayInputStream(DirtyShoeCodec.decompress(payload, 2, payload.length - 2,
+                isClientToServer(opcode) ? Const.MAX_C2S_BYTES - 2 : DirtyShoeCodec.Const.MAX_DECOMPRESSED_BYTES));
+            if (isClientToServer(opcode) && bodyStream.available() >= Const.MAX_C2S_BYTES - 2) {
+                throw new IOException("Inflated C2S payload exceeds limit");
+            }
         } else {
             rawLength = payload.length - 2;
             if (rawLength > DirtyShoeCodec.Const.MAX_DECOMPRESSED_BYTES) throw new IOException("Body exceeds limit");
             bodyStream = new ByteArrayInputStream(payload, 2, rawLength);
         }
         in = new DataInputStream(bodyStream);
+        if (opcode == Opcode.SERVER_HELLO || opcode == Opcode.CLIENT_HELLO) {
+            version = in.readInt();
+            if (version <= 0) throw new IOException("Invalid protocol version");
+            // 异版只比较有界帧内的公共版本头，不按本版字段解释或校验其余内容
+            if (version != Const.PROTOCOL_VERSION) {
+                return opcode == Opcode.SERVER_HELLO ? new ServerHello(version) : new ClientHello(version, null);
+            }
+        }
         result = switch (opcode) {
-            case Opcode.SERVER_HELLO -> new ServerHello(in.readInt());
-            case Opcode.CLIENT_HELLO -> new ClientHello(in.readInt(), in.readBoolean() ? readSkinMask(in) : null);
+            case Opcode.SERVER_HELLO -> new ServerHello(Const.PROTOCOL_VERSION);
+            case Opcode.CLIENT_HELLO -> new ClientHello(Const.PROTOCOL_VERSION, DirtyShoeCodec.readFlag(in) ? readSkinMask(in) : null);
             case Opcode.SKIN_UPDATE -> new SkinUpdate(readSkinMask(in));
             case Opcode.SELF_STATE -> new SelfState(
                 DirtyShoeCodec.readClimate(in),
@@ -249,6 +279,12 @@ public final class DirtyShoeProtocol {
         return result;
     }
 
+    // 双向校验水花等级
+    private static int checkParticleLevel(int level) throws IOException {
+        if (level < 0 || level > WetParticleModel.Const.MAX_LEVEL) throw new IOException("Invalid wet particle level");
+        return level;
+    }
+
     // 解码 RemoteVisual 消息体（目标 UUID 与皮肤/护甲视觉精简层）
     private static RemoteVisual readRemoteVisual(DataInputStream in) throws IOException {
         boolean check;
@@ -258,7 +294,7 @@ public final class DirtyShoeProtocol {
         DirtyShoeCodec.EquippedArmorSnapshot boots;
         DirtyShoeCodec.EquippedArmorSnapshot leggings;
 
-        check = in.readBoolean();
+        check = DirtyShoeCodec.readFlag(in);
         inner = DirtyShoeCodec.readLayerVisual(in);
         outer = DirtyShoeCodec.readLayerVisual(in);
         boots = readArmor(in);
@@ -268,7 +304,8 @@ public final class DirtyShoeProtocol {
             boots == null ? null : boots.signature(),
             boots == null ? null : boots.soil(),
             leggings == null ? null : leggings.signature(),
-            leggings == null ? null : leggings.soil()
+            leggings == null ? null : leggings.soil(),
+            checkParticleLevel(in.readUnsignedByte())
         );
     }
 }

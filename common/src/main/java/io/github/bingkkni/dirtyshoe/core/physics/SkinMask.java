@@ -16,8 +16,8 @@ public final class SkinMask {
         public static final int DARK_ARGB = 0xff202020; // 深色档代表像素色
         public static final int NORMAL_ARGB = SoilLayer.Const.DEFAULT_ORIGINAL_ARGB; // 标准档代表像素色
         public static final int BRIGHT_ARGB = 0xfff0f0f0; // 浅色档代表像素色
-        public static final double BOOTS_MAX_HEIGHT = 4.5; // 标准护甲靴子覆盖的最高侧面高度
-        public static final double LEGGINGS_MIN_HEIGHT = 2.5; // 标准护甲护腿覆盖的最低侧面高度
+        public static final double BOOTS_MAX_HEIGHT = 5.5; // 标准护甲靴子覆盖的最高侧面高度
+        public static final double LEGGINGS_MIN_HEIGHT = 3.5; // 标准护甲护腿覆盖的最低侧面高度
 
         private Const() {}
     }
@@ -41,10 +41,10 @@ public final class SkinMask {
         private OuterState() {}
     }
 
-    private final byte[] innerTiers;
-    private final byte[] outerStates;
     public final boolean leftOuter;
     public final boolean rightOuter;
+    private final byte[] innerTiers;
+    private final byte[] outerStates;
 
     // 构造经校验的不可变皮肤遮罩对象
     private SkinMask(byte[] innerTiers, byte[] outerStates, boolean leftOuter, boolean rightOuter) {
@@ -61,6 +61,7 @@ public final class SkinMask {
 
         for (int i = 0; i < LegPixel.Const.COUNT; i++) {
             inner[i] = tierOf(state.inner.original[i]);
+            // 透明状态占用首档，可见外层顺延编码
             outer[i] = state.outer.exists(i) ? (byte) (tierOf(state.outer.original[i]) + 1) : OuterState.TRANSPARENT;
         }
         return new SkinMask(inner, outer, state.leftOuter, state.rightOuter);
@@ -95,11 +96,14 @@ public final class SkinMask {
         // 将左右裤腿外层显示状态打包进首字节低位
         data[0] = (byte) ((leftOuter ? Const.FLAG_LEFT_OUTER : 0) | (rightOuter ? Const.FLAG_RIGHT_OUTER : 0));
         for (int i = 0; i < Const.PIXEL_BYTES; i++) {
+            // 每个字节对应相邻两个像素
             even = i * 2;
             odd = even + 1;
             // 低半字节和高半字节各自存放一个像素的内层档位与外层状态
             low = (innerTiers[even] << 2) | outerStates[even];
+            // 奇数像素占高半字节
             high = (innerTiers[odd] << 2) | outerStates[odd];
+            // 合并两组内外层特征
             data[Const.HEADER_BYTES + i] = (byte) ((high << 4) | low);
         }
         return data;
@@ -122,30 +126,37 @@ public final class SkinMask {
             throw new IOException("Invalid skin mask length");
         }
         flags = Byte.toUnsignedInt(data[0]);
+        // 拒绝未定义的头部标志
         if ((flags & ~Const.FLAG_MASK) != 0) {
             throw new IOException("Invalid skin mask flags");
         }
         inner = new byte[LegPixel.Const.COUNT];
         outer = new byte[LegPixel.Const.COUNT];
         for (int i = 0; i < Const.PIXEL_BYTES; i++) {
+            // 从无符号字节拆出两个像素
             packed = Byte.toUnsignedInt(data[Const.HEADER_BYTES + i]);
             low = packed & 0x0f;
             high = packed >>> 4;
+            // 提取各像素的内层色阶
             innerLow = low >>> 2;
             innerHigh = high >>> 2;
             if (innerLow > Tier.BRIGHT || innerHigh > Tier.BRIGHT) {
                 throw new IOException("Invalid skin mask tier");
             }
+            // 还原连续像素下标
             even = i * 2;
             odd = even + 1;
             inner[even] = (byte) innerLow;
+            // 低位保存外层透明度与色阶
             outer[even] = (byte) (low & 0x03);
             inner[odd] = (byte) innerHigh;
+            // 提取奇数像素的外层特征
             outer[odd] = (byte) (high & 0x03);
         }
         return new SkinMask(
             inner,
             outer,
+            // 分别恢复左右裤腿开关
             (flags & Const.FLAG_LEFT_OUTER) != 0,
             (flags & Const.FLAG_RIGHT_OUTER) != 0
         );
@@ -159,6 +170,7 @@ public final class SkinMask {
             state.inner.original[i] = argbForTier(innerTiers[i]);
             state.outer.original[i] = outerStates[i] == OuterState.TRANSPARENT
                 ? 0
+                // 跳过透明状态还原可见色阶
                 : argbForTier(outerStates[i] - 1);
         }
         state.inner.sampled = true;
@@ -197,6 +209,7 @@ public final class SkinMask {
     public int hashCode() {
         int result = Boolean.hashCode(leftOuter);
 
+        // 合并裤腿开关与像素特征哈希
         result = 31 * result + Boolean.hashCode(rightOuter);
         result = 31 * result + Arrays.hashCode(innerTiers);
         result = 31 * result + Arrays.hashCode(outerStates);

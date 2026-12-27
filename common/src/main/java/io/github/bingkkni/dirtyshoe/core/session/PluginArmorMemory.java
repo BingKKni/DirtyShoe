@@ -102,11 +102,13 @@ public final class PluginArmorMemory {
 
     // 将二维区块坐标打包为长整型哈希键
     public static long chunkKey(int x, int z) {
+        // 将横坐标移入高位，屏蔽纵坐标的符号扩展以免污染高位
         return ((long) x << 32) ^ (z & 0xffffffffL);
     }
 
     // 计算三维欧氏距离平方，避免开方开销
     private static double distanceSq(double x, double y, double z, double a, double b, double c) {
+        // 累加各轴坐标差的平方，用于比较掉落物的远近
         return (x - a) * (x - a) + (y - b) * (y - b) + (z - c) * (z - c);
     }
 
@@ -151,12 +153,12 @@ public final class PluginArmorMemory {
         Set<Piece> fromPlayer = Collections.newSetFromMap(new IdentityHashMap<>());
         Map<String, ArrayDeque<Piece>> available = new HashMap<>();
         Map<String, ArrayDeque<Piece>> delayed = new HashMap<>();
-        List<Piece> candidates = new ArrayList<>(slots.size() + 2);
         Map<Integer, WorldDropSnapshot> visible;
         Map<Piece, Pending> pickups = new IdentityHashMap<>();
         Map<Integer, Drop> nextDrops = new LinkedHashMap<>();
         // 按可见槽位数预留重建后的映射空间
         Map<String, Located> nextSlots = new LinkedHashMap<>(entries.size() * 2);
+        List<Piece> candidates = new ArrayList<>(slots.size() + 2);
 
         ticks++;
         // 容器关闭或切换到另一容器时，留在旧外部容器中的护甲立即失联作废

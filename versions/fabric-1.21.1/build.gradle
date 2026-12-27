@@ -36,6 +36,7 @@ sourceSets {
     }
 }
 
+apply from: rootProject.file('gradle/modmenu.gradle')
 apply from: rootProject.file('gradle/dirtyshoe-tests.gradle')
 
 java {

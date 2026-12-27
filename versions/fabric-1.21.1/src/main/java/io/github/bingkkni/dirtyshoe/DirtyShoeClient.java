@@ -12,6 +12,7 @@ import net.fabricmc.fabric.api.client.event.lifecycle.v1.ClientTickEvents;
 import net.fabricmc.fabric.api.client.networking.v1.ClientConfigurationConnectionEvents;
 import net.fabricmc.fabric.api.client.networking.v1.ClientPlayConnectionEvents;
 import net.fabricmc.fabric.api.client.networking.v1.ClientPlayNetworking;
+import net.fabricmc.fabric.api.event.lifecycle.v1.CommonLifecycleEvents;
 import net.fabricmc.loader.api.FabricLoader;
 import net.minecraft.resources.ResourceLocation;
 import net.minecraft.world.entity.EquipmentSlot;
@@ -58,12 +59,21 @@ public final class DirtyShoeClient implements ClientModInitializer {
     public void onInitializeClient() {
         ClientRuntime.init(PLATFORM);
         ClientCommandRegistrationCallback.EVENT.register((dispatcher, registry) -> dispatcher.register(DirtyCommands.buildCommandTree()));
-        ClientPlayNetworking.registerGlobalReceiver(DirtyShoePayload.TYPE, (payload, context) -> ClientRuntime.onPayloadReceived(payload.data()));
+        // 用本次 PLAY 的监听器接收早到握手，旧监听器排队的消息不能进入新会话
+        ClientPlayConnectionEvents.INIT.register((handler, client) ->
+            ClientPlayNetworking.registerReceiver(DirtyShoePayload.TYPE, (payload, context) -> {
+                if (handler.getConnection().getPacketListener() == handler) {
+                    ClientRuntime.onPayloadReceived(handler.getConnection(), payload.data());
+                }
+            }));
         ClientLifecycleEvents.CLIENT_STOPPING.register(client -> ClientRuntime.reset("client stopping"));
         ClientPlayConnectionEvents.JOIN.register((handler, sender, client) -> ClientRuntime.onJoin(handler.getConnection()));
         ClientPlayConnectionEvents.DISCONNECT.register((handler, client) -> ClientRuntime.onDisconnect(handler.getConnection()));
         ClientConfigurationConnectionEvents.DISCONNECT.register((handler, client) -> ClientRuntime.onDisconnectedSession());
+        CommonLifecycleEvents.TAGS_LOADED.register((registries, client) -> {
+            if (client) ClientRuntime.onTagsLoaded();
+        });
         ClientTickEvents.END_CLIENT_TICK.register(ClientRuntime::onClientTick);
-        ClientRuntime.LOG.info("物理灰尘 / DirtyShoe 1.0.2 initialized for Fabric 1.21.1");
+        ClientRuntime.LOG.info("物理灰尘 / DirtyShoe initialized for Fabric 1.21.1");
     }
 }

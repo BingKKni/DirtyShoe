@@ -24,17 +24,17 @@ public final class PermissionBridge {
     }
 
     private static volatile boolean lpChecked;
+    private static volatile boolean fabricV0Checked;
     private static volatile Method lpProviderGet;
     private static volatile Method lpGetUserManager;
     private static volatile Method lpGetUser;
     private static volatile Method lpGetCachedData;
     private static volatile Method lpGetPermissionData;
     private static volatile Method lpCheckPermission;
-    private static volatile boolean fabricV0Checked;
     private static volatile Method fabricV0GetPermValue;
-    private static final ConcurrentHashMap<Class<?>, BukkitEntityGetter> BUKKIT_GETTERS = new ConcurrentHashMap<>();
-    private static final ConcurrentHashMap<Class<?>, PermissibleAccessor> PERMISSIBLE_CACHE = new ConcurrentHashMap<>();
-    private static final ConcurrentHashMap<Class<?>, SpongeAccessor> SPONGE_CACHE = new ConcurrentHashMap<>();
+    private static final ConcurrentHashMap<Class<?>, BukkitEntityGetter> BUKKIT_GETTERS = new ConcurrentHashMap<>(); // 按实体类型缓存 Bukkit 获取方法
+    private static final ConcurrentHashMap<Class<?>, PermissibleAccessor> PERMISSIBLE_CACHE = new ConcurrentHashMap<>(); // 按权限对象类型缓存权限查询方法
+    private static final ConcurrentHashMap<Class<?>, SpongeAccessor> SPONGE_CACHE = new ConcurrentHashMap<>(); // 按主体类型缓存 Sponge 权限接口
 
     private PermissionBridge() {}
 

@@ -18,7 +18,12 @@ public final class DirtyMessages {
         String tr(String key, Object... args);
     }
 
-    private static final IntPredicate ALL_PIXELS = i -> true; // 统计全腿有效像素的复用谓词
+    // 消息统计范围
+    private static final class Const {
+        private static final IntPredicate ALL_PIXELS = i -> true; // 统计全腿有效像素的复用谓词
+
+        private Const() {}
+    }
 
     private DirtyMessages() {}
 
@@ -27,15 +32,18 @@ public final class DirtyMessages {
         return (key, args) -> ServerI18n.tr(locale, key, args);
     }
 
-    // 生成无标题无前缀的五条指令帮助菜单
-    public static List<String> help(Translator tr) {
-        return List.of(
+    // 生成无标题无前缀的指令帮助菜单
+    public static List<String> help(Translator tr, boolean server) {
+        List<String> lines = new ArrayList<>(List.of(
             "§a/dirtyshoe current §7- §f" + tr.tr("dirtyshoe.menu.current"),
-            "§a/dirtyshoe armorcheck <enable|disable> §7- §f" + tr.tr("dirtyshoe.menu.armorcheck"),
+            "§a/dirtyshoe set armorcheck <enable|disable> §7- §f" + tr.tr("dirtyshoe.menu.armorcheck"),
             "§a/dirtyshoe set coverage <0%~100%> §7- §f" + tr.tr("dirtyshoe.menu.coverage"),
             "§a/dirtyshoe set concentration <0%~100%> §7- §f" + tr.tr("dirtyshoe.menu.concentration"),
-            "§a/dirtyshoe effect <wet|dry> <0~255> " + tr.tr("dirtyshoe.menu.effect_arg") + " §7- §f" + tr.tr("dirtyshoe.menu.effect")
-        );
+            "§a/dirtyshoe set effect <wet|dry> " + tr.tr("dirtyshoe.menu.effect_arg") + " [0~255] [hideParticles] §7- §f" + tr.tr("dirtyshoe.menu.effect"),
+            "§a/dirtyshoe set effect <wet|dry> clear"
+        ));
+        if (server) lines.add("§a/dirtyshoe reload §7- §f" + tr.tr("dirtyshoe.menu.reload"));
+        return lines;
     }
 
     // 生成当前综合倍率、护甲开关、各图层覆盖率与手动效果状态行列表
@@ -45,7 +53,7 @@ public final class DirtyMessages {
         // 结合当前暴露腿部底色的平均显色系数得出有效沾灰倍率
         lines.add(tr.tr(
             "dirtyshoe.status.multiplier",
-            SurfaceRules.pct(currentMultiplier * soil.meanColor(ALL_PIXELS)),
+            SurfaceRules.pct(currentMultiplier * soil.meanColor(Const.ALL_PIXELS)),
             SurfaceRules.number(ground),
             SurfaceRules.pct(climate.wet),
             SurfaceRules.pct(climate.dry)
@@ -62,11 +70,11 @@ public final class DirtyMessages {
 
     // 追加单个存在有效像素的图层状态行
     private static void appendLayer(List<String> lines, Translator tr, String nameKey, SoilLayer layer) {
-        if (layer == null || layer.count(ALL_PIXELS) == 0) return;
+        if (layer == null || layer.count(Const.ALL_PIXELS) == 0) return;
         lines.add(tr.tr(
             "dirtyshoe.status.layer",
             tr.tr(nameKey),
-            SurfaceRules.pct(layer.coverage(ALL_PIXELS)),
+            SurfaceRules.pct(layer.coverage(Const.ALL_PIXELS)),
             SurfaceRules.pct(layer.concentration())
         ));
     }
@@ -159,8 +167,18 @@ public final class DirtyMessages {
         return tr.tr("dirtyshoe.command.applied");
     }
 
-    // 协议版本不匹配软降级提示
-    public static String protocolMismatch(Translator tr) {
-        return tr.tr("dirtyshoe.command.protocol_mismatch");
+    // 指令语法错误
+    public static String invalidSyntax(Translator tr) {
+        return tr.tr("dirtyshoe.command.invalid_syntax");
+    }
+
+    // 重载成功
+    public static String reloaded(Translator tr) {
+        return tr.tr("dirtyshoe.command.reloaded");
+    }
+
+    // 重载失败
+    public static String reloadFailed(Translator tr) {
+        return tr.tr("dirtyshoe.command.reload_failed");
     }
 }

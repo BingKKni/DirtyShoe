@@ -34,9 +34,11 @@ public record LegPixel(
     public static final double[] GROUND_WEIGHTS = new double[Const.COUNT]; // 各像素地表沾灰权重查表
 
     static {
+        LegPixel pixel;
+
         // 展平为原始类型数组，避免高频物理循环反复拆解记录对象
         for (int i = 0; i < Const.COUNT; i++) {
-            var pixel = ALL.get(i);
+            pixel = ALL.get(i);
             LEGS[i] = pixel.leg;
             HEIGHTS[i] = pixel.height;
             GROUND_WEIGHTS[i] = pixel.groundWeight;
@@ -83,6 +85,7 @@ public record LegPixel(
                             case 2 -> a;
                             default -> 2.0;
                         };
+                        // 按面序展开侧面纹理列，将自上而下的行号换算为离地高度
                         pixels.add(create(leg, face * 4 + x, 4 + y, px, 11.5 - y, pz, false));
                     }
                 }
@@ -91,6 +94,7 @@ public record LegPixel(
             for (int side = 0; side < 2; side++) {
                 for (int z = 0; z < 4; z++) {
                     for (int x = 0; x < 4; x++) {
+                        // 顶面与脚底共用居中坐标，按面选择纹理列和高度
                         pixels.add(create(leg, 4 + side * 4 + x, z, x - 1.5, side == 0 ? 12.0 : 0.0, z - 1.5, side == 1));
                     }
                 }
@@ -101,11 +105,13 @@ public record LegPixel(
 
     // 计算当前像素在标准皮肤贴图中的 U 坐标
     public int skinU(boolean outer) {
+        // 仅左腿内层需要横移到对应的纹理列
         return u + (leg == Const.LEG_LEFT && !outer ? 16 : 0);
     }
 
     // 计算当前像素在标准皮肤贴图中的 V 坐标
     public int skinV(boolean outer) {
+        // 右腿按内外层选择行偏移，左腿两层共用起始行
         return v + (leg == Const.LEG_RIGHT ? (outer ? 32 : 16) : 48);
     }
 }

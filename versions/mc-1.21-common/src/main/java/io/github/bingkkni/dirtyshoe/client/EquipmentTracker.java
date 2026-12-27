@@ -30,7 +30,6 @@ import net.minecraft.world.item.component.CustomData;
 public final class EquipmentTracker extends EquipmentCache {
     // 护甲 ID 键名、签名缓存上限与装备槽位常量
     public static final class Const {
-        public static final String ARMOR_ID_KEY = "dirtyshoe_id"; // 服务端写入物品自定义数据的唯一 ID 键名
         public static final int SIGNATURE_CACHE_LIMIT = 512; // 规范签名 LRU 缓存最大条目数
         public static final EquipmentSlot[] ARMOR_SLOTS = {EquipmentSlot.FEET, EquipmentSlot.LEGS}; // 参与追踪的靴子与护腿槽位
 
@@ -143,12 +142,17 @@ public final class EquipmentTracker extends EquipmentCache {
         return GameAccess.eligible(stack);
     }
 
+    // 适配本版本的字符串标签读取接口
+    static String stringValue(CompoundTag tag, String key) {
+        return GameAccess.armorId(tag, key);
+    }
+
     // 读取并缓存服务端写入的护甲唯一 ID
     public static String serverId(ItemStack stack) {
         CustomData data = stack.get(DataComponents.CUSTOM_DATA);
 
         if (data == null) return "";
-        return SERVER_ID_CACHE.computeIfAbsent(data, d -> GameAccess.armorId(d.copyTag(), Const.ARMOR_ID_KEY));
+        return SERVER_ID_CACHE.computeIfAbsent(data, d -> ArmorTags.read(d.copyTag()));
     }
 
     // 使用当前客户端世界注册表计算护甲规范签名
@@ -185,7 +189,7 @@ public final class EquipmentTracker extends EquipmentCache {
         return computed;
     }
 
-    // 剥离耐久度与 dirtyshoe_id 后将全部数据组件规范序列化并做 SHA-256 哈希
+    // 剥离耐久度与护甲标识后将全部数据组件规范序列化并做 SHA-256 哈希
     private static String computeCanonicalSignature(ItemStack stack, HolderLookup.Provider registries) {
         ItemStack copy = stack.copy();
         CustomData data;
@@ -197,7 +201,7 @@ public final class EquipmentTracker extends EquipmentCache {
         data = copy.get(DataComponents.CUSTOM_DATA);
         if (data != null) {
             tag = data.copyTag();
-            tag.remove(Const.ARMOR_ID_KEY);
+            ArmorTags.strip(tag);
             if (tag.isEmpty()) copy.remove(DataComponents.CUSTOM_DATA);
             else copy.set(DataComponents.CUSTOM_DATA, CustomData.of(tag));
         }

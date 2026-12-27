@@ -1,6 +1,9 @@
 package io.github.bingkkni.dirtyshoe.client;
 
+import io.github.bingkkni.dirtyshoe.core.protocol.DirtyShoeCodec;
 import io.github.bingkkni.dirtyshoe.core.physics.SoilLayer;
+import io.github.bingkkni.dirtyshoe.core.physics.SoilState;
+import io.github.bingkkni.dirtyshoe.core.protocol.DirtyShoeProtocol;
 import io.github.bingkkni.dirtyshoe.core.session.PluginArmorMemory;
 import java.util.ArrayList;
 import java.util.IdentityHashMap;
@@ -29,6 +32,8 @@ public abstract class EquipmentCache {
     public final PluginArmorMemory pluginMemory = new PluginArmorMemory();
     final IdentityHashMap<ItemStack, Piece> equipped = new IdentityHashMap<>();
     private final Map<String, Piece> pieces = new LinkedHashMap<>(16, 0.75f, true);
+    private Piece boots;
+    private Piece leggings;
     boolean synced;
 
     // 首次进入服务端权威模式时清除单边模式的临时追踪记录
@@ -49,6 +54,8 @@ public abstract class EquipmentCache {
         pluginMemory.clearAll();
         pieces.clear();
         equipped.clear();
+        boots = null;
+        leggings = null;
         synced = false;
     }
 
@@ -56,12 +63,16 @@ public abstract class EquipmentCache {
     public static boolean matches(ItemStack stack, String remoteId) {
         String id = EquipmentTracker.serverId(stack);
 
-        return remoteId == null || remoteId.isBlank() || id.isBlank() || id.equals(remoteId);
+        return remoteId == null || remoteId.isBlank() || id.isBlank() || id.equals(DirtyShoeCodec.normalizeArmorId(remoteId));
     }
 
     // 同一标识始终复用原对象，供渲染层按 ID 读取脏污层
     final Piece piece(String id) {
-        Piece result = pieces.computeIfAbsent(id, key -> new Piece(key, new SoilLayer()));
+        Piece result;
+
+        id = DirtyShoeCodec.normalizeArmorId(id);
+        if (id == null) return null;
+        result = pieces.computeIfAbsent(id, key -> new Piece(key, new SoilLayer()));
 
         trim();
         return result;
@@ -69,8 +80,27 @@ public abstract class EquipmentCache {
 
     // 按服务端权威视觉包刷新缓存中的单件护甲脏污层
     public void applyRemoteArmor(String id, SoilLayer visual) {
-        if (id == null || id.isBlank()) return;
-        piece(id).soil().copyVisualIfChanged(visual);
+        Piece current = piece(id);
+
+        if (current != null) current.soil().copyVisualIfChanged(visual);
+    }
+
+    // 更换或卸下装备时先清除旧件的可视污渍，避免本地槽位包晚到时仍显示旧图
+    final void applySelfArmor(SoilState soil, DirtyShoeProtocol.RemoteVisual visual) {
+        boots = updateSlot(boots, visual.bootsId(), visual.bootsVisual());
+        leggings = updateSlot(leggings, visual.leggingsId(), visual.leggingsVisual());
+        soil.boots = boots == null ? null : boots.soil();
+        soil.leggings = leggings == null ? null : leggings.soil();
+    }
+
+    // 空标识不创建缓存条目，同一护甲沿用已采样的底图
+    private Piece updateSlot(Piece previous, String id, SoilLayer visual) {
+        Piece current = piece(id);
+
+        if (previous != null && previous != current) previous.soil().copyVisualIfChanged(null);
+        if (current == null) return null;
+        current.soil().copyVisualIfChanged(visual);
+        return current;
     }
 
     // 淘汰最久未访问的非穿戴护甲缓存条目

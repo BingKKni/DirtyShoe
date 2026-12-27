@@ -3,6 +3,8 @@ package io.github.bingkkni.dirtyshoe.core.storage;
 import io.github.bingkkni.dirtyshoe.core.protocol.DirtyShoeCodec;
 import java.io.IOException;
 import java.nio.file.Path;
+import java.util.HashSet;
+import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.function.BiConsumer;
@@ -20,6 +22,7 @@ public final class ClientLocalStorage {
 
     private final Path root;
     private final BiConsumer<String, Throwable> warning;
+    private final Set<Path> damaged = new HashSet<>();
     private volatile CompletableFuture<Boolean> pendingSave = CompletableFuture.completedFuture(true);
 
     // 绑定游戏目录与异常警告回调
@@ -37,11 +40,17 @@ public final class ClientLocalStorage {
     public DirtyShoeCodec.ClientServerPersistenceData load(String serverAddress, UUID uuid) {
         byte[] data;
         Path file = path(serverAddress, uuid);
+        DirtyShoeCodec.ClientServerPersistenceData loaded;
 
+        flushPending();
         try {
             data = WorldDirtyStorage.readBounded(file);
-            return data == null ? null : DirtyShoeCodec.decodeClientServerData(data);
+            loaded = data == null ? null : DirtyShoeCodec.decodeClientServerData(data);
+            // 仅在重读成功或确认文件已移除后恢复该玩家在此服务器的写入
+            damaged.remove(file);
+            return loaded;
         } catch (IOException | RuntimeException ex) {
+            damaged.add(file);
             warning.accept("Cannot load " + file, ex);
             return null;
         }
@@ -51,6 +60,7 @@ public final class ClientLocalStorage {
     public boolean save(String serverAddress, UUID uuid, DirtyShoeCodec.ClientServerPersistenceData data) {
         Path file = path(serverAddress, uuid);
 
+        if (damaged.contains(file)) return false;
         flushPending();
         try {
             AtomicFiles.writeAtomic(file, DirtyShoeCodec.encodeClientServerData(data));
@@ -67,6 +77,7 @@ public final class ClientLocalStorage {
         Path file = path(serverAddress, uuid);
         CompletableFuture<Boolean> future;
 
+        if (damaged.contains(file)) return CompletableFuture.completedFuture(false);
         try {
             encoded = DirtyShoeCodec.encodeClientServerData(data);
         } catch (IOException | RuntimeException ex) {
@@ -88,6 +99,6 @@ public final class ClientLocalStorage {
 
     // 等待上一次挂起的异步保存完成，避免退服同步写盘与后台写盘竞争
     public void flushPending() {
-        pendingSave.join();
+        if (!AtomicFiles.isIoThread()) pendingSave.join();
     }
 }

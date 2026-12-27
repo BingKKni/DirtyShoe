@@ -11,6 +11,7 @@ public final class MediumContact {
     }
 
     public final boolean[] water = new boolean[LegPixel.Const.COUNT];
+    public final boolean[] cauldron = new boolean[LegPixel.Const.COUNT]; // 清水中落在炼药锅内腔的像素子集
     public final boolean[] lava = new boolean[LegPixel.Const.COUNT];
     public final boolean[] dirty = new boolean[LegPixel.Const.COUNT];
     public final boolean[] snow = new boolean[LegPixel.Const.COUNT];

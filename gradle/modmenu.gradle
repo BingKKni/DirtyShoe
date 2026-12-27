@@ -1,0 +1,14 @@
+// 接口仅供编译，不进入主源码集、运行时或发布包
+def api = tasks.register('compileModMenuApi', JavaCompile) {
+    source rootProject.file('versions/modmenu-api/src/main/java')
+    classpath = files(provider { configurations.compileClasspath.files - destinationDirectory.get().asFile })
+    destinationDirectory = layout.buildDirectory.dir('classes/modmenu-api')
+    javaCompiler = javaToolchains.compilerFor(java.toolchain)
+    options.encoding = 'UTF-8'
+    options.compilerArgs.add('-proc:none')
+}
+
+sourceSets.main.java.srcDir rootProject.file('versions/mc-client-common/src/modmenu/java')
+dependencies {
+    compileOnly files(api.flatMap { it.destinationDirectory })
+}

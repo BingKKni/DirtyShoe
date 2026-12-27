@@ -23,6 +23,7 @@ sourceSets {
             rootProject.file('versions/mc-server-common/src/brigadier/java'),
             rootProject.file('versions/mc-client-common/src/main/java'),
             rootProject.file('versions/mc-client-common/src/modern/java'),
+            rootProject.file('versions/mc-client-common/src/screen/java'),
             rootProject.file('versions/mc-1.21-common/src/main/java'),
             rootProject.file('versions/fabric-1.21-common/src/main/java'),
             rootProject.file('versions/mc-1.21.11-common/src/main/java'),
@@ -36,6 +37,7 @@ sourceSets {
     }
 }
 
+apply from: rootProject.file('gradle/modmenu.gradle')
 apply from: rootProject.file('gradle/dirtyshoe-tests.gradle')
 
 java {

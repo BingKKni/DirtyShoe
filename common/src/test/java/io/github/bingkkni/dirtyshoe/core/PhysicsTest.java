@@ -1,5 +1,6 @@
 package io.github.bingkkni.dirtyshoe.core;
 
+import io.github.bingkkni.dirtyshoe.core.storage.DirtyShoeConfig.RainSettings;
 import io.github.bingkkni.dirtyshoe.core.physics.Climate;
 import io.github.bingkkni.dirtyshoe.core.physics.LegKinematics;
 import io.github.bingkkni.dirtyshoe.core.physics.LegPixel;
@@ -10,6 +11,7 @@ import io.github.bingkkni.dirtyshoe.core.physics.SoilLayer;
 import io.github.bingkkni.dirtyshoe.core.physics.SoilState;
 import io.github.bingkkni.dirtyshoe.core.physics.SurfaceRules;
 import io.github.bingkkni.dirtyshoe.core.protocol.DirtyShoeCodec;
+import io.github.bingkkni.dirtyshoe.core.protocol.DirtyShoeProtocol;
 import io.github.bingkkni.dirtyshoe.core.session.CommandInput;
 import java.io.IOException;
 import java.util.Arrays;
@@ -24,6 +26,33 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 // 验证沾染、清洗、气候与地表规则
 class PhysicsTest {
+    // 岩浆防护饱和时无法通过合成强度区分常驻干燥维度
+    @Test
+    void saturatedLavaPreservesDimensionDryAcrossSnapshots() throws IOException {
+        Climate climate = new Climate();
+        Climate restored = new Climate();
+        RainSettings settings = new RainSettings();
+        Climate.Snapshot snapshot;
+        DirtyShoeProtocol.SelfState state;
+        DirtyShoeCodec.PlayerPersistenceData data;
+
+        climate.tick(20, false, true, false, 0, 0, 0.5, false, 0, settings);
+        climate.tick(0.01, false, false, false, 0, 0, 0.5, false, 0, settings);
+        snapshot = climate.snapshot();
+        assertFalse(snapshot.wasLava());
+        assertTrue(snapshot.dimensionDry());
+        assertEquals(1.0, snapshot.lavaProtection());
+        restored.restore(snapshot);
+        assertEquals(Climate.Const.PERMANENT, restored.remaining(false));
+        state = (DirtyShoeProtocol.SelfState) DirtyShoeProtocol.decodeServer(DirtyShoeProtocol.encode(
+            new DirtyShoeProtocol.SelfState(snapshot, 1, 1, 1)));
+        assertEquals(snapshot, state.climate());
+        restored.restore(state.climate());
+        assertEquals(Climate.Const.PERMANENT, restored.remaining(false));
+        data = DirtyShoeCodec.PlayerPersistenceData.capture(new SoilState(1), restored);
+        assertEquals(snapshot, DirtyShoeCodec.decodePlayerData(DirtyShoeCodec.encodePlayerData(data)).climate());
+    }
+
     // 汇总图层浓度用于比较清洗效果
     private static double totalDepth(SoilLayer layer) {
         double sum = 0.0;
@@ -71,22 +100,22 @@ class PhysicsTest {
     void weatherUsesFiveTickClockAcrossBoundariesAndCaps() {
         Climate c = new Climate();
 
-        c.tick(0.20, false, false, false, 0.75, 1.0, true, 0.0);
+        c.tick(0.20, false, false, false, 0.75, 0.0, 0.0, true, 0.0, new RainSettings());
         assertEquals(0, c.wet);
-        c.tick(0.05, false, false, false, 0.75, 1.0, true, 0.0);
+        c.tick(0.05, false, false, false, 0.75, 0.0, 0.0, true, 0.0, new RainSettings());
         assertEquals(0.03, c.wet, 1e-8);
-        c.tick(0.15, false, false, false, 0.75, 1.0, true, 0.0);
-        c.tick(0.10, false, false, false, 0.0, 1.0, true, 0.0);
+        c.tick(0.15, false, false, false, 0.75, 0.0, 0.0, true, 0.0, new RainSettings());
+        c.tick(0.10, false, false, false, 0.0, 0.0, 0.0, true, 0.0, new RainSettings());
         assertEquals(0.015, c.wet, 1e-8);
-        c.tick(10.0, false, false, false, 0.75, 1.0, true, 0.0);
+        c.tick(10.0, false, false, false, 0.75, 0.0, 0.0, true, 0.0, new RainSettings());
         assertEquals(1.0, c.wet, 1e-8);
-        c.tick(2.0, false, false, false, 1.0, 1.0, true, 0.0);
+        c.tick(2.0, false, false, false, 1.0, 0.0, 0.0, true, 0.0, new RainSettings());
         assertEquals(1.25, c.wet, 1e-8);
-        c.tick(0.25, false, false, false, 0.75, 1.0, true, 0.0);
+        c.tick(0.25, false, false, false, 0.75, 0.0, 0.0, true, 0.0, new RainSettings());
         assertEquals(1.235, c.wet, 1e-8);
-        c.tick(5.0, false, false, false, 0.75, 1.0, true, 0.0);
+        c.tick(5.0, false, false, false, 0.75, 0.0, 0.0, true, 0.0, new RainSettings());
         assertEquals(1.0, c.wet, 1e-8);
-        c.tick(20.0, false, false, false, 0.0, 1.0, true, 0.0);
+        c.tick(20.0, false, false, false, 0.0, 0.0, 0.0, true, 0.0, new RainSettings());
         assertEquals(0.0, c.wet, 1e-8);
     }
 
@@ -96,19 +125,19 @@ class PhysicsTest {
         Climate c = new Climate();
         Climate thunder = new Climate();
 
-        c.tick(0.25, false, true, false, 0.75, 1.0, false, 0.0);
+        c.tick(0.25, false, true, false, 0.75, 0.0, 0.0, false, 0.0, new RainSettings());
         assertEquals(0.009, c.wet, 1e-8);
         assertEquals(0.045, c.dry, 1e-8);
-        c.tick(0.25, false, false, false, 0.0, 1.0, false, 0.0);
+        c.tick(0.25, false, false, false, 0.0, 0.0, 0.0, false, 0.0, new RainSettings());
         assertEquals(0.0045, c.wet, 1e-8);
         assertEquals(0.036, c.dry, 1e-8);
-        c.tick(0.25, true, false, false, 0.0, 1.0, false, 0.0);
+        c.tick(0.25, true, false, false, 0.0, 0.0, 0.0, false, 0.0, new RainSettings());
         assertEquals(0.0, c.dry, 1e-8);
-        c.tick(0.05, false, false, false, 0.0, 1.0, false, 0.0);
+        c.tick(0.05, false, false, false, 0.0, 0.0, 0.0, false, 0.0, new RainSettings());
         assertEquals(0.75, c.wet, 1e-8);
-        c.tick(10.0, false, false, false, 0.0, 1.0, false, 0.0);
+        c.tick(10.0, false, false, false, 0.0, 0.0, 0.0, false, 0.0, new RainSettings());
         assertEquals(0.5, c.wet, 1e-8);
-        thunder.tick(0.25, false, false, false, 1.0, 1.0, false, 0.0);
+        thunder.tick(0.25, false, false, false, 1.0, 0.0, 0.0, false, 0.0, new RainSettings());
         assertEquals(0.012, thunder.wet, 1e-8);
     }
 
@@ -117,19 +146,19 @@ class PhysicsTest {
     void wetGroundFormulaMatchesExamplesAndAllSurfaceTypes() {
         Climate c = new Climate();
 
-        c.wetCommand.set(2, -1);
+        c.wetCommand.set(2, -1, false);
         c.refresh();
         assertEquals(1.825, c.ordinaryMultiplier(1.1), 1e-8);
         assertEquals(1.75, c.ordinaryMultiplier(1.0), 1e-8);
         assertEquals(1.375, c.ordinaryMultiplier(0.5), 1e-8);
-        c.wetCommand.set(5, -1);
+        c.wetCommand.set(5, -1, false);
         c.refresh();
         assertEquals(4.09375, c.ordinaryMultiplier(1.1), 1e-8);
-        c.dryCommand.set(2, -1);
+        c.dryCommand.set(2, -1, false);
         c.refresh();
         assertEquals(4.09375 * 0.5, c.ordinaryMultiplier(1.1), 1e-8);
-        c.wetCommand.set(0, 0);
-        c.dryCommand.set(0, 0);
+        c.wetCommand.set(0, 0, false);
+        c.dryCommand.set(0, 0, false);
         c.refresh();
         assertEquals(1.1, c.ordinaryMultiplier(1.1), 1e-8);
         assertEquals(0.5, c.ordinaryMultiplier(0.5), 1e-8);
@@ -243,16 +272,16 @@ class PhysicsTest {
     void rainAndWetnessTakeMaximumAndDecayContinuously() {
         Climate c = new Climate();
 
-        c.tick(0.05, true, false, false, 0.0, 1.0, true, 0.0);
-        c.tick(0.05, false, false, false, 0.0, 1.0, true, 0.0);
+        c.tick(0.05, true, false, false, 0.0, 0.0, 0.0, true, 0.0, new RainSettings());
+        c.tick(0.05, false, false, false, 0.0, 0.0, 0.0, true, 0.0, new RainSettings());
         assertEquals(0.75, c.wet, 1e-8);
-        c.tick(3.0, false, false, false, 0.0, 1.0, true, 0.0);
+        c.tick(3.0, false, false, false, 0.0, 0.0, 0.0, true, 0.0, new RainSettings());
         assertEquals(0.5, c.wet, 1e-8);
-        c.tick(12.0, false, false, false, 0.0, 1.0, true, 0.0);
+        c.tick(12.0, false, false, false, 0.0, 0.0, 0.0, true, 0.0, new RainSettings());
         assertEquals(0.3, c.wet, 1e-8);
-        c.tick(1.0, false, false, false, 1.0, 1.0, true, 0.0);
+        c.tick(1.0, false, false, false, 1.0, 0.0, 0.0, true, 0.0, new RainSettings());
         assertEquals(0.3 - 0.3 / 45.0, c.wet, 1e-8);
-        c.tick(7.0, false, false, false, 1.0, 1.0, true, 0.0);
+        c.tick(7.0, false, false, false, 1.0, 0.0, 0.0, true, 0.0, new RainSettings());
         assertEquals(1.25, c.wet, 1e-8);
         assertEquals(3.8125, c.ordinaryMultiplier(1.0), 1e-8);
         assertEquals(0.35, Climate.decay(12.0, 0.75), 1e-8);
@@ -263,17 +292,17 @@ class PhysicsTest {
     void displayRoundingDoesNotQuantizeTheNetherOrManualComparison() {
         Climate c = new Climate();
 
-        c.tick(0.05, false, false, false, 0.0, 0.35, true, 0.0);
+        c.tick(0.05, false, false, false, 0.0, 0.0, 0.65, true, 0.0, new RainSettings());
         assertEquals(3, Climate.level(c.dry));
         assertEquals(0.35, c.ordinaryMultiplier(1.0), 1e-8);
-        c.dryCommand.set(3, -1);
+        c.dryCommand.set(3, -1, false);
         c.refresh();
         assertEquals(0.25, c.ordinaryMultiplier(1.0), 1e-8);
-        c.wetCommand.set(5, -1);
-        c.dryCommand.set(2, -1);
-        c.tick(0.05, false, false, false, 0.0, 1.0, true, 0.0);
+        c.wetCommand.set(5, -1, false);
+        c.dryCommand.set(2, -1, false);
+        c.tick(0.05, false, false, false, 0.0, 0.0, 0.0, true, 0.0, new RainSettings());
         assertEquals(1.90625, c.ordinaryMultiplier(1.0), 1e-8);
-        c.dryCommand.set(255, -1);
+        c.dryCommand.set(255, -1, false);
         c.refresh();
         assertEquals(0.0, c.ordinaryMultiplier(1.0));
     }
@@ -283,15 +312,15 @@ class PhysicsTest {
     void hiddenManualEffectKeepsItsOwnCountdownAndReturnsAfterEnvironmentWeakens() {
         Climate c = new Climate();
 
-        c.wetCommand.set(2, 120.0);
-        c.tick(8.0, false, false, false, 1.0, 1.0, true, 0.0);
+        c.wetCommand.set(2, 120.0, false);
+        c.tick(8.0, false, false, false, 1.0, 0.0, 0.0, true, 0.0, new RainSettings());
         assertEquals(1.25, c.wet);
         assertEquals(112.0, c.wetCommand.remaining);
-        c.tick(0.05, false, false, false, 0.0, 1.0, true, 0.0);
-        c.tick(20.0, false, false, false, 0.0, 1.0, true, 0.0);
+        c.tick(0.05, false, false, false, 0.0, 0.0, 0.0, true, 0.0, new RainSettings());
+        c.tick(20.0, false, false, false, 0.0, 0.0, 0.0, true, 0.0, new RainSettings());
         assertEquals(0.5, c.wet);
         assertEquals(2, c.wetCommand.level);
-        c.tick(100.0, false, false, false, 0.0, 1.0, true, 0.0);
+        c.tick(100.0, false, false, false, 0.0, 0.0, 0.0, true, 0.0, new RainSettings());
         assertEquals(0, c.wetCommand.level);
         assertEquals(0.0, c.wet);
     }
@@ -301,17 +330,17 @@ class PhysicsTest {
     void lavaBuildsGraduallyAndWaterQuenchesIt() {
         Climate c = new Climate();
 
-        c.tick(0.20, false, true, false, 0.0, 1.0, true, 0.0);
+        c.tick(0.20, false, true, false, 0.0, 0.0, 0.0, true, 0.0, new RainSettings());
         assertEquals(1.0, c.ordinaryMultiplier(1.0));
-        c.tick(0.05, false, true, false, 0.0, 1.0, true, 0.0);
+        c.tick(0.05, false, true, false, 0.0, 0.0, 0.0, true, 0.0, new RainSettings());
         assertEquals(0.85, c.ordinaryMultiplier(1.0), 1e-8);
-        c.tick(1.5, false, true, false, 0.0, 1.0, true, 0.0);
+        c.tick(1.5, false, true, false, 0.0, 0.0, 0.0, true, 0.0, new RainSettings());
         assertEquals(1.0, c.dry, 1e-8);
-        c.tick(0.25, false, false, false, 0.0, 1.0, true, 0.0);
+        c.tick(0.25, false, false, false, 0.0, 0.0, 0.0, true, 0.0, new RainSettings());
         assertEquals(0.97, c.dry, 1e-8);
-        c.tick(0.25, true, false, true, 0.0, 1.0, true, 0.0);
+        c.tick(0.25, true, false, true, 0.0, 0.0, 0.0, true, 0.0, new RainSettings());
         assertEquals(0.845, c.dry, 1e-8);
-        c.tick(1.75, true, false, true, 0.0, 1.0, true, 0.0);
+        c.tick(1.75, true, false, true, 0.0, 0.0, 0.0, true, 0.0, new RainSettings());
         assertEquals(0.0, c.dry, 1e-8);
     }
 
@@ -409,26 +438,26 @@ class PhysicsTest {
         Climate c = new Climate();
         Climate still = new Climate();
 
-        c.tick(0.05, false, false, false, 0.0, 1.0, true, 0.5);
+        c.tick(0.05, false, false, false, 0.0, 0.0, 0.0, true, 0.5, new RainSettings());
         assertEquals(0.5, c.wet, 1e-8);
         assertEquals(2, Climate.level(c.wet));
         assertEquals(-1.0, c.remaining(true), 1e-8);
-        c.tick(0.20, false, false, false, 0.0, 1.0, true, 0.3);
+        c.tick(0.20, false, false, false, 0.0, 0.0, 0.0, true, 0.3, new RainSettings());
         assertEquals(0.475, c.wet, 1e-8);
         assertEquals(-1.0, c.remaining(true), 1e-8);
-        c.tick(2.0, false, false, false, 0.0, 1.0, true, 0.3);
+        c.tick(2.0, false, false, false, 0.0, 0.0, 0.0, true, 0.3, new RainSettings());
         assertEquals(0.3, c.wet, 1e-8);
         assertEquals(-1.0, c.remaining(true), 1e-8);
-        c.tick(1.0, false, false, false, 0.0, 1.0, true, 0.0);
+        c.tick(1.0, false, false, false, 0.0, 0.0, 0.0, true, 0.0, new RainSettings());
         assertEquals(0.2, c.wet, 1e-8);
         assertEquals(2.0, c.remaining(true), 1e-8);
-        c.tick(2.0, false, false, false, 0.0, 1.0, true, 0.0);
+        c.tick(2.0, false, false, false, 0.0, 0.0, 0.0, true, 0.0, new RainSettings());
         assertEquals(0.0, c.wet, 1e-8);
-        still.tick(0.05, false, false, false, 0.0, 1.0, false, 0.5);
+        still.tick(0.05, false, false, false, 0.0, 0.0, 0.0, false, 0.5, new RainSettings());
         assertEquals(0.5, still.wet, 1e-8);
-        still.tick(0.20, false, false, false, 0.0, 1.0, false, 0.0);
+        still.tick(0.20, false, false, false, 0.0, 0.0, 0.0, false, 0.0, new RainSettings());
         assertEquals(0.4925, still.wet, 1e-8);
-        still.tick(0.75, false, false, false, 0.0, 1.0, false, 0.0);
+        still.tick(0.75, false, false, false, 0.0, 0.0, 0.0, false, 0.0, new RainSettings());
         assertEquals(0.47, still.wet, 1e-8);
         assertEquals(4.75, still.remaining(true), 1e-8);
     }
@@ -585,7 +614,7 @@ class PhysicsTest {
         assertTrue(CommandInput.parsePercent("NaN").isEmpty());
         assertEquals(-1.0, CommandInput.parseDuration("infinity").orElseThrow(), 1e-8);
         assertEquals(60.0, CommandInput.parseDuration("60").orElseThrow(), 1e-8);
-        assertTrue(CommandInput.parseDuration("0").isEmpty());
+        assertEquals(0.0, CommandInput.parseDuration("0").orElseThrow());
         assertTrue(CommandInput.parseDuration("-5").isEmpty());
         assertTrue(CommandInput.validRatio(0.5));
         assertFalse(CommandInput.validRatio(1.5));
@@ -606,13 +635,13 @@ class PhysicsTest {
         SoilState soil = new SoilState(7L);
         List<String> blocks = List.of("minecraft:grass_block", "minecraft:glass", "minecraft:mud");
 
-        climate.tick(0.05, true, false, false, 0, 1, true, 0);
-        climate.tick(0.05, false, false, false, 0, 1, true, 0);
+        climate.tick(0.05, true, false, false, 0, 0.0, 0.0, true, 0, new RainSettings());
+        climate.tick(0.05, false, false, false, 0, 0.0, 0.0, true, 0, new RainSettings());
         assertEquals(remaining, climate.remaining(true), 1e-9);
         for (int i = 0; i < 2000; i++) {
             previous = climate.remaining(true);
             moving = i % 2 == 0;
-            climate.tick(0.05, false, false, false, 0, 1, moving, 0);
+            climate.tick(0.05, false, false, false, 0, 0.0, 0.0, moving, 0, new RainSettings());
             // 相同位置的地面倍率只参与行走结算，残留按活动度独立衰减
             soil.walk(moving ? 0.2 : 0, climate.ordinaryMultiplier(SurfaceRules.factorByBlockName(blocks.get(i % blocks.size()))));
             remaining = Math.max(0, remaining - (moving ? 0.05 : 0.015));
@@ -633,7 +662,7 @@ class PhysicsTest {
 
         for (String block : List.of("minecraft:glass", "minecraft:mud")) {
             ground = SurfaceRules.factorByBlockName(block);
-            climate.dryCommand.set(2, 60);
+            climate.dryCommand.set(2, 60, false);
             climate.refresh();
             for (int i = 0; i < 1200; i++) {
                 assertEquals(2, Climate.level(climate.dry));
@@ -642,7 +671,7 @@ class PhysicsTest {
                 assertEquals(ground * 0.5, climate.ordinaryMultiplier(ground), 1e-9);
                 moving = i % 2 == 0;
                 soil.walk(moving ? 0.2 : 0, climate.ordinaryMultiplier(ground));
-                climate.tick(0.05, false, false, false, 0, 1, moving, 0);
+                climate.tick(0.05, false, false, false, 0, 0.0, 0.0, moving, 0, new RainSettings());
             }
             assertEquals(0, climate.dryCommand.level);
             assertEquals(0, climate.remaining(false));
@@ -656,14 +685,14 @@ class PhysicsTest {
 
         for (double dimension : new double[]{0.35, 0.4}) {
             climate.clear();
-            climate.tick(2, false, true, false, 0, dimension, true, 0);
+            climate.tick(2, false, true, false, 0, 0.0, 1.0 - dimension, true, 0, new RainSettings());
             assertEquals(1, climate.dry);
             for (int i = 0; i < 200; i++) {
-                climate.tick(0.05, false, false, false, 0, dimension, true, 0);
+                climate.tick(0.05, false, false, false, 0, 0.0, 1.0 - dimension, true, 0, new RainSettings());
                 assertEquals(Climate.Const.PERMANENT, climate.remaining(false));
             }
             assertEquals(1 - dimension, climate.dry, 1e-9);
-            climate.tick(0.05, false, false, false, 0, 1, true, 0);
+            climate.tick(0.05, false, false, false, 0, 0.0, 0.0, true, 0, new RainSettings());
             assertEquals(0, climate.remaining(false));
         }
     }
@@ -675,19 +704,19 @@ class PhysicsTest {
         Climate climate = new Climate();
         Climate.Snapshot initial = climate.snapshot();
 
-        climate.tick(Double.NaN, true, false, false, 1, 1, true, 0);
-        climate.tick(Double.POSITIVE_INFINITY, true, false, false, 1, 1, true, 0);
-        climate.tick(-1, true, false, false, 1, 1, true, 0);
+        climate.tick(Double.NaN, true, false, false, 1, 0.0, 0.0, true, 0, new RainSettings());
+        climate.tick(Double.POSITIVE_INFINITY, true, false, false, 1, 0.0, 0.0, true, 0, new RainSettings());
+        climate.tick(-1, true, false, false, 1, 0.0, 0.0, true, 0, new RainSettings());
         assertEquals(initial, climate.snapshot());
         assertTrue(CommandInput.parseDuration(Long.toString(Long.MAX_VALUE)).isEmpty());
-        climate.tick(0.125, false, false, false, 0, 1, true, 0);
-        climate.tick(Double.MAX_VALUE, false, true, false, 1, 1, true, 1);
+        climate.tick(0.125, false, false, false, 0, 0.0, 0.0, true, 0, new RainSettings());
+        climate.tick(Double.MAX_VALUE, false, true, false, 1, 0.0, 0.0, true, 1, new RainSettings());
         assertEquals(0.125, climate.snapshot().interval(), 1e-9);
         assertTrue(climate.snapshot().valid());
         assertEquals(Climate.Const.THUNDER_CAP, climate.wet);
-        climate.tick(0.25, false, false, false, 0.75, 1, true, 0);
+        climate.tick(0.25, false, false, false, 0.75, 0.0, 0.0, true, 0, new RainSettings());
         assertEquals(Climate.Const.THUNDER_CAP - Climate.Const.RAIN_DECAY, climate.wet, 1e-9);
-        climate.tick(Double.MAX_VALUE, false, false, false, 0, 1, false, 0);
+        climate.tick(Double.MAX_VALUE, false, false, false, 0, 0.0, 0.0, false, 0, new RainSettings());
         assertEquals(0, climate.wet);
         assertTrue(climate.snapshot().valid());
     }
@@ -826,6 +855,7 @@ class PhysicsTest {
         byte[] bytes;
         byte[] badFlags;
         byte[] badTier;
+        LegPixel p;
         SoilLayer boots = new SoilLayer();
         SoilLayer leggings = new SoilLayer();
 
@@ -866,7 +896,7 @@ class PhysicsTest {
         assertTrue(boots.sampled);
         assertTrue(leggings.sampled);
         for (int i = 0; i < LegPixel.Const.COUNT; i++) {
-            LegPixel p = LegPixel.ALL.get(i);
+            p = LegPixel.ALL.get(i);
             assertEquals(p.sole() || p.height() <= SkinMask.Const.BOOTS_MAX_HEIGHT, boots.exists(i));
             assertEquals(!p.sole() && p.height() >= SkinMask.Const.LEGGINGS_MIN_HEIGHT, leggings.exists(i));
         }
@@ -880,11 +910,11 @@ class PhysicsTest {
         PlayerSimulation sim = new PlayerSimulation(soil, climate, 34L);
         MediumContact cauldron = new MediumContact();
 
-        sim.step(new PlayerSimulation.StepInput(0.0, 64.0, 0.0, true, false, false, false, false, true, true, true, 1.0, 0.0, 1.0, 0.0, MediumContact.Const.EMPTY));
-        sim.step(new PlayerSimulation.StepInput(3.0, 64.0, 0.0, true, false, false, false, false, true, true, true, 1.0, 0.0, 1.0, 0.0, MediumContact.Const.EMPTY));
+        sim.step(new PlayerSimulation.StepInput(0.0, 64.0, 0.0, true, false, false, false, false, true, true, true, 1.0, 0.0, 0.0, 0.0, null, 0.0, MediumContact.Const.EMPTY));
+        sim.step(new PlayerSimulation.StepInput(3.0, 64.0, 0.0, true, false, false, false, false, true, true, true, 1.0, 0.0, 0.0, 0.0, null, 0.0, MediumContact.Const.EMPTY));
         assertTrue(soil.inner.isEmpty());
         for (int i = 1; i <= 100; i++) {
-            sim.step(new PlayerSimulation.StepInput(3.0 + i * 0.25, 64.0, 0.0, true, false, true, false, false, true, true, true, 1.5, 0.0, 1.0, 2.0, MediumContact.Const.EMPTY));
+            sim.step(new PlayerSimulation.StepInput(3.0 + i * 0.25, 64.0, 0.0, true, false, true, false, false, true, true, true, 1.5, 0.0, 0.0, 0.0, null, 2.0, MediumContact.Const.EMPTY));
         }
         assertFalse(soil.inner.isEmpty());
         assertEquals(0.35, PlayerSimulation.dimensionFactor("minecraft:the_nether"));
@@ -892,9 +922,9 @@ class PhysicsTest {
         assertEquals(1.0, PlayerSimulation.dimensionFactor("minecraft:overworld"));
         cauldron.hasWater = true;
         Arrays.fill(cauldron.water, true);
-        sim.step(new PlayerSimulation.StepInput(16.0, 64.0, 0.0, true, false, false, false, false, true, true, true, 1.0, 0.0, 1.0, 1.0, cauldron));
+        sim.step(new PlayerSimulation.StepInput(16.0, 64.0, 0.0, true, false, false, false, false, true, true, true, 1.0, 0.0, 0.0, 0.0, null, 1.0, cauldron));
         assertTrue(sim.inWater);
-        sim.step(new PlayerSimulation.StepInput(16.0, 64.0, 0.0, true, false, false, false, false, true, true, true, 1.0, 0.0, 1.0, 1.0, MediumContact.Const.EMPTY));
+        sim.step(new PlayerSimulation.StepInput(16.0, 64.0, 0.0, true, false, false, false, false, true, true, true, 1.0, 0.0, 0.0, 0.0, null, 1.0, MediumContact.Const.EMPTY));
         assertTrue(climate.wet > 0.0);
     }
 }

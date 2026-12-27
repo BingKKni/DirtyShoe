@@ -1,39 +1,26 @@
 package io.github.bingkkni.dirtyshoe.network;
 
-import io.github.bingkkni.dirtyshoe.server.DirtyShoeServer;
-import net.minecraft.server.level.ServerPlayer;
 import net.neoforged.neoforge.network.event.RegisterPayloadHandlersEvent;
-import net.neoforged.neoforge.network.registration.PayloadRegistrar;
+import net.neoforged.neoforge.network.handling.DirectionalPayloadHandler;
+import net.neoforged.neoforge.network.registration.HandlerThread;
 
-// NeoForge 1.21.1 分方向网络通道注册器（声明 optional 以兼容纯净服务端与客户端）
+// NeoForge 1.21.1 可选双向通道，由实际收包方向选择处理器
 public final class DirtyShoeNetwork {
-    // 网络协议注册版本号常量
+    // 传输格式协商常量
     public static final class Const {
-        public static final String REGISTRAR_VERSION = "2"; // NeoForge PayloadRegistrar 协议版本号
+        public static final String REGISTRAR_VERSION = "2"; // 裸帧格式与旧版带长度前缀的字节数组不兼容
 
         private Const() {}
     }
 
     private DirtyShoeNetwork() {}
 
-    // 分别注册下行与上行 PLAY 自定义包处理器与有界裸字节编解码器
+    // 同一 PLAY 标识仅能注册一次，方向处理器按客户端、服务端顺序接收回调
     public static void register(RegisterPayloadHandlersEvent event) {
-        PayloadRegistrar registrar = event.registrar(Const.REGISTRAR_VERSION).optional();
-
-        registrar.playToClient(
+        event.registrar(Const.REGISTRAR_VERSION).optional().executesOn(HandlerThread.NETWORK).playBidirectional(
             DirtyShoePayload.TYPE,
-            DirtyShoePayload.S2C_CODEC,
-            (payload, context) -> context.enqueueWork(() -> ClientPacketDispatch.receive(payload.data()))
-        );
-        registrar.playToServer(
-            DirtyShoePayload.TYPE,
-            DirtyShoePayload.C2S_CODEC,
-            (payload, context) -> context.enqueueWork(() -> {
-                if (context.player() instanceof ServerPlayer player) {
-                    DirtyShoeServer adapter = DirtyShoeServer.get(player.getServer());
-                    if (adapter != null) adapter.onPayload(player, payload.data());
-                }
-            })
+            NeoForgePayloadHandler.CODEC,
+            new DirectionalPayloadHandler<>(NeoForgePayloadHandler::handleClientbound, NeoForgePayloadHandler::handleServerbound)
         );
     }
 }

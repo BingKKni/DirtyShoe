@@ -23,7 +23,7 @@ import net.minecraft.world.item.ItemStack;
 public final class EquipmentTracker extends EquipmentCache {
     // 护甲 NBT 键名与追踪槽位常量
     public static final class Const {
-        public static final String ARMOR_ID_KEY = "dirtyshoe_id"; // 服务端写入根 NBT 的护甲唯一 ID 键名
+        private static final String TAG_KEY = "tag"; // 物品存档中的根标签键名
         public static final String DAMAGE_KEY = "Damage"; // 计算规范指纹时需排除的耐久损耗 NBT 键名
         public static final String FORGE_CAPS_KEY = "ForgeCaps"; // 纳入规范指纹的 Forge 能力数据键名
         public static final EquipmentSlot[] EQUIPPED_SLOTS = {EquipmentSlot.FEET, EquipmentSlot.LEGS}; // 参与追踪的脚部与腿部槽位
@@ -33,8 +33,8 @@ public final class EquipmentTracker extends EquipmentCache {
         private Const() {}
     }
 
-    // 弱缓存的护甲规范签名校验快照，快速检测 NBT 引用或键值变更
-    private record CachedSignature(Item item, CompoundTag tagRef, int keyCount, int tagHash, String signature) {}
+    // 单件装备的规范标签与能力快照，不能引用物品或能力提供者的可变数据
+    private record CachedSignature(Item item, CompoundTag tag, Tag capabilities, String signature) {}
 
     private static final ThreadLocal<WeakHashMap<ItemStack, CachedSignature>> SIGNATURE_CACHE =
         ThreadLocal.withInitial(WeakHashMap::new); // 按线程复用物品签名缓存
@@ -169,19 +169,23 @@ public final class EquipmentTracker extends EquipmentCache {
             && armor.getEquipmentSlot() == slot;
     }
 
+    // 适配本版本的字符串标签读取接口
+    static String stringValue(CompoundTag tag, String key) {
+        return tag.getString(key);
+    }
+
     // 从物品根 NBT 读取服务端分配的护甲唯一 ID
     public static String serverId(ItemStack stack) {
         CompoundTag tag = stack.getTag();
 
-        return tag == null ? "" : tag.getString(Const.ARMOR_ID_KEY);
+        return tag == null ? "" : ArmorTags.read(tag);
     }
 
-    // 计算护甲规范签名：排除耐久与 dirtyshoe_id 并纳入 ForgeCaps，通过线程局部弱缓存避免重复序列化
+    // 比较同一时刻的物品标签与能力数据，仅在内容变化时重新编码指纹
     public static String canonicalSignature(ItemStack stack) {
-        int keyCount = 0;
-        int tagHash = 0;
-        String sig;
+        String signature;
         Item item;
+        CompoundTag saved;
         CompoundTag tag;
         Tag capabilities;
         CachedSignature cached;
@@ -189,45 +193,24 @@ public final class EquipmentTracker extends EquipmentCache {
 
         if (!eligible(stack)) return null;
         item = stack.getItem();
-        tag = stack.getTag();
-        if (tag != null) {
-            for (String key : tag.getAllKeys()) {
-                if (Const.DAMAGE_KEY.equals(key) || Const.ARMOR_ID_KEY.equals(key)) continue;
-                keyCount++;
-                // 累加排除易变字段后的键值哈希，用于快速校验弱缓存是否仍有效
-                tagHash += key.hashCode() * 31 + Objects.hashCode(tag.get(key));
-            }
-        }
+        // ForgeCaps 可在根标签不变时独立增删或修改，必须在查询缓存前重新读取
+        saved = stack.save(new CompoundTag());
+        tag = saved.getCompound(Const.TAG_KEY);
+        // 原版保存时已深拷贝物品标签，去除耐久与服务端标识不会改动物品本身
+        tag.remove(Const.DAMAGE_KEY);
+        ArmorTags.strip(tag);
+        if (tag.isEmpty()) saved.remove(Const.TAG_KEY);
+        capabilities = saved.get(Const.FORGE_CAPS_KEY);
         cache = SIGNATURE_CACHE.get();
         cached = cache.get(stack);
-        if (cached != null && cached.item() == item && cached.keyCount() == keyCount && cached.tagHash() == tagHash
-                && (cached.tagRef() == tag || keyCount == 0)) {
-            return cached.signature();
-        }
-        capabilities = stack.save(new CompoundTag()).get(Const.FORGE_CAPS_KEY);
-        sig = AtomicFiles.sha256Hex(
-            BuiltInRegistries.ITEM.getKey(item) + "\n" + canonicalRootTag(tag)
-                + "\n" + (capabilities == null ? "" : canonicalTag(capabilities))
-        );
-        cache.put(stack, new CachedSignature(item, tag, keyCount, tagHash, sig));
-        return sig;
-    }
-
-    // 对物品根 NBT 剔除 Damage 和 dirtyshoe_id 后按字典序稳定序列化
-    private static String canonicalRootTag(CompoundTag compound) {
-        List<String> keys;
-        StringJoiner out;
-
-        if (compound == null || compound.isEmpty()) return "{}";
-        keys = new ArrayList<>(compound.size());
-        for (String key : compound.getAllKeys()) {
-            if (!Const.DAMAGE_KEY.equals(key) && !Const.ARMOR_ID_KEY.equals(key)) keys.add(key);
-        }
-        if (keys.isEmpty()) return "{}";
-        Collections.sort(keys);
-        out = new StringJoiner(",", "{", "}");
-        for (String key : keys) out.add(StringTag.quoteAndEscape(key) + ":" + canonicalTag(compound.get(key)));
-        return out.toString();
+        if (cached != null && cached.item() == item && cached.tag().equals(tag)
+                && Objects.equals(cached.capabilities(), capabilities)) return cached.signature();
+        // 沿用存档中的规范格式，避免已有本地护甲失去匹配
+        signature = AtomicFiles.sha256Hex(BuiltInRegistries.ITEM.getKey(item) + "\n" + canonicalTag(tag)
+            + "\n" + (capabilities == null ? "" : canonicalTag(capabilities)));
+        // 模组能力提供者可能反复返回同一份可变标签，缓存时必须单独拷贝
+        cache.put(stack, new CachedSignature(item, tag, capabilities == null ? null : capabilities.copy(), signature));
+        return signature;
     }
 
     // 递归对复合 NBT 和列表 NBT 按字典序稳定序列化，消除键插入顺序差异

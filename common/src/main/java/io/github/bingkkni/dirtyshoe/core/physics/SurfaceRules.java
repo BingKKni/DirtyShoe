@@ -1,5 +1,6 @@
 package io.github.bingkkni.dirtyshoe.core.physics;
 
+import io.github.bingkkni.dirtyshoe.core.storage.DirtyShoeConfig.BlockDefaults;
 import java.util.Locale;
 import java.util.Set;
 
@@ -49,7 +50,41 @@ public final class SurfaceRules {
             "hay_block", "raw_iron_block", "raw_copper_block", "raw_gold_block"
         );
 
+        private static final BlockDefaults BUILTIN = new BlockDefaults(); // 内置材质档位
+
         private Const() {}
+    }
+
+    // 内置标签按数值从小到大选取
+    private static final class Tag {
+        private static final int GLASS = 0; // 透明表面
+        private static final int SMOOTH = 1; // 平滑表面
+        private static final int MUD = 2; // 易脏表面
+        private static final int ROUGH = 3; // 粗糙表面
+
+        private Tag() {}
+    }
+
+    // 匹配带井号的规范标签名
+    public static int tagPriority(String key) {
+        return switch (key) {
+            case "#dirtyshoe:transparent", "#c:glass_blocks", "#c:glass_panes", "#forge:glass", "#forge:glass_panes" -> Tag.GLASS;
+            case "#dirtyshoe:smooth" -> Tag.SMOOTH;
+            case "#dirtyshoe:very_dirty" -> Tag.MUD;
+            case "#dirtyshoe:rough" -> Tag.ROUGH;
+            default -> Integer.MAX_VALUE;
+        };
+    }
+
+    // 未命中内置标签时才按方块名称匹配
+    public static double factorByPriority(int priority, String id, BlockDefaults defaults) {
+        return switch (priority) {
+            case Tag.GLASS -> defaults.glassIce;
+            case Tag.SMOOTH -> defaults.smooth;
+            case Tag.MUD -> defaults.mud;
+            case Tag.ROUGH -> defaults.rough;
+            default -> factorByBlockName(id, defaults);
+        };
     }
 
     private SurfaceRules() {}
@@ -61,48 +96,53 @@ public final class SurfaceRules {
 
     // 根据方块注册名按优先级匹配默认沾灰倍率
     public static double factorByBlockName(String id) {
+        return factorByBlockName(id, Const.BUILTIN);
+    }
+
+    // 按注册名匹配配置中的材质档位
+    public static double factorByBlockName(String id, BlockDefaults defaults) {
         int colon;
         String name;
 
-        if (id == null || id.isEmpty()) return Const.DEFAULT_FACTOR;
+        if (id == null || id.isEmpty()) return defaults.defaultFactor;
         colon = id.indexOf(':');
         name = colon >= 0 ? id.substring(colon + 1) : id;
 
         // 玻璃与自然冰面
-        if (name.contains("glass") || name.equals("ice") || name.endsWith("_ice")) return Const.FACTOR_GLASS_ICE;
+        if (name.contains("glass") || name.equals("ice") || name.endsWith("_ice")) return defaults.glassIce;
         // 冰砖类建筑方块
-        if (name.startsWith("packed_ice_brick")) return Const.FACTOR_ICE_BRICK;
+        if (name.startsWith("packed_ice_brick")) return defaults.iceBrick;
         // 带釉陶瓦需在普通陶瓦规则之前判定
-        if (name.endsWith("_glazed_terracotta") || Const.EXACT_GLAZED.contains(name)) return Const.FACTOR_GLAZED;
+        if (name.endsWith("_glazed_terracotta") || Const.EXACT_GLAZED.contains(name)) return defaults.glazed;
         // 压实雪块与雪砖（细雪保持默认倍率）
-        if (Const.EXACT_SNOW.contains(name) || name.startsWith("snow_brick")) return Const.FACTOR_SNOW;
+        if (Const.EXACT_SNOW.contains(name) || name.startsWith("snow_brick")) return defaults.snow;
         // 混凝土粉末需在固化混凝土之前判定
-        if (name.equals("concrete_powder") || name.endsWith("_concrete_powder")) return Const.FACTOR_SOIL;
+        if (name.equals("concrete_powder") || name.endsWith("_concrete_powder")) return defaults.soil;
         // 室内地毯（排除苔藓地毯）与黑曜石
         if ((!name.contains("moss") && (name.equals("carpet") || name.endsWith("_carpet")))
                 || Const.EXACT_OBSIDIAN.contains(name)) {
-            return Const.FACTOR_CARPET;
+            return defaults.carpet;
         }
         // 磨制石材、固化混凝土、石英、羊毛与金属块
         if (name.startsWith("smooth_") || name.startsWith("polished_")
                 || Const.EXACT_SMOOTH.contains(name)
                 || name.endsWith("_concrete") || name.endsWith("_concrete_stairs") || name.endsWith("_concrete_slab")
                 || name.endsWith("_wool") || name.endsWith("_wool_stairs") || name.endsWith("_wool_slab")) {
-            return Const.FACTOR_SMOOTH;
+            return defaults.smooth;
         }
         // 切制石材、未氧化切制铜与方解石
         if (name.startsWith("cut_") || name.startsWith("waxed_cut_copper")
                 || name.equals("calcite") || name.startsWith("calcite_")) {
-            return Const.FACTOR_CUT;
+            return defaults.cut;
         }
         // 泥泞与下界易脏地面
-        if (Const.EXACT_MUD.contains(name)) return Const.FACTOR_MUD;
+        if (Const.EXACT_MUD.contains(name)) return defaults.mud;
         // 泥土类、煤块与高活硫磺
-        if (name.contains("dirt") || Const.EXACT_SOIL.contains(name)) return Const.FACTOR_SOIL;
+        if (name.contains("dirt") || Const.EXACT_SOIL.contains(name)) return defaults.soil;
         // 沙子、泥坯与菌岩
-        if (Const.EXACT_SAND.contains(name)) return Const.FACTOR_SAND;
+        if (Const.EXACT_SAND.contains(name)) return defaults.sand;
         // 沙砾、黏土、落叶、幽匿、滴水石与硫磺
-        if (Const.EXACT_GRAVEL.contains(name) || name.startsWith("sulfur_")) return Const.FACTOR_GRAVEL;
+        if (Const.EXACT_GRAVEL.contains(name) || name.startsWith("sulfur_")) return defaults.gravel;
         // 粗糙岩石、苔藓、草地、树叶、普通陶瓦、裂纹砖与粗矿块
         if (Const.EXACT_ROUGH.contains(name)
                 || name.contains("cobblestone") || name.startsWith("cobbled_deepslate")
@@ -112,9 +152,9 @@ public final class SurfaceRules {
                 || name.startsWith("tuff_") || name.startsWith("cinnabar_")
                 || name.startsWith("sandstone_") || name.startsWith("red_sandstone_")
                 || name.endsWith("_terracotta") || name.startsWith("cracked_")) {
-            return Const.FACTOR_ROUGH;
+            return defaults.rough;
         }
-        return Const.DEFAULT_FACTOR;
+        return defaults.defaultFactor;
     }
 
     // 格式化小数并裁去末尾多余的零与小数点

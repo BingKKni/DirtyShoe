@@ -13,10 +13,16 @@ import java.nio.file.StandardCopyOption;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.util.HexFormat;
+import java.util.List;
 import java.util.Locale;
+import java.util.Objects;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CompletionException;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 import java.util.function.Supplier;
 
 // 原子文件读写、异步磁盘 I/O 执行器、摘要哈希与服务器地址归一化工具
@@ -28,51 +34,156 @@ public final class AtomicFiles {
         public static final String TEMP_SUFFIX = ".tmp"; // 原子写盘临时文件名后缀
         public static final String IO_THREAD_NAME = "DirtyShoe-IO"; // 后台异步写盘守护线程名
 
+        static final int CLOSE_SECONDS = 30; // 插件卸载等待上限
+
         private Const() {}
     }
 
-    private static final HexFormat HEX = HexFormat.of();
-    private static final ThreadLocal<MessageDigest> SHA256 = ThreadLocal.withInitial(() -> {
+    private static volatile Thread ioThread;
+    private static volatile long shutdownDeadline;
+    private static CompletableFuture<Void> barrier = CompletableFuture.completedFuture(null);
+    private static final HexFormat HEX = HexFormat.of(); // 小写十六进制编码器
+    private static final ThreadLocal<MessageDigest> SHA256 = ThreadLocal.withInitial(() -> { // 各线程独立的摘要实例
         try {
             return MessageDigest.getInstance("SHA-256");
         } catch (NoSuchAlgorithmException ex) {
             throw new AssertionError(ex);
         }
     });
-    // 单线程守护执行器保证同一文件的异步写入严格按提交顺序落盘，不会并发乱序覆盖
-    private static final ExecutorService IO_EXECUTOR = Executors.newSingleThreadExecutor(runnable -> {
-        Thread thread = new Thread(runnable, Const.IO_THREAD_NAME);
-        thread.setDaemon(true);
-        return thread;
-    });
+    private static ExecutorService executor = createExecutor();
 
     private AtomicFiles() {}
 
-    // 将磁盘 I/O 任务提交到后台单线程执行器异步运行
-    public static <T> CompletableFuture<T> runIoAsync(Supplier<T> task) {
-        return CompletableFuture.supplyAsync(task, IO_EXECUTOR);
+    // 队列保留调用方的结果句柄，强停时可取消尚未执行的任务
+    private record IoTask<T>(Supplier<T> action, CompletableFuture<T> result) implements Runnable {
+        // 异常交给调用方处理，避免中断后续文件任务
+        public void run() {
+            if (result.isDone()) return;
+            try {
+                result.complete(action.get());
+            } catch (Throwable error) {
+                result.completeExceptionally(error);
+            }
+        }
+    }
+
+    // 单线程保证同一文件按提交顺序写入
+    private static ExecutorService createExecutor() {
+        return Executors.newSingleThreadExecutor(runnable -> {
+            Thread thread = new Thread(runnable, Const.IO_THREAD_NAME);
+
+            thread.setDaemon(true);
+            ioThread = thread;
+            return thread;
+        });
+    }
+
+    // 插件重启时只重建已经退出的执行器，保持文件写入顺序
+    public static synchronized void start() {
+        if (!executor.isShutdown()) return;
+        if (!executor.isTerminated()) throw new IllegalStateException("File worker still draining");
+        executor = createExecutor();
+        ioThread = null;
+        barrier = CompletableFuture.completedFuture(null);
+        shutdownDeadline = 0;
+    }
+
+    // 按序调度读写任务
+    public static synchronized <T> CompletableFuture<T> runIoAsync(Supplier<T> task) {
+        CompletableFuture<T> result = new CompletableFuture<>();
+
+        start();
+        executor.execute(new IoTask<>(Objects.requireNonNull(task), result));
+        barrier = null;
+        return result;
+    }
+
+    // 按线程身份判断重入，避免同名外部线程绕过等待
+    static boolean isIoThread() {
+        return Thread.currentThread() == ioThread;
+    }
+
+    // 等待此前任务及其同步完成回调，连续同步保存时复用同一屏障
+    static void flushPending() {
+        CompletableFuture<Void> pending;
+
+        // 执行器内已按序执行完前序任务，不能等待排在自己后面的屏障
+        if (isIoThread()) return;
+        synchronized (AtomicFiles.class) {
+            start();
+            if (barrier == null) barrier = runIoAsync(() -> null);
+            pending = barrier;
+        }
+        // 等待期间允许完成回调提交新任务
+        if (shutdownDeadline == 0) {
+            pending.join();
+            return;
+        }
+        try {
+            pending.get(remaining(), TimeUnit.NANOSECONDS);
+        } catch (InterruptedException | ExecutionException | TimeoutException ex) {
+            if (ex instanceof InterruptedException) Thread.currentThread().interrupt();
+            throw new CompletionException(ex);
+        }
+    }
+
+    // 停服刷盘和回收线程共享同一预算
+    public static void beginShutdown() {
+        shutdownDeadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(Const.CLOSE_SECONDS);
+    }
+
+    // 用单调时钟计算当前剩余等待时间
+    private static long remaining() {
+        return Math.max(0, shutdownDeadline - System.nanoTime());
+    }
+
+    // 仅插件类加载器卸载时关闭本实例的顺序写盘线程
+    public static void shutdown() {
+        shutdown(remaining());
+    }
+
+    // 超时后取消所有排出的写盘任务和刷盘屏障
+    static void shutdown(long timeoutNanos) {
+        ExecutorService closing;
+        List<Runnable> pending;
+
+        synchronized (AtomicFiles.class) {
+            closing = executor;
+            closing.shutdown();
+        }
+        try {
+            if (closing.awaitTermination(timeoutNanos, TimeUnit.NANOSECONDS)) return;
+        } catch (InterruptedException ex) {
+            Thread.currentThread().interrupt();
+        }
+        pending = closing.shutdownNow();
+        for (Runnable task : pending) {
+            if (task instanceof IoTask<?> io) io.result().cancel(false);
+        }
+        throw new IllegalStateException("Pending file writes " + pending.size());
     }
 
     // 异步执行原子写盘操作
     public static CompletableFuture<Void> writeAtomicAsync(Path target, byte[] data) {
-        return CompletableFuture.runAsync(() -> {
+        return runIoAsync(() -> {
             try {
                 writeAtomic(target, data);
+                return null;
             } catch (IOException ex) {
                 throw new UncheckedIOException(ex);
             }
-        }, IO_EXECUTOR);
+        });
     }
 
     // 异步读取目标文件字节，文件不存在返回 null
     public static CompletableFuture<byte[]> readIfExistsAsync(Path target) {
-        return CompletableFuture.supplyAsync(() -> {
+        return runIoAsync(() -> {
             try {
                 return readIfExists(target);
             } catch (IOException ex) {
                 throw new UncheckedIOException(ex);
             }
-        }, IO_EXECUTOR);
+        });
     }
 
     // 先写同目录临时文件再原子替换目标文件，防止异常中断导致存档半写损坏

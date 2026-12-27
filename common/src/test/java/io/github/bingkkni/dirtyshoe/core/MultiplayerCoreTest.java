@@ -1,5 +1,6 @@
 package io.github.bingkkni.dirtyshoe.core;
 
+import io.github.bingkkni.dirtyshoe.core.storage.DirtyShoeConfig.RainSettings;
 import io.github.bingkkni.dirtyshoe.core.physics.Climate;
 import io.github.bingkkni.dirtyshoe.core.physics.LegKinematics;
 import io.github.bingkkni.dirtyshoe.core.physics.LegPixel;
@@ -18,13 +19,14 @@ import io.github.bingkkni.dirtyshoe.core.session.PluginArmorMemory;
 import io.github.bingkkni.dirtyshoe.core.storage.AtomicFiles;
 import io.github.bingkkni.dirtyshoe.core.storage.ClientLocalStorage;
 import io.github.bingkkni.dirtyshoe.core.storage.DirtyShoeConfig;
+import io.github.bingkkni.dirtyshoe.core.storage.DirtyStorage;
 import io.github.bingkkni.dirtyshoe.core.storage.WorldDirtyStorage;
 import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
-import java.io.DataInputStream;
 import java.io.DataOutputStream;
 import java.io.IOException;
 import java.net.InetSocketAddress;
+import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -35,13 +37,14 @@ import java.util.Collections;
 import java.util.EnumMap;
 import java.util.HashMap;
 import java.util.HashSet;
-import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Random;
 import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.TimeUnit;
 import java.util.zip.DeflaterOutputStream;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
@@ -70,11 +73,136 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 // 验证服务端权威核心 v2、线协议、多语言消息、护甲生命周期与异步分片持久化边界
 class MultiplayerCoreTest {
-    // 模拟已加载区块集合常量
+    // 异版握手测试边界与模拟已加载区块
     private static final class Const {
+        private static final int LOWER = DirtyShoeProtocol.Const.PROTOCOL_VERSION - 1; // 低于本端的有效协议号
+        private static final int HIGHER = DirtyShoeProtocol.Const.PROTOCOL_VERSION + 1; // 高于本端的有效协议号
         private static final Set<Long> LOADED = Set.of(PluginArmorMemory.chunkKey(0, 0)); // 附近可见区块
 
         private Const() {}
+    }
+
+    // 手动控制数据库读取完成时机，禁止同步查询
+    private static final class AsyncStorage implements DirtyStorage {
+        int writes;
+        int playerReads;
+        int armorWrites;
+        int reads;
+        int releases;
+        boolean owned = true;
+        boolean failSave;
+        Collection<UUID> renewed = List.of();
+        List<String> evicted = List.of();
+        CompletableFuture<Boolean> playerSave = CompletableFuture.completedFuture(true);
+        CompletableFuture<Boolean> armorSave = CompletableFuture.completedFuture(true);
+        CompletableFuture<PlayerPersistenceData> player = new CompletableFuture<>();
+        CompletableFuture<SoilLayer> armor = new CompletableFuture<>();
+
+        // 启用玩家异步读取
+        @Override
+        public boolean supportsAsyncPlayerLoad() {
+            return true;
+        }
+
+        // 等待模拟数据库返回玩家
+        @Override
+        public CompletableFuture<PlayerPersistenceData> loadPlayerAsync(UUID uuid, boolean defaultArmorCheck) {
+            playerReads++;
+            return player;
+        }
+
+        // 启用单件查询
+        @Override
+        public boolean supportsLazyArmorLoad() {
+            return true;
+        }
+
+        // 统计护甲读取请求
+        @Override
+        public CompletableFuture<SoilLayer> loadArmorAsync(String armorId) {
+            reads++;
+            return armor;
+        }
+
+        // 统计离场租约释放
+        @Override
+        public void releasePlayerLockAsync(UUID uuid) {
+            releases++;
+        }
+
+        // 捕获意外同步查询
+        @Override
+        public PlayerPersistenceData loadPlayer(UUID uuid, boolean defaultArmorCheck) {
+            throw new AssertionError();
+        }
+
+        // 捕获意外全表读取
+        @Override
+        public Map<String, SoilLayer> loadArmor() {
+            throw new AssertionError();
+        }
+
+        // 捕获意外同步写入
+        @Override
+        public boolean savePlayer(UUID uuid, PlayerPersistenceData data) {
+            throw new AssertionError();
+        }
+
+        // 统计异步写入
+        @Override
+        public CompletableFuture<Boolean> savePlayerAsync(UUID uuid, PlayerPersistenceData data, boolean releaseLock) {
+            writes++;
+            if (!owned || failSave) return CompletableFuture.completedFuture(false);
+            return playerSave.thenApply(ok -> {
+                if (ok && releaseLock) releasePlayerLockAsync(uuid);
+                return ok;
+            });
+        }
+
+        // 模拟数据库可用
+        @Override
+        public boolean ownsPlayerLock(UUID uuid) {
+            return owned;
+        }
+
+        // 记录本轮实际续约玩家
+        @Override
+        public void renewLocks(Collection<UUID> onlinePlayers) {
+            renewed = List.copyOf(onlinePlayers);
+        }
+
+        // 模拟可访问的装备
+        @Override
+        public boolean isArmorUnavailable(String id) {
+            return false;
+        }
+
+        // 忽略访问时间
+        @Override
+        public void touchArmor(String id) {}
+
+        // 本测试不淘汰护甲
+        @Override
+        public List<String> markArmorDirty(String id, SoilLayer layer) {
+            return evicted;
+        }
+
+        // 模拟同步提交
+        @Override
+        public boolean saveDirtyArmor() {
+            return true;
+        }
+
+        // 模拟后台提交
+        @Override
+        public CompletableFuture<Boolean> saveDirtyArmorAsync() {
+            armorWrites++;
+            return armorSave;
+        }
+
+        // 模拟写入立即完成
+        @Override
+        public void flushPending() {}
     }
 
     @TempDir
@@ -82,11 +210,19 @@ class MultiplayerCoreTest {
 
     // 模拟在线玩家、物理输入、护甲标签操作、权限、语言与消息投递
     private static final class FakeBridge implements DirtyShoeServerCore.ServerBridge {
+        int nextArmorSerial = 1;
+        int failOpcode;
+        boolean multiplayer = true;
+        boolean reload;
+        boolean distanceFallback;
+        boolean rejectClear;
+        int samples;
         final Set<UUID> online = new LinkedHashSet<>();
         final Set<UUID> fake = new HashSet<>();
         final Set<UUID> ops = new HashSet<>();
         final Set<UUID> cannotSend = new HashSet<>();
         final Set<UUID> failSends = new HashSet<>();
+        DirtyShoeServerCore proxyCore;
         final Map<UUID, Map<DirtyPermission, Boolean>> perms = new HashMap<>();
         final Map<UUID, String> dimensions = new HashMap<>();
         final Map<UUID, double[]> positions = new HashMap<>();
@@ -100,8 +236,7 @@ class MultiplayerCoreTest {
         final List<String> assignedIds = new ArrayList<>();
         final List<String> clearedIds = new ArrayList<>();
         final DirtyShoeConfig config = new DirtyShoeConfig();
-        boolean multiplayer = true;
-        int nextArmorSerial = 1;
+        String console;
 
         // 添加模拟在线玩家并初始化默认位置与装备槽
         UUID add() {
@@ -124,19 +259,29 @@ class MultiplayerCoreTest {
             inputs.put(id, new DirtyShoeServerCore.PlayerTickInput(
                 x, y, z, 0.0f, 0.0f, 0.0f, 0.5f,
                 true, false, false, false, false, false, true, false,
-                true, true, 0.0f, 1.0f, 1.5, 0.0, 1.0,
-                checkFluid, checkSnow, hasBoots, hasLeggings, lookup
+                true, true, 0.0f, 1.0f, 1.5, 0.0, 0.0, 0.0, config.rain,
+                checkFluid, checkSnow, hasBoots, hasLeggings, lookup, false, false
+            ));
+        }
+
+        // 在相同坐标采样环境，确保测试中没有行走引起的额外脏标记
+        void stand(UUID id, double rain) {
+            inputs.put(id, new DirtyShoeServerCore.PlayerTickInput(
+                0.5, 64.0, 0.5, 0.0f, 0.0f, 0.0f, 0.0f,
+                true, false, false, false, false, false, true, false,
+                true, true, 0.0f, 1.0f, 1.0, rain, 0.0, 0.0, config.rain,
+                false, false, false, false, null, false, false
             ));
         }
 
         // 按真实协议解码下行包并记录投递结果
         @Override
         public void sendToPlayer(UUID id, byte[] bytes) {
-            if (failSends.contains(id) || cannotSend.contains(id)) {
+            if (failSends.contains(id) || cannotSend.contains(id) || bytes[0] == failOpcode) {
                 throw new IllegalStateException("simulated network failure");
             }
             try {
-                sent.get(id).add(DirtyShoeProtocol.decode(bytes));
+                sent.get(id).add(DirtyShoeProtocol.decodeServer(bytes));
             } catch (IOException ex) {
                 throw new AssertionError(ex);
             }
@@ -187,7 +332,14 @@ class MultiplayerCoreTest {
         // 检查目标当前是否允许发送自定义通道包
         @Override
         public boolean canSend(UUID id) {
-            return online.contains(id) && !cannotSend.contains(id);
+            return online.contains(id) && !cannotSend.contains(id)
+                && (proxyCore == null || proxyCore.hasValidClientHello(id) || proxyCore.isProtocolMismatch(id));
+        }
+
+        // 默认验证真实平台的追踪策略，只有专门测试距离模式时才显式选择回退
+        @Override
+        public boolean usesTrackingEvents() {
+            return !distanceFallback && DirtyShoeServerCore.ServerBridge.super.usesTrackingEvents();
         }
 
         // 获取在线玩家集合副本
@@ -217,7 +369,7 @@ class MultiplayerCoreTest {
         // 模拟懒分配并写入物品 UUID 标签
         @Override
         public String assignArmorId(UUID id, int slot) {
-            String fresh = "armor-" + nextArmorSerial++;
+            String fresh = new UUID(0, nextArmorSerial++).toString();
 
             equipped.get(id)[slot] = fresh;
             assignedIds.add(fresh);
@@ -226,16 +378,19 @@ class MultiplayerCoreTest {
 
         // 模拟移除护甲物品上的 UUID 标签
         @Override
-        public void clearArmorId(UUID id, int slot) {
+        public boolean clearArmorId(UUID id, int slot) {
             String old = equipped.get(id)[slot];
 
+            if (rejectClear) return false;
             if (old != null) clearedIds.add(old);
             equipped.get(id)[slot] = null;
+            return old != null;
         }
 
         // 返回该玩家本 tick 的模拟物理输入快照
         @Override
         public DirtyShoeServerCore.PlayerTickInput samplePlayer(UUID id) {
+            samples++;
             return inputs.get(id);
         }
 
@@ -251,9 +406,17 @@ class MultiplayerCoreTest {
             return config;
         }
 
-        // 忽略测试中无需断言的普通日志
+        // 控制模拟重载结果
         @Override
-        public void logInfo(String message) {}
+        public boolean reloadConfig() {
+            return reload;
+        }
+
+        // 保存控制台输出
+        @Override
+        public void logInfo(String message) {
+            console = message;
+        }
 
         // 收集警告日志
         @Override
@@ -313,10 +476,10 @@ class MultiplayerCoreTest {
     private static Climate climate() {
         Climate c = new Climate();
 
-        c.wetCommand.set(5, -1);
-        c.dryCommand.set(2, 17.3);
-        c.tick(0.37, true, true, true, 1.0, 0.35, false, 0.5);
-        c.tick(0.11, false, false, true, 0.75, 0.6, true, 0.3);
+        c.wetCommand.set(5, -1, false);
+        c.dryCommand.set(2, 17.3, false);
+        c.tick(0.37, true, true, true, 1.0, 0.0, 0.65, false, 0.5, new RainSettings());
+        c.tick(0.11, false, false, true, 0.75, 0.0, 0.4, true, 0.3, new RainSettings());
         return c;
     }
 
@@ -450,13 +613,13 @@ class MultiplayerCoreTest {
             new ClientHello(DirtyShoeProtocol.Const.PROTOCOL_VERSION, mask),
             new SkinUpdate(mask),
             new SelfState(snap, 1.5, 2.25, 1.2),
-            new RemoteVisual(id, true, inner, outer, "boots", boots, "legs", legs),
+            new RemoteVisual(id, true, inner, outer, "boots", boots, "legs", legs, 3),
             new RemoteClear(id)
         );
         byte[] encoded;
+        byte[] oversized = new byte[DirtyShoeProtocol.Const.MAX_C2S_BYTES];
         Message decoded;
         ClientHello noMask;
-        byte[] oversized = new byte[DirtyShoeProtocol.Const.MAX_C2S_BYTES];
 
         assertEquals(2, DirtyShoeProtocol.Const.PROTOCOL_VERSION);
         assertEquals("dirtyshoe:sync", DirtyShoeProtocol.Const.CHANNEL_ID);
@@ -502,6 +665,63 @@ class MultiplayerCoreTest {
         assertThrows(IOException.class, () -> DirtyShoeProtocol.decode(new byte[]{7, 0}));
     }
 
+    // 只构造公共版本头及无法按本版布局解读的任意后缀
+    private static byte[] foreignHello(int opcode, int version) {
+        return ByteBuffer.allocate(9).put((byte) opcode).put((byte) DirtyShoeProtocol.Const.COMPRESS_OFF)
+            .putInt(version).put(new byte[]{-1, 42, 17}).array();
+    }
+
+    // 异版握手只保留有效版本号，不解析遮罩、不接纳错误方向，也不能用来回发
+    @Test
+    void foreignHellosReadOnlyTheBoundedVersionHeader() throws Exception {
+        byte[] client;
+        byte[] server;
+        byte[] compressed;
+        byte[] frame;
+
+        for (int version : new int[]{Const.LOWER, Const.HIGHER}) {
+            client = foreignHello(DirtyShoeProtocol.Opcode.CLIENT_HELLO, version);
+            server = foreignHello(DirtyShoeProtocol.Opcode.SERVER_HELLO, version);
+            assertEquals(new ClientHello(version, null), DirtyShoeProtocol.decodeClient(client));
+            assertEquals(new ServerHello(version), DirtyShoeProtocol.decodeServer(server));
+            assertThrows(IOException.class, () -> DirtyShoeProtocol.encode(new ServerHello(version)));
+            assertThrows(IOException.class, () -> DirtyShoeProtocol.encode(new ClientHello(version, null)));
+        }
+        compressed = DirtyShoeCodec.compress(ByteBuffer.allocate(64).putInt(Const.HIGHER).array());
+        frame = ByteBuffer.allocate(2 + compressed.length).put((byte) DirtyShoeProtocol.Opcode.CLIENT_HELLO)
+            .put((byte) DirtyShoeProtocol.Const.COMPRESS_ON).put(compressed).array();
+        assertEquals(new ClientHello(Const.HIGHER, null), DirtyShoeProtocol.decodeClient(frame));
+        assertThrows(IOException.class, () -> DirtyShoeProtocol.decodeServer(frame));
+        assertThrows(IOException.class, () -> DirtyShoeProtocol.decodeClient(Arrays.copyOf(frame, frame.length - 1)));
+        assertThrows(IOException.class, () -> DirtyShoeProtocol.decodeClient(Arrays.copyOf(frame, frame.length + 1)));
+    }
+
+    // 当前版严格校验握手帧边界、方向、开关和遮罩，不把损坏的版本头当成异版
+    @Test
+    void currentHellosKeepExactBytesAndRejectMalformedFrames() throws Exception {
+        byte[] client = DirtyShoeProtocol.encode(new ClientHello(2, null));
+        byte[] server = DirtyShoeProtocol.encode(new ServerHello(2));
+        byte[] masked = Arrays.copyOf(client, client.length + SkinMask.Const.ENCODED_BYTES);
+        byte[][] invalid = {
+            {1, 0, 0, 0, 0}, {2, 0, 0, 0, 0}, {1, 2, 0, 0, 0, 2},
+            {2, 0, 0, 0, 0, 2}, {2, 0, 0, 0, 0, 2, 1}, {2, 0, 0, 0, 0, 2, 2},
+            {1, 0, 0, 0, 0, 2, 1, 0}, {2, 0, 0, 0, 0, 2, 0, 0},
+            foreignHello(DirtyShoeProtocol.Opcode.SERVER_HELLO, 0), foreignHello(DirtyShoeProtocol.Opcode.CLIENT_HELLO, -1)
+        };
+
+        assertArrayEquals(new byte[]{1, 0, 0, 0, 0, 2}, server);
+        assertArrayEquals(new byte[]{2, 0, 0, 0, 0, 2, 0}, client);
+        assertThrows(IOException.class, () -> DirtyShoeProtocol.decodeServer(client));
+        assertThrows(IOException.class, () -> DirtyShoeProtocol.decodeServer(DirtyShoeProtocol.encode(new SkinUpdate(sampleMask(true, true)))));
+        for (byte[] frame : invalid) assertThrows(IOException.class, () -> DirtyShoeProtocol.decode(frame));
+        masked[client.length - 1] = 1;
+        masked[client.length] = -1;
+        assertThrows(IOException.class, () -> DirtyShoeProtocol.decodeClient(masked));
+        masked[client.length] = 0;
+        masked[client.length + 1] = -1;
+        assertThrows(IOException.class, () -> DirtyShoeProtocol.decodeClient(masked));
+    }
+
     // 默认模式下纯净原版客户端绝不被踢出，且服务端照常模拟并让模组观察者看见其脏污
     @Test
     void pureVanillaPlayerIsSimulatedAndVisibleToModdedViewerWithoutKick() throws Exception {
@@ -513,10 +733,13 @@ class MultiplayerCoreTest {
 
         assertFalse(bridge.config.requireClientMod);
         core.onPlayerJoin(vanilla);
+        core.onStartTracking(viewer, vanilla);
         handshake(core, viewer, sampleMask(true, true));
         assertEquals(2, core.sessionCount());
         assertEquals(1, core.authenticatedCount());
         assertFalse(core.isAuthenticated(vanilla));
+        // 增加采样机会，避免少量尝试恰好全部被底色拒绝
+        bridge.config.dirtRateMultiplier = 10.0;
         for (int i = 1; i <= 150; i++) {
             bridge.move(vanilla, i * 0.3, 64.0, 0.5, false, false, null, false, false);
             core.tick();
@@ -527,6 +750,11 @@ class MultiplayerCoreTest {
         assertNotNull(seen);
         assertEquals(vanilla, seen.playerUuid());
         assertFalse(seen.innerVisual().isEmpty());
+        bridge.ops.add(vanilla);
+        assertTrue(core.command(vanilla, "set", "effect", "wet", "60", "255", "false"));
+        assertEquals(5, bridge.last(viewer, RemoteVisual.class).wetParticleLevel());
+        assertTrue(core.command(vanilla, "set", "effect", "wet", "60", "255", "true"));
+        assertEquals(0, bridge.last(viewer, RemoteVisual.class).wetParticleLevel());
         assertTrue(bridge.sent.get(vanilla).stream().noneMatch(m -> m instanceof RemoteVisual || m instanceof SelfState));
     }
 
@@ -551,11 +779,10 @@ class MultiplayerCoreTest {
 
     // 兼容 ViaVersion 延迟注册通道：canSend 就绪后自动补发握手包并接受客户端主动敲门
     @Test
-    void delayedCanSendRetriesServerHelloAndProtocolMismatchSoftDowngrades() throws Exception {
+    void delayedCanSendRetriesServerHelloAndAuthenticates() throws Exception {
         FakeBridge bridge = new FakeBridge();
         DirtyShoeServerCore core = core(bridge);
         UUID delayed = bridge.add();
-        UUID mismatch = bridge.add();
 
         bridge.cannotSend.add(delayed);
         core.onPlayerJoin(delayed);
@@ -568,23 +795,189 @@ class MultiplayerCoreTest {
         core.onPayload(delayed, DirtyShoeProtocol.encode(new ClientHello(2, sampleMask(false, true))));
         assertTrue(core.isAuthenticated(delayed));
         assertNotNull(bridge.last(delayed, SelfState.class));
+    }
 
-        core.onPlayerJoin(mismatch);
-        bridge.clear();
-        core.onPayload(mismatch, DirtyShoeProtocol.encode(new ClientHello(1, null)));
-        assertFalse(core.isAuthenticated(mismatch));
-        assertTrue(core.isProtocolMismatch(mismatch));
+    // 入场前收到不同版本时只补发本端版本通告，失败与通道延迟均可重试，错序消息不能解锁
+    @Test
+    void earlyMismatchRetriesOnlyServerHelloAndNeverAuthenticates() throws Exception {
+        FakeBridge bridge = new FakeBridge();
+        DirtyShoeServerCore core = core(bridge);
+        UUID id = bridge.add();
+        byte[] current = DirtyShoeProtocol.encode(new ClientHello(2, sampleMask(false, true)));
+        byte[] foreign = foreignHello(DirtyShoeProtocol.Opcode.CLIENT_HELLO, Const.HIGHER);
+
+        bridge.cannotSend.add(id);
+        core.onPayload(id, current);
+        core.onPayload(id, foreign);
+        core.onPayload(id, current);
+        core.onPlayerJoin(id);
+        assertTrue(core.isProtocolMismatch(id));
+        assertFalse(core.hasValidClientHello(id));
+        core.tick();
+        assertTrue(bridge.sent.get(id).isEmpty());
+        bridge.cannotSend.remove(id);
+        bridge.failSends.add(id);
+        core.tick();
+        assertEquals(1, bridge.warnings.size());
+        bridge.failSends.remove(id);
+        core.tick();
+        core.onPayload(id, foreign);
+        core.onPayload(id, current);
+        core.onPayload(id, DirtyShoeProtocol.encode(new SkinUpdate(sampleMask(true, false))));
+        for (int i = 0; i <= DirtyShoeServerCore.Const.HANDSHAKE_TIMEOUT_TICKS; i++) core.tick();
+        assertFalse(core.isAuthenticated(id));
         assertTrue(bridge.disconnected.isEmpty());
-        assertEquals(1, bridge.chats.get(mismatch).size());
-        assertTrue(bridge.sent.get(mismatch).isEmpty());
-        // 降级后再次收到错版本包不再重复刷屏提示
-        core.onPayload(mismatch, DirtyShoeProtocol.encode(new ClientHello(1, null)));
-        assertEquals(1, bridge.chats.get(mismatch).size());
+        assertTrue(bridge.chats.get(id).isEmpty());
+        assertEquals(List.of(new ServerHello(2)), bridge.sent.get(id));
+        core.onPlayerLeave(id);
+        handshake(core, id, null);
+        assertFalse(core.isProtocolMismatch(id));
+    }
+
+    // 认证后失配时停止自身与追踪同步，已送达的通告和提示不能再发
+    @Test
+    void lateMismatchStopsAllSyncForTheRestOfTheSession() throws Exception {
+        FakeBridge bridge = new FakeBridge();
+        DirtyShoeServerCore core = core(bridge);
+        UUID id = bridge.add();
+        UUID other = bridge.add();
+
+        handshake(core, id, null);
+        core.onPlayerJoin(other);
+        core.onStartTracking(id, other);
+        bridge.clear();
+        core.onPayload(id, foreignHello(DirtyShoeProtocol.Opcode.CLIENT_HELLO, Const.LOWER));
+        assertTrue(core.isProtocolMismatch(id));
+        assertFalse(core.hasValidClientHello(id));
+        assertFalse(core.isAuthenticated(id));
+        core.onMessage(id, new ClientHello(2, null));
+        core.onStopTracking(id, other);
+        core.onStartTracking(id, other);
+        core.onPlayerRespawn(id);
+        core.tick();
+        assertTrue(bridge.chats.get(id).isEmpty());
+        assertTrue(bridge.sent.get(id).isEmpty());
+    }
+
+    // 强制装端对错版、坏帧及下行未完成的握手一视同仁，反复敲门不能延长超时
+    @Test
+    void requiredModTimeoutCoversMismatchMalformedAndUnsendableConnections() throws Exception {
+        FakeBridge bridge = new FakeBridge();
+        DirtyShoeServerCore core = core(bridge);
+        UUID mismatch = bridge.add();
+        UUID broken = bridge.add();
+        UUID blocked = bridge.add();
+        UUID good = bridge.add();
+        byte[] hello = DirtyShoeProtocol.encode(new ClientHello(2, null));
+
+        bridge.config.requireClientMod = true;
+        bridge.cannotSend.add(blocked);
+        core.onPlayerJoin(mismatch);
+        core.onPlayerJoin(broken);
+        core.onPlayerJoin(blocked);
+        handshake(core, good, null);
+        core.onPayload(mismatch, foreignHello(DirtyShoeProtocol.Opcode.CLIENT_HELLO, Const.LOWER));
+        core.onPayload(broken, new byte[]{2, 0, 0, 0, 0, 2});
+        assertTrue(core.isProtocolMismatch(mismatch));
+        assertFalse(core.isProtocolMismatch(broken));
+        for (int i = 1; i < DirtyShoeServerCore.Const.HANDSHAKE_TIMEOUT_TICKS; i++) {
+            core.onPayload(mismatch, hello);
+            core.onPayload(blocked, hello);
+            core.tick();
+        }
+        assertEquals(List.of(new ServerHello(2)), bridge.sent.get(mismatch));
+        assertTrue(bridge.chats.get(mismatch).isEmpty());
+        assertTrue(bridge.disconnected.isEmpty());
+        assertEquals(1, core.authenticatedCount());
+        core.tick();
+        assertEquals(Set.of(mismatch, broken, blocked), bridge.disconnected.keySet());
+        assertTrue(core.isAuthenticated(good));
+    }
+
+    // 客户端早到时逐段重试下行，只有首份自身状态与视觉都成功后才完成认证
+    @Test
+    void earlyClientHelloSurvivesJoinDelayAndPartialDownlinkFailure() throws Exception {
+        FakeBridge bridge = new FakeBridge();
+        DirtyShoeServerCore core = core(bridge);
+        UUID id = bridge.add();
+        UUID left = bridge.add();
+        byte[] hello = DirtyShoeProtocol.encode(new ClientHello(2, sampleMask(false, true)));
+
+        bridge.cannotSend.add(id);
+        core.onPayload(id, hello);
+        core.onPlayerJoin(id);
+        core.tick();
+        assertFalse(core.isAuthenticated(id));
+        assertTrue(bridge.sent.get(id).isEmpty());
+        bridge.cannotSend.remove(id);
+        bridge.failSends.add(id);
+        core.tick();
+        assertFalse(core.isAuthenticated(id));
+        assertTrue(bridge.sent.get(id).isEmpty());
+        bridge.failSends.remove(id);
+        bridge.failOpcode = DirtyShoeProtocol.Opcode.SELF_STATE;
+        core.tick();
+        assertFalse(core.isAuthenticated(id));
+        assertEquals(List.of(new ServerHello(2)), bridge.sent.get(id));
+        bridge.failOpcode = DirtyShoeProtocol.Opcode.REMOTE_VISUAL;
+        core.tick();
+        assertFalse(core.isAuthenticated(id));
+        assertEquals(1, bridge.count(id, SelfState.class));
+        bridge.failOpcode = 0;
+        core.tick();
+        assertTrue(core.isAuthenticated(id));
+        assertEquals(id, bridge.last(id, RemoteVisual.class).playerUuid());
+        core.onPayload(id, hello);
+        assertEquals(3, bridge.sent.get(id).size());
+        core.onPayload(left, hello);
+        core.onPlayerLeave(left);
+        core.onPlayerJoin(left);
+        assertFalse(core.isAuthenticated(left));
+    }
+
+    // 代理通道仅对有效版本头回应通告，截断帧和上次连接不能启用下行，异版不能认证
+    @Test
+    void proxyDownlinkRequiresValidatedHelloAndSurvivesInitialFailure() throws Exception {
+        FakeBridge bridge = new FakeBridge();
+        DirtyShoeServerCore core = core(bridge);
+        UUID id = bridge.add();
+        UUID bad = bridge.add();
+        byte[] hello = DirtyShoeProtocol.encode(new ClientHello(2, null));
+
+        bridge.proxyCore = core;
+        core.onPayload(bad, new byte[]{2, 0, 0, 0, 0, 2});
+        core.onPlayerJoin(bad);
+        core.onPayload(bad, foreignHello(DirtyShoeProtocol.Opcode.CLIENT_HELLO, 0));
+        core.onMessage(bad, new ClientHello(-1, null));
+        assertFalse(core.hasValidClientHello(bad));
+        assertFalse(core.isProtocolMismatch(bad));
+        assertTrue(bridge.sent.get(bad).isEmpty());
+        core.onPayload(bad, foreignHello(DirtyShoeProtocol.Opcode.CLIENT_HELLO, Const.HIGHER));
+        core.onPayload(bad, hello);
+        assertFalse(core.hasValidClientHello(bad));
+        assertTrue(core.isProtocolMismatch(bad));
+        assertEquals(List.of(new ServerHello(2)), bridge.sent.get(bad));
+        assertTrue(bridge.chats.get(bad).isEmpty());
+        core.onPayload(id, hello);
+        assertFalse(core.hasValidClientHello(id));
+        bridge.failOpcode = DirtyShoeProtocol.Opcode.SELF_STATE;
+        core.onPlayerJoin(id);
+        assertTrue(core.hasValidClientHello(id));
+        assertFalse(core.isAuthenticated(id));
+        assertEquals(List.of(new ServerHello(2)), bridge.sent.get(id));
+        bridge.failOpcode = 0;
+        core.tick();
+        assertTrue(core.isAuthenticated(id));
+        core.onPlayerLeave(id);
+        core.onPlayerJoin(id);
+        assertFalse(core.hasValidClientHello(id));
+        assertEquals(1, bridge.count(id, ServerHello.class));
     }
 
     // 护甲在干净穿戴时不写标签，首次沾污懒分配 ID，炼药锅洗净后立即清除标签并删库
     @Test
     void armorLazyIdAssignmentAndCleanRemovalInWaterCauldron() throws Exception {
+        double x;
         FakeBridge bridge = new FakeBridge();
         DirtyShoeServerCore core = core(bridge);
         UUID player = bridge.add();
@@ -618,24 +1011,113 @@ class MultiplayerCoreTest {
         bridge.inputs.put(player, new DirtyShoeServerCore.PlayerTickInput(
             0.5, 64.3, 0.5, 0.0f, 0.0f, 0.0f, 0.05f,
             true, false, false, false, false, false, true, false,
-            true, true, 0.0f, 1.0f, 1.0, 0.0, 1.0,
-            true, false, true, false, cauldron
+            true, true, 0.0f, 1.0f, 1.0, 0.0, 0.0, 0.0, bridge.config.rain,
+            true, false, true, false, cauldron, false, false
         ));
         core.tick();
         for (int i = 0; i < 160 && bridge.clearedIds.isEmpty(); i++) {
-            double x = (i % 2 == 0) ? 0.4 : 0.6;
+            // 交替移动以触发清洗步进
+            x = (i % 2 == 0) ? 0.4 : 0.6;
             bridge.positions.put(player, new double[]{x, 64.3, 0.5});
             bridge.inputs.put(player, new DirtyShoeServerCore.PlayerTickInput(
                 x, 64.3, 0.5, 0.0f, 0.0f, i * 0.2f, 0.05f,
                 true, false, false, false, false, false, true, false,
-                true, true, 0.0f, 1.0f, 1.0, 0.0, 1.0,
-                true, false, true, false, cauldron
+                true, true, 0.0f, 1.0f, 1.0, 0.0, 0.0, 0.0, bridge.config.rain,
+                true, false, true, false, cauldron, false, false
             ));
             core.tick();
         }
         assertTrue(bridge.clearedIds.contains(assignedId));
         assertNull(bridge.equipped.get(player)[DirtyShoeServerCore.Slot.BOOTS]);
         assertNull(core.armorData(assignedId));
+    }
+
+    // 真实平台首次事件前不按距离泄露近邻，入场前的开始、停止及离场关系必须成对清理
+    @Test
+    void trackingBeforeJoinDoesNotLeakNeighborsOrResurrectStoppedPairs() throws Exception {
+        FakeBridge bridge = new FakeBridge();
+        DirtyShoeServerCore core = core(bridge);
+        UUID viewer = bridge.add();
+        UUID newcomer = bridge.add();
+        UUID target = bridge.add();
+        UUID left = bridge.add();
+
+        core.onPlayerJoin(target);
+        handshake(core, viewer, null);
+        core.tick();
+        assertEquals(1, bridge.count(viewer, RemoteVisual.class));
+        assertEquals(viewer, bridge.last(viewer, RemoteVisual.class).playerUuid());
+        core.onStartTracking(newcomer, viewer);
+        core.onStartTracking(newcomer, target);
+        core.onStopTracking(newcomer, target);
+        core.onStartTracking(newcomer, left);
+        core.onPlayerLeave(left);
+        core.onPlayerJoin(left);
+        core.onStartTracking(viewer, newcomer);
+        handshake(core, newcomer, null);
+        core.tick();
+        assertEquals(2, bridge.count(newcomer, RemoteVisual.class));
+        assertEquals(viewer, bridge.last(newcomer, RemoteVisual.class).playerUuid());
+        assertEquals(newcomer, bridge.last(viewer, RemoteVisual.class).playerUuid());
+        bridge.clear();
+        bridge.dimensions.put(viewer, "minecraft:the_end");
+        core.onDimensionChanged(viewer);
+        assertEquals(viewer, bridge.last(newcomer, RemoteClear.class).playerUuid());
+        assertEquals(newcomer, bridge.last(viewer, RemoteClear.class).playerUuid());
+        core.onStartTracking(newcomer, viewer);
+        bridge.dimensions.put(viewer, "minecraft:overworld");
+        core.onDimensionChanged(viewer);
+        assertNull(bridge.last(newcomer, RemoteVisual.class));
+        assertNull(bridge.last(viewer, RemoteVisual.class));
+        core.onStartTracking(newcomer, viewer);
+        core.onStartTracking(viewer, newcomer);
+        core.onPlayerLeave(newcomer);
+        bridge.clear();
+        handshake(core, newcomer, null);
+        assertEquals(1, bridge.count(newcomer, RemoteVisual.class));
+        assertNull(bridge.last(viewer, RemoteVisual.class));
+    }
+
+    // 视觉连续变化合并下发，遮罩不引发无效广播，新观察者与命令结果仍需立即可见
+    @Test
+    void visualsCoalesceWithoutDelayingCommandsOrFirstTracking() throws Exception {
+        int interval = DirtyShoeServerCore.Const.VISUAL_INTERVAL_TICKS;
+        FakeBridge bridge = new FakeBridge();
+        DirtyShoeServerCore core = core(bridge);
+        UUID target = bridge.add();
+        UUID viewer = bridge.add();
+        UUID late = bridge.add();
+        RemoteVisual latest;
+
+        bridge.ops.add(target);
+        bridge.config.dirtRateMultiplier = 10.0;
+        core.onStartTracking(viewer, target);
+        handshake(core, target, null);
+        handshake(core, viewer, null);
+        handshake(core, late, null);
+        bridge.clear();
+        for (int i = 0; i < interval; i++) core.onMessage(target, new SkinUpdate(sampleMask(i % 2 == 0, true)));
+        assertNull(bridge.last(viewer, RemoteVisual.class));
+        for (int i = 0; i < interval * 4; i++) {
+            bridge.move(target, i * 3.0, 64.0, 0.5, false, false, null, false, false);
+            core.tick();
+        }
+        assertTrue(bridge.count(viewer, RemoteVisual.class) <= 4);
+        latest = bridge.last(viewer, RemoteVisual.class);
+        assertNotNull(latest);
+        assertLayer(core.playerData(target).inner(), latest.innerVisual(), true);
+        bridge.clear();
+        core.onStartTracking(late, target);
+        assertEquals(target, bridge.last(late, RemoteVisual.class).playerUuid());
+        assertTrue(core.commandSetCoverage(target, 0.5));
+        latest = bridge.last(viewer, RemoteVisual.class);
+        assertNotNull(latest);
+        assertLayer(core.playerData(target).inner(), latest.innerVisual(), true);
+        assertTrue(core.commandSetConcentration(target, 0.8));
+        assertEquals(2, bridge.count(target, RemoteVisual.class));
+        assertEquals(2, bridge.count(viewer, RemoteVisual.class));
+        assertTrue(core.commandSetConcentration(target, 0.8));
+        assertEquals(2, bridge.count(viewer, RemoteVisual.class));
     }
 
     // 实体跟踪事件驱动自身与他人的视觉同步，包括纯净原版目标
@@ -669,6 +1151,7 @@ class MultiplayerCoreTest {
         UUID a = bridge.add();
         UUID b = bridge.add();
 
+        bridge.distanceFallback = true;
         handshake(core, a, null);
         handshake(core, b, null);
         bridge.clear();
@@ -697,6 +1180,7 @@ class MultiplayerCoreTest {
         bridge.online.remove(b);
         core.onPlayerLeave(b);
         assertEquals(b, bridge.last(a, RemoteClear.class).playerUuid());
+        core.saveAll();
     }
 
     // 验证服务端原生命令、权限裁决与 SkinUpdate 生效
@@ -713,14 +1197,14 @@ class MultiplayerCoreTest {
         handshake(core, op, null);
         bridge.clear();
         assertTrue(core.commandHelp(normal));
-        assertEquals(5, bridge.chats.get(normal).size());
+        assertEquals(7, bridge.chats.get(normal).size());
         for (String line : bridge.chats.get(normal)) {
             assertFalse(line.contains("[DirtyShoe]"));
             assertTrue(line.startsWith("§a/dirtyshoe "));
         }
         assertFalse(core.commandArmorCheck(normal, false));
         assertFalse(core.commandSetCoverage(normal, 0.5));
-        assertFalse(core.commandEffect(normal, true, 2, 30.0));
+        assertFalse(core.commandEffect(normal, true, 2, 30.0, false));
         assertTrue(core.commandCurrent(normal));
 
         nodes.put(DirtyPermission.SET, true);
@@ -728,9 +1212,9 @@ class MultiplayerCoreTest {
         assertTrue(core.commandSetCoverage(normal, 0.5));
         assertTrue(core.commandSetConcentration(normal, 0.8));
         assertTrue(core.playerData(normal).inner().concentration() > 0.79);
-        assertTrue(core.commandEffect(op, true, 3, -1.0));
+        assertTrue(core.commandEffect(op, true, 3, -1.0, false));
         assertEquals(3, core.playerData(op).climate().wetManualLevel());
-        assertTrue(core.commandEffect(op, true, 0, 0.0));
+        assertTrue(core.commandEffect(op, true, 0, 0.0, false));
         assertEquals(0, core.playerData(op).climate().wetManualLevel());
 
         // 客户端上报 SkinUpdate 更新裤腿外层显示开关
@@ -760,14 +1244,14 @@ class MultiplayerCoreTest {
             else return null;
             return new ByteArrayInputStream(json.getBytes(StandardCharsets.UTF_8));
         });
-        List<String> help = DirtyMessages.help((key, args) -> i18n.format("en_us", key, args));
+        List<String> help = DirtyMessages.help((key, args) -> i18n.format("en_us", key, args), true);
         assertEquals("en_us", ServerI18n.normalizeLocale("../etc/passwd"));
         assertEquals("zh_cn", ServerI18n.normalizeLocale("ZH-cn"));
         assertEquals("§f已将覆盖率设为 §a50%", i18n.format("zh_cn", "dirtyshoe.command.set_coverage", "50%"));
         assertEquals("View status", i18n.format("zh_cn", "dirtyshoe.menu.current"));
         assertEquals("View status", i18n.format("ja_jp", "dirtyshoe.menu.current"));
         assertEquals("missing.key", i18n.format("en_us", "missing.key"));
-        assertEquals(5, help.size());
+        assertEquals(7, help.size());
         assertFalse(help.get(0).contains("[DirtyShoe]"));
     }
 
@@ -843,6 +1327,161 @@ class MultiplayerCoreTest {
         storage.loadPlayer(id);
         assertFalse(storage.savePlayer(id, PlayerPersistenceData.empty()));
         assertArrayEquals(bad, Files.readAllBytes(storage.playerPath(id)));
+    }
+
+    // 静止时只保存实际变化的环境或倒计时，干净玩家的空转时钟不能创建无意义存档
+    @Test
+    void stationaryClimateAndFiniteTimersSurviveAutosaveLogoutAndRestart() throws Exception {
+        int interval = DirtyShoeServerCore.Const.SELF_STATE_INTERVAL_TICKS;
+        FakeBridge bridge = new FakeBridge();
+        WorldDirtyStorage storage = new WorldDirtyStorage(temp, bridge::logWarn);
+        DirtyShoeServerCore core = new DirtyShoeServerCore(bridge, storage);
+        UUID clean = bridge.add();
+        UUID rainy = bridge.add();
+        UUID manual = bridge.add();
+        Climate.Snapshot savedRain;
+        Climate.Snapshot savedTimer;
+
+        bridge.config.armorCheck = false;
+        bridge.ops.add(manual);
+        core.onPlayerJoin(clean);
+        core.onPlayerJoin(rainy);
+        handshake(core, manual, null);
+        assertFalse(core.playerData(manual).armorCheck());
+        bridge.stand(clean, 0.0);
+        bridge.stand(rainy, 0.5);
+        bridge.stand(manual, 0.0);
+        core.tick();
+        assertTrue(core.commandEffect(manual, true, 3, 60.0, false));
+        core.saveDirty();
+        bridge.clear();
+        // 首个周期允许同步命令改变的综合倍率，后续倍率不变仍要同步时钟
+        for (int i = 0; i < interval * 3; i++) core.tick();
+        assertEquals(3, bridge.count(manual, SelfState.class));
+        assertEquals(core.playerData(manual).climate(), bridge.last(manual, SelfState.class).climate());
+        core.saveDirty();
+        storage.flushPending();
+        assertFalse(Files.exists(storage.playerPath(clean)));
+        assertEquals(core.playerData(rainy).climate(), storage.loadPlayer(rainy).climate());
+        assertEquals(core.playerData(manual).climate(), storage.loadPlayer(manual).climate());
+        bridge.stand(rainy, 0.0);
+        for (int i = 0; i < interval; i++) core.tick();
+        savedRain = core.playerData(rainy).climate();
+        savedTimer = core.playerData(manual).climate();
+        assertTrue(savedRain.rainBonus() > 0.0);
+        assertFalse(savedRain.wasRain());
+        assertTrue(savedTimer.wetManualRemaining() < storage.loadPlayer(manual).climate().wetManualRemaining());
+        core.onPlayerLogout(rainy);
+        core.onPlayerLogout(manual);
+        core.saveAll();
+        assertFalse(Files.exists(storage.playerPath(clean)));
+        bridge.config.armorCheck = true;
+        core = core(bridge);
+        core.onPlayerJoin(rainy);
+        core.onPlayerJoin(manual);
+        assertEquals(savedRain, core.playerData(rainy).climate());
+        assertEquals(savedTimer, core.playerData(manual).climate());
+        assertFalse(core.playerData(manual).armorCheck());
+    }
+
+    // 有待写任务时离场与重登不得等待全局屏障，关服必须按提交顺序写入最新会话
+    @Test
+    @Timeout(10)
+    void logoutAndImmediateRejoinUseLatestPendingSnapshotWithoutBlocking() {
+        FakeBridge bridge = new FakeBridge();
+        WorldDirtyStorage storage = new WorldDirtyStorage(temp, bridge::logWarn);
+        DirtyShoeServerCore core = new DirtyShoeServerCore(bridge, storage);
+        UUID id = bridge.add();
+        CompletableFuture<Void> release = new CompletableFuture<>();
+        CompletableFuture<Void> blocker;
+
+        bridge.ops.add(id);
+        core.onPlayerJoin(id);
+        // 超时自动释放队列，回归时也不会把后续测试永久卡在共享执行器中
+        blocker = AtomicFiles.runIoAsync(() -> release.orTimeout(5, TimeUnit.SECONDS).join());
+        try {
+            assertTrue(core.commandEffect(id, true, 1, 100.0, false));
+            core.saveDirty();
+            assertTrue(core.commandEffect(id, true, 2, 90.0, false));
+            core.onPlayerLogout(id);
+            core.onPlayerJoin(id);
+            assertEquals(2, core.playerData(id).climate().wetManualLevel());
+            assertTrue(core.commandEffect(id, true, 3, 80.0, false));
+            core.onPlayerLeave(id);
+            assertFalse(blocker.isDone());
+            assertFalse(Files.exists(storage.playerPath(id)));
+        } finally {
+            release.complete(null);
+            core.saveAll();
+        }
+        assertNull(core.playerData(id));
+        assertEquals(3, storage.loadPlayer(id).climate().wetManualLevel());
+    }
+
+    // 保存目录暂时不可用后写入新快照，重登不得再恢复先前失败的数据
+    @Test
+    void successfulLaterWriteSupersedesOldFailureForOfflinePlayer() throws Exception {
+        FakeBridge bridge = new FakeBridge();
+        WorldDirtyStorage storage = new WorldDirtyStorage(temp, bridge::logWarn);
+        DirtyShoeServerCore core = new DirtyShoeServerCore(bridge, storage);
+        UUID id = bridge.add();
+        Path directory = storage.playerPath(id).getParent();
+
+        bridge.ops.add(id);
+        core.onPlayerJoin(id);
+        Files.createDirectories(directory.getParent());
+        Files.write(directory, new byte[]{1});
+        assertTrue(core.commandEffect(id, true, 1, 100.0, false));
+        core.saveDirty();
+        storage.flushPending();
+        assertFalse(bridge.warnings.isEmpty());
+        Files.delete(directory);
+        assertTrue(core.commandEffect(id, true, 2, 90.0, false));
+        core.onPlayerLogout(id);
+        storage.flushPending();
+        assertNull(core.playerData(id));
+        core.onPlayerJoin(id);
+        assertEquals(2, core.playerData(id).climate().wetManualLevel());
+        core.saveAll();
+        assertEquals(2, storage.loadPlayer(id).climate().wetManualLevel());
+    }
+
+    // 保护损坏分片中的护甲，模拟与命令均不得重绑、洗掉标签或覆盖原始字节
+    @Test
+    void unavailableArmorIsNotReboundOrClearedByPhysicsAndCommands() throws Exception {
+        FakeBridge bridge = new FakeBridge();
+        WorldDirtyStorage storage = new WorldDirtyStorage(temp, bridge::logWarn);
+        DirtyShoeServerCore core;
+        UUID id = bridge.add();
+        String armor = armorKey("locked-boots");
+        Path shard;
+        byte[] broken = {1, 2, 3};
+
+        storage.markArmorDirty(armor, dirty());
+        assertTrue(storage.saveDirtyArmor());
+        try (var files = Files.list(temp.resolve("dirtyshoe/armor"))) {
+            shard = files.findFirst().orElseThrow();
+        }
+        Files.write(shard, broken);
+        core = new DirtyShoeServerCore(bridge, storage);
+        assertTrue(core.isArmorUnavailable(armor));
+        bridge.ops.add(id);
+        bridge.equipped.get(id)[DirtyShoeServerCore.Slot.BOOTS] = armor;
+        bridge.move(id, 0.5, 64.0, 0.5, true, false, null, false, false);
+        handshake(core, id, null);
+        core.tick();
+        assertTrue(core.commandSetCoverage(id, 1.0));
+        assertNull(core.armorData(armor));
+        assertNull(bridge.last(id, RemoteVisual.class).bootsId());
+        assertTrue(core.commandSetCoverage(id, 0.0));
+        core.saveAll();
+        assertEquals(armor, bridge.equipped.get(id)[DirtyShoeServerCore.Slot.BOOTS]);
+        assertTrue(bridge.clearedIds.isEmpty());
+        assertTrue(bridge.assignedIds.isEmpty());
+        assertArrayEquals(broken, Files.readAllBytes(shard));
+        Files.write(storage.armorPath(), broken);
+        core = core(bridge);
+        assertNull(core.newArmorId());
     }
 
     // 验证异步自动保存、离场保存与关服等待刷新
@@ -925,11 +1564,11 @@ class MultiplayerCoreTest {
     // 验证远端视觉缓存按变更刷新且换件重置遮罩
     @Test
     void remotePlayerStateUpdatesOnlyOnVisualChanges() {
+        long skinVersion;
         UUID id = UUID.randomUUID();
         SoilLayer source = dirty();
-        RemoteVisual visual = new RemoteVisual(id, true, source, new SoilLayer(), "old", source, null, null);
+        RemoteVisual visual = new RemoteVisual(id, true, source, new SoilLayer(), "old", source, null, null, 3);
         RemotePlayerState remote = new RemotePlayerState(visual);
-        long skinVersion;
 
         remote.soil.inner.sampled = true;
         remote.soil.boots.sampled = true;
@@ -941,7 +1580,7 @@ class MultiplayerCoreTest {
         remote.update(visual);
         assertEquals(skinVersion + 1, remote.soil.inner.version);
         assertFalse(remote.soil.inner.exists(1));
-        remote.update(new RemoteVisual(id, true, new SoilLayer(), new SoilLayer(), "new", new SoilLayer(), null, null));
+        remote.update(new RemoteVisual(id, true, new SoilLayer(), new SoilLayer(), "new", new SoilLayer(), null, null, 3));
         assertEquals("new", remote.bootsId);
         assertFalse(remote.soil.boots.sampled);
         assertTrue(remote.soil.boots.isEmpty());
@@ -984,8 +1623,8 @@ class MultiplayerCoreTest {
         b.restore(a.snapshot());
         assertEquals(a.snapshot(), b.snapshot());
         for (int i = 0; i < 40; i++) {
-            a.tick(0.05, i < 10, i > 30, false, 0.75, 0.35, i % 2 == 0, 0.3);
-            b.tick(0.05, i < 10, i > 30, false, 0.75, 0.35, i % 2 == 0, 0.3);
+            a.tick(0.05, i < 10, i > 30, false, 0.75, 0.0, 0.65, i % 2 == 0, 0.3, new RainSettings());
+            b.tick(0.05, i < 10, i > 30, false, 0.75, 0.0, 0.65, i % 2 == 0, 0.3, new RainSettings());
             assertEquals(a.snapshot(), b.snapshot());
         }
         beforeClear = a.snapshot();
@@ -995,8 +1634,8 @@ class MultiplayerCoreTest {
 
     // 序列化简单键值映射为 JSON 供多语言测试流使用
     private static String toJson(Map<String, String> entries) {
-        StringBuilder sb = new StringBuilder("{");
         boolean first = true;
+        StringBuilder sb = new StringBuilder("{");
 
         for (var entry : entries.entrySet()) {
             if (!first) sb.append(',');
@@ -1004,5 +1643,859 @@ class MultiplayerCoreTest {
             sb.append('"').append(entry.getKey()).append("\":\"").append(entry.getValue()).append('"');
         }
         return sb.append('}').toString();
+    }
+
+    // 加载阶段禁止物理、握手、保存和提前清理护甲
+    @Test
+    void asyncJoinAndLazyArmor() {
+        FakeBridge bridge = new FakeBridge();
+        AsyncStorage storage = new AsyncStorage();
+        DirtyShoeServerCore core = new DirtyShoeServerCore(bridge, storage);
+        UUID id = bridge.add();
+        CompletableFuture<PlayerPersistenceData> stale = storage.player;
+
+        bridge.equipped.get(id)[0] = armorKey("boots");
+        bridge.move(id, 0, 64, 0, true, false, null, false, false);
+        core.onPlayerJoin(id);
+        core.tick();
+        core.saveAll();
+        assertNull(core.playerData(id));
+        assertTrue(bridge.sent.get(id).isEmpty());
+        assertEquals(0, storage.reads);
+        core.onPlayerLeave(id);
+        assertEquals(1, storage.releases);
+        storage.player = new CompletableFuture<>();
+        core.onPlayerJoin(id);
+        core.onMessage(id, new ClientHello(2, null));
+        stale.complete(player());
+        core.tick();
+        assertNull(core.playerData(id));
+        assertFalse(core.isAuthenticated(id));
+        assertEquals(0, storage.writes);
+        storage.player.complete(PlayerPersistenceData.empty());
+        assertNull(core.playerData(id));
+        core.tick();
+        assertTrue(core.isAuthenticated(id));
+        assertTrue(core.isArmorUnavailable(armorKey("boots")));
+        core.tick();
+        assertEquals(1, storage.reads);
+        assertTrue(bridge.clearedIds.isEmpty());
+        storage.armor.complete(dirty());
+        assertNull(core.armorData(armorKey("boots")));
+        core.tick();
+        assertNotNull(core.armorData(armorKey("boots")));
+        assertEquals(armorKey("boots"), bridge.equipped.get(id)[0]);
+        assertTrue(bridge.clearedIds.isEmpty());
+        bridge.equipped.get(id)[0] = armorKey("missing");
+        storage.armor = new CompletableFuture<>();
+        core.tick();
+        assertTrue(bridge.clearedIds.isEmpty());
+        storage.armor.complete(null);
+        core.tick();
+        assertEquals(List.of(armorKey("missing")), bridge.clearedIds);
+    }
+
+    // 查询异常不能被当成空记录
+    @Test
+    void failedReadsNeverClearOrOverwrite() {
+        FakeBridge bridge = new FakeBridge();
+        AsyncStorage storage = new AsyncStorage();
+        DirtyShoeServerCore core = new DirtyShoeServerCore(bridge, storage);
+        UUID id = bridge.add();
+
+        bridge.equipped.get(id)[0] = armorKey("boots");
+        bridge.move(id, 0, 64, 0, true, false, null, false, false);
+        core.onPlayerJoin(id);
+        storage.player.complete(PlayerPersistenceData.empty());
+        core.tick();
+        storage.armor.completeExceptionally(new IOException());
+        core.tick();
+        core.tick();
+        assertTrue(bridge.clearedIds.isEmpty());
+        assertEquals(1, storage.reads);
+        storage.armor = CompletableFuture.completedFuture(dirty());
+        for (int i = 0; i < 300; i++) core.tick();
+        assertEquals(2, storage.reads);
+        assertNotNull(core.armorData(armorKey("boots")));
+        assertTrue(bridge.clearedIds.isEmpty());
+        core.onPlayerLeave(id);
+        storage.player = CompletableFuture.failedFuture(new IOException());
+        core.onPlayerJoin(id);
+        core.tick();
+        assertNull(core.playerData(id));
+        assertEquals(0, storage.writes);
+    }
+
+    // 校验统一指令、清除语法、语言与水花即时同步
+    @Test
+    void unifiedCommands() {
+        FakeBridge bridge = new FakeBridge();
+        DirtyShoeServerCore core = core(bridge);
+        UUID id = bridge.add();
+        List<Message> sent = bridge.sent.get(id);
+
+        core.onPlayerJoin(id);
+        core.onMessage(id, new ClientHello(2, null));
+        assertTrue(core.command(id));
+        assertTrue(core.command(id, "current"));
+        assertFalse(core.command(id, "reload"));
+        bridge.ops.add(id);
+        assertFalse(core.commandReload(id));
+        bridge.reload = true;
+        bridge.config.serverLocale = "zh_cn";
+        assertTrue(core.commandReload(null));
+        assertEquals(ServerI18n.tr("zh_cn", "dirtyshoe.command.reloaded"), bridge.console);
+        assertTrue(core.command(id, "reload"));
+        assertEquals("Wet", core.translator(id).tr("effect.dirtyshoe.wet"));
+        bridge.config.messageMode = "server_only";
+        assertEquals(ServerI18n.tr("zh_cn", "effect.dirtyshoe.wet"), core.translator(id).tr("effect.dirtyshoe.wet"));
+        assertTrue(core.command(id, "set", "armorcheck", "disable"));
+        assertTrue(core.command(id, "set", "coverage", "50%"));
+        assertTrue(core.command(id, "set", "concentration", "40%"));
+        assertFalse(core.command(id, "set", "effect", "wet", "10", "3", "yes"));
+        assertFalse(core.command(id, "set", "effect", "wet", "10", "256"));
+        assertTrue(core.command(id, "set", "effect", "wet", "infinity", "10"));
+        assertTrue(sent.stream().anyMatch(m -> m instanceof RemoteVisual v && v.wetParticleLevel() == 5));
+        sent.clear();
+        assertTrue(core.command(id, "set", "effect", "wet", "infinity", "10", "true"));
+        assertTrue(sent.stream().anyMatch(m -> m instanceof RemoteVisual v && v.wetParticleLevel() == 0));
+        for (String clear : List.of("clear", "0", "0 1", "30 0", "infinity 0 false")) {
+            assertTrue(core.command(id, "set", "effect", "dry", "30", "1", "true"));
+            assertTrue(core.playerData(id).climate().dryManualHideParticles());
+            assertTrue(core.command(id, ("set effect dry " + clear).split(" ")));
+            assertEquals(0, core.playerData(id).climate().dryManualLevel());
+            assertFalse(core.playerData(id).climate().dryManualHideParticles());
+        }
+    }
+
+    // 新快照标志往返与非法水花字节拦截
+    @Test
+    void extendedClimateAndParticleWire() throws IOException {
+        byte[] frame;
+        byte[] body;
+        byte[] invalid;
+        UUID id = UUID.randomUUID();
+        Climate climate = new Climate();
+        SelfState state;
+
+        climate.tick(0.25, false, false, false, 0, 3, 0, true, 0, new RainSettings());
+        climate.wetCommand.set(2, 60, true);
+        climate.dryCommand.set(1, 60, true);
+        climate.refresh();
+        state = new SelfState(climate.snapshot(), 1, 1, 1);
+        assertEquals(state, DirtyShoeProtocol.decodeServer(DirtyShoeProtocol.encode(state)));
+        assertEquals(2, DirtyShoeProtocol.Const.PROTOCOL_VERSION);
+        assertEquals(1, DirtyShoeCodec.Const.FORMAT_VERSION);
+        for (int level : List.of(-1, 6, 256)) {
+            assertThrows(IOException.class, () -> DirtyShoeProtocol.encode(
+                new RemoteVisual(id, true, dirty(), dirty(), null, null, null, null, level)));
+        }
+        frame = DirtyShoeProtocol.encode(new RemoteVisual(id, true, dirty(), dirty(), null, null, null, null, 5));
+        assertEquals(5, ((RemoteVisual) DirtyShoeProtocol.decodeServer(frame)).wetParticleLevel());
+        body = Arrays.copyOfRange(frame, 2, frame.length);
+        if (frame[1] == DirtyShoeProtocol.Const.COMPRESS_ON) body = DirtyShoeCodec.decompress(body);
+        invalid = new byte[body.length + 2];
+        invalid[0] = frame[0];
+        System.arraycopy(body, 0, invalid, 2, body.length);
+        invalid[invalid.length - 1] = (byte) 255;
+        assertThrows(IOException.class, () -> DirtyShoeProtocol.decodeServer(invalid));
+    }
+
+    // 独立按旧版字段顺序生成存档，装备段紧接预算
+    private static byte[] legacyFile(boolean client, int flag, boolean trailing) throws IOException {
+        ByteArrayOutputStream raw = new ByteArrayOutputStream();
+
+        try (var out = new DataOutputStream(raw)) {
+            out.writeInt(DirtyShoeCodec.Const.MAGIC);
+            out.writeByte(1);
+            out.writeByte(client ? DirtyShoeCodec.FileKind.CLIENT_SERVER : DirtyShoeCodec.FileKind.PLAYER);
+            DirtyShoeCodec.writeLayerFull(out, dirty());
+            DirtyShoeCodec.writeLayerFull(out, new SoilLayer());
+            for (double value : new double[]{100, 0.5, 0, 0, 0.1, 1}) out.writeDouble(value);
+            out.writeInt(0);
+            for (double value : new double[]{0.5, 0, 0.5, 0}) out.writeDouble(value);
+            out.writeInt(2);
+            out.writeDouble(12);
+            out.writeInt(0);
+            out.writeDouble(0);
+            out.writeByte(flag);
+            out.writeLong(12345678901L);
+            out.writeDouble(0.125);
+            out.writeDouble(0.25);
+            out.writeDouble(0.75);
+            if (client) {
+                out.writeBoolean(true);
+                out.writeUTF("boots");
+                DirtyShoeCodec.writeLayerFull(out, dirty());
+                out.writeBoolean(false);
+            }
+            if (trailing) out.writeByte(42);
+        }
+        return DirtyShoeCodec.compress(raw.toByteArray());
+    }
+
+    // 两类旧存档都要完整消费且校验标志
+    @Test
+    void legacyFilesPreserveBudgetsAndRejectTrailingBytes() throws IOException {
+        PlayerPersistenceData data = DirtyShoeCodec.decodePlayerData(legacyFile(false, 1, false));
+        ClientServerPersistenceData local = DirtyShoeCodec.decodeClientServerData(legacyFile(true, 1, false));
+
+        assertPlayer(data, local.player());
+        assertTrue(data.armorCheck());
+        assertTrue(data.inner().dirty(0));
+        assertEquals(12345678901L, data.contacts());
+        assertEquals(0.125, data.dustBudget());
+        assertEquals(0.25, data.stain0());
+        assertEquals(0.75, data.stain1());
+        assertEquals(12, data.climate().wetManualRemaining());
+        assertFalse(data.climate().dimensionWet());
+        assertFalse(data.climate().wetManualHideParticles());
+        assertFalse(data.climate().dryManualHideParticles());
+        assertEquals(Climate.Const.RAIN_DECAY, data.climate().rainDecay());
+        assertEquals("boots", local.boots().signature());
+        assertTrue(local.boots().soil().dirty(0));
+        assertNull(local.leggings());
+        assertThrows(IOException.class, () -> DirtyShoeCodec.decodePlayerData(legacyFile(false, 1, true)));
+        assertThrows(IOException.class, () -> DirtyShoeCodec.decodeClientServerData(legacyFile(true, 1, true)));
+        assertThrows(IOException.class, () -> DirtyShoeCodec.decodePlayerData(legacyFile(false, 2, false)));
+    }
+
+    // 在解压后的真实存档上增删字节，禁止以另一种布局吞掉损坏数据
+    @Test
+    void climateMarkerSeparatesLegacyAndExtendedFiles() throws IOException {
+        int marker;
+        byte[] legacy = DirtyShoeCodec.decompress(legacyFile(false, 0, false));
+        byte[] current;
+        PlayerPersistenceData data = DirtyShoeCodec.decodePlayerData(DirtyShoeCodec.compress(legacy));
+
+        assertFalse(data.armorCheck());
+        assertFalse(data.climate().dimensionDry());
+        current = DirtyShoeCodec.decompress(DirtyShoeCodec.encodePlayerData(data));
+        // 从旧版尾部跳过护甲开关、接触计数和预算字段
+        marker = legacy.length - 1 - Long.BYTES - 3 * Double.BYTES;
+        assertEquals(13, current.length - legacy.length);
+        assertEquals(DirtyShoeCodec.Const.EXTENDED_CLIMATE_MARKER, Byte.toUnsignedInt(current[marker]));
+        assertPlayer(data, DirtyShoeCodec.decodePlayerData(DirtyShoeCodec.compress(current)));
+        assertThrows(IOException.class, () -> DirtyShoeCodec.decodePlayerData(
+            DirtyShoeCodec.compress(Arrays.copyOf(legacy, legacy.length + 11))));
+        assertThrows(IOException.class, () -> DirtyShoeCodec.decodePlayerData(
+            DirtyShoeCodec.compress(Arrays.copyOf(current, current.length - 11))));
+        // 旧版自动干燥强于岩浆防护时恢复永久维度标志
+        ByteBuffer.wrap(legacy).putDouble(marker - 2 * Integer.BYTES - 5 * Double.BYTES, 0.5);
+        assertTrue(DirtyShoeCodec.decodePlayerData(DirtyShoeCodec.compress(legacy)).climate().dimensionDry());
+        current[marker + 2] = 2;
+        assertThrows(IOException.class, () -> DirtyShoeCodec.decodePlayerData(DirtyShoeCodec.compress(current)));
+        current[marker + 2] = 0;
+        current[marker + 13] = 2;
+        assertThrows(IOException.class, () -> DirtyShoeCodec.decodePlayerData(DirtyShoeCodec.compress(current)));
+    }
+
+    // 伪造上行压缩包必须在解压时被拦截
+    @Test
+    void compressedClientLimitAndStrictClimateFlags() throws IOException {
+        byte[] raw = new byte[DirtyShoeProtocol.Const.MAX_C2S_BYTES * 2];
+        byte[] packed = DirtyShoeCodec.compress(raw);
+        byte[] frame = ByteBuffer.allocate(packed.length + 2).put((byte) DirtyShoeProtocol.Opcode.CLIENT_HELLO)
+            .put((byte) DirtyShoeProtocol.Const.COMPRESS_ON).put(packed).array();
+        byte[] state;
+        ByteArrayOutputStream body = new ByteArrayOutputStream();
+
+        assertArrayEquals(raw, DirtyShoeCodec.decompress(packed, 0, packed.length, raw.length));
+        assertThrows(IOException.class, () -> DirtyShoeCodec.decompress(packed, 0, packed.length, raw.length - 1));
+        assertEquals("Inflated data exceeds limit", assertThrows(IOException.class, () -> DirtyShoeProtocol.decodeClient(frame)).getMessage());
+        try (var out = new DataOutputStream(body)) {
+            out.writeByte(DirtyShoeProtocol.Opcode.SELF_STATE);
+            out.writeByte(DirtyShoeProtocol.Const.COMPRESS_OFF);
+            DirtyShoeCodec.writeClimate(out, new Climate().snapshot());
+            for (int i = 0; i < 3; i++) out.writeDouble(1);
+        }
+        state = body.toByteArray();
+        assertTrue(DirtyShoeProtocol.decodeServer(state) instanceof SelfState);
+        assertThrows(IOException.class, () -> DirtyShoeProtocol.decodeServer(Arrays.copyOf(state, state.length + 1)));
+        assertThrows(IOException.class, () -> DirtyShoeProtocol.decodeServer(Arrays.copyOf(state, state.length - 11)));
+        // 跳过帧头和气候段开头的连续浮点字段
+        state[2 + 6 * Double.BYTES] = 2;
+        assertThrows(IOException.class, () -> DirtyShoeProtocol.decodeServer(state));
+    }
+
+    // 自定义降雨衰减在本地恢复及自身状态同步后保持一致
+    @Test
+    void decaySurvivesSnapshotAndNetwork() throws IOException {
+        RainSettings settings = new RainSettings();
+        Climate source;
+        Climate restored = new Climate();
+        SelfState wire;
+
+        for (double decay : new double[]{0.003, 0, Double.MIN_VALUE}) {
+            settings.rainWetDecay = decay;
+            source = new Climate();
+            source.tick(1, false, false, false, 1, 0, 0, true, 0, settings);
+            source.tick(0.1, false, false, false, 0, 0, 0, true, 0, settings);
+            if (decay == 0.003) assertTrue(source.remaining(true) > 0);
+            else assertEquals(Climate.Const.PERMANENT, source.remaining(true));
+            restored.restore(source.snapshot());
+            assertEquals(source.remaining(true), restored.remaining(true));
+            wire = (SelfState) DirtyShoeProtocol.decodeServer(DirtyShoeProtocol.encode(new SelfState(source.snapshot(), 1, 1, 1)));
+            restored.restore(wire.climate());
+            assertEquals(decay, restored.snapshot().rainDecay());
+            assertEquals(source.remaining(true), restored.remaining(true));
+        }
+    }
+
+    // 加载期间的死亡清理不能被重生或旧快照撤销
+    @Test
+    void deathWhileLoadingClearsBothLives() {
+        FakeBridge bridge;
+        AsyncStorage storage;
+        DirtyShoeServerCore core;
+        UUID id;
+
+        for (boolean respawn : List.of(false, true)) {
+            bridge = new FakeBridge();
+            storage = new AsyncStorage();
+            core = new DirtyShoeServerCore(bridge, storage);
+            id = bridge.add();
+            bridge.ops.add(id);
+            core.onPlayerJoin(id);
+            core.onMessage(id, new ClientHello(2, null));
+            core.onPlayerDeath(id);
+            if (respawn) core.onPlayerRespawn(id);
+            storage.player.complete(player());
+            core.tick();
+            assertTrue(core.isAuthenticated(id));
+            assertTrue(core.playerData(id).inner().isEmpty());
+            assertTrue(core.playerData(id).outer().isEmpty());
+            assertEquals(new Climate().snapshot(), core.playerData(id).climate());
+            core.saveDirty();
+            assertEquals(1, storage.writes);
+            assertEquals(respawn, core.commandArmorCheck(id, true));
+        }
+    }
+
+    // 握手下行阻塞及加载期间只应用最后一份遮罩
+    @Test
+    void latestMaskSurvivesLoadingAndDelayedHandshake() {
+        FakeBridge bridge = new FakeBridge();
+        AsyncStorage storage = new AsyncStorage();
+        DirtyShoeServerCore core = new DirtyShoeServerCore(bridge, storage);
+        UUID id = bridge.add();
+        SoilState visible = new SoilState(1);
+
+        Arrays.fill(visible.outer.original, 0xffffffff);
+        bridge.ops.add(id);
+        bridge.cannotSend.add(id);
+        core.onPlayerJoin(id);
+        core.onMessage(id, new ClientHello(2, SkinMask.capture(visible)));
+        core.onMessage(id, new SkinUpdate(SkinMask.capture(visible)));
+        core.onMessage(id, new SkinUpdate(sampleMask(true, true)));
+        storage.player.complete(PlayerPersistenceData.empty());
+        core.tick();
+        assertFalse(core.isAuthenticated(id));
+        bridge.cannotSend.remove(id);
+        core.tick();
+        assertTrue(core.isAuthenticated(id));
+        assertTrue(core.commandSetCoverage(id, 1));
+        assertTrue(core.playerData(id).outer().dirty(1));
+        assertFalse(core.playerData(id).outer().dirty(0));
+    }
+
+    // 服务端发出握手后收到的换肤应覆盖加载期遮罩，并保留到首次空握手
+    @Test
+    void skinUpdateBetweenServerAndClientHelloWins() {
+        FakeBridge bridge = new FakeBridge();
+        AsyncStorage storage = new AsyncStorage();
+        DirtyShoeServerCore core = new DirtyShoeServerCore(bridge, storage);
+        UUID id = bridge.add();
+        SoilState visible = new SoilState(1);
+
+        Arrays.fill(visible.outer.original, 0xffffffff);
+        bridge.ops.add(id);
+        core.onPlayerJoin(id);
+        core.onMessage(id, new SkinUpdate(SkinMask.capture(visible)));
+        storage.player.complete(PlayerPersistenceData.empty());
+        core.tick();
+        assertNotNull(bridge.last(id, ServerHello.class));
+        core.onMessage(id, new SkinUpdate(sampleMask(true, true)));
+        assertFalse(core.isAuthenticated(id));
+        core.onMessage(id, new ClientHello(DirtyShoeProtocol.Const.PROTOCOL_VERSION, null));
+        assertTrue(core.isAuthenticated(id));
+        assertTrue(core.commandSetCoverage(id, 1));
+        assertFalse(core.playerData(id).outer().dirty(0));
+        assertTrue(core.playerData(id).outer().dirty(1));
+    }
+
+    // 连续握手和换肤按到达顺序覆盖，空握手不丢弃已缓存的遮罩
+    @Test
+    void newestHelloWinsDuringLoad() {
+        FakeBridge bridge = new FakeBridge();
+        AsyncStorage storage = new AsyncStorage();
+        DirtyShoeServerCore core = new DirtyShoeServerCore(bridge, storage);
+        SoilState visible = new SoilState(1);
+        UUID id;
+
+        Arrays.fill(visible.outer.original, 0xffffffff);
+        storage.player.complete(PlayerPersistenceData.empty());
+        for (boolean interleaved : List.of(false, true)) {
+            id = bridge.add();
+            bridge.ops.add(id);
+            core.onPlayerJoin(id);
+            core.onMessage(id, new ClientHello(2, SkinMask.capture(visible)));
+            if (interleaved) core.onMessage(id, new SkinUpdate(SkinMask.capture(visible)));
+            core.onMessage(id, new ClientHello(2, sampleMask(true, true)));
+            core.onMessage(id, new ClientHello(2, null));
+            core.tick();
+            assertTrue(core.isAuthenticated(id));
+            assertTrue(core.commandSetCoverage(id, 1));
+            assertFalse(core.playerData(id).outer().dirty(0));
+            assertTrue(core.playerData(id).outer().dirty(1));
+        }
+    }
+
+    // 入场前的换肤覆盖早到握手，后续空握手保留最新遮罩
+    @Test
+    void earlySkinUpdateSurvivesEmptyHello() {
+        FakeBridge bridge = new FakeBridge();
+        AsyncStorage storage = new AsyncStorage();
+        DirtyShoeServerCore core = new DirtyShoeServerCore(bridge, storage);
+        SoilState visible = new SoilState(1);
+        UUID id = bridge.add();
+
+        Arrays.fill(visible.outer.original, 0xffffffff);
+        bridge.ops.add(id);
+        core.onMessage(id, new ClientHello(2, SkinMask.capture(visible)));
+        core.onMessage(id, new SkinUpdate(sampleMask(true, true)));
+        core.onMessage(id, new ClientHello(2, null));
+        core.onPlayerJoin(id);
+        storage.player.complete(PlayerPersistenceData.empty());
+        core.tick();
+        assertTrue(core.isAuthenticated(id));
+        assertTrue(core.commandSetCoverage(id, 1));
+        assertFalse(core.playerData(id).outer().dirty(0));
+        assertTrue(core.playerData(id).outer().dirty(1));
+    }
+
+    // 可控离场写入使失败回调分别落在重登前后
+    private static void verifyFailedRejoin(boolean inFlight) {
+        int leaseTicks = 3;
+        int remaining = leaseTicks;
+        FakeBridge bridge = new FakeBridge();
+        AsyncStorage storage = new AsyncStorage();
+        DirtyShoeServerCore core = new DirtyShoeServerCore(bridge, storage);
+        UUID id = bridge.add();
+
+        bridge.ops.add(id);
+        storage.player.complete(PlayerPersistenceData.empty());
+        storage.playerSave = new CompletableFuture<>();
+        core.onPlayerJoin(id);
+        core.tick();
+        assertTrue(core.commandArmorCheck(id, false));
+        core.onPlayerLeave(id);
+        if (!inFlight) storage.playerSave.complete(false);
+        core.onPlayerJoin(id);
+        if (inFlight) {
+            // 模拟写入延迟跨过原租期，过期后不能通过续租重新取得锁
+            for (int i = 0; i < leaseTicks * 2; i++) {
+                core.tick();
+                assertNull(core.playerData(id));
+                // 按当轮续租名单刷新剩余租期
+                remaining = storage.renewed.contains(id) ? leaseTicks : remaining - 1;
+                if (remaining == 0) storage.owned = false;
+            }
+            storage.playerSave.completeExceptionally(new IOException());
+        }
+        core.tick();
+        assertTrue(storage.owned);
+        assertEquals(1, storage.playerReads);
+        assertFalse(core.playerData(id).armorCheck());
+        assertEquals(0, storage.releases);
+        storage.playerSave = CompletableFuture.completedFuture(true);
+        core.onPlayerLeave(id);
+        assertNull(core.playerData(id));
+        assertEquals(2, storage.writes);
+        assertEquals(1, storage.releases);
+    }
+
+    // 已失败的离场存档直接恢复原租约快照
+    @Test
+    void rejoinAfterFailedLogout() {
+        verifyFailedRejoin(false);
+    }
+
+    // 在途离场写入失败时重登不得加载陈旧远端数据
+    @Test
+    void rejoinDuringFailedLogout() {
+        verifyFailedRejoin(true);
+    }
+
+    // 离场写入成功释放租约后再读取新租约的数据
+    @Test
+    void rejoinWaitsForSuccessfulLogout() {
+        FakeBridge bridge = new FakeBridge();
+        AsyncStorage storage = new AsyncStorage();
+        DirtyShoeServerCore core = new DirtyShoeServerCore(bridge, storage);
+        UUID id = bridge.add();
+
+        bridge.ops.add(id);
+        storage.player.complete(PlayerPersistenceData.empty());
+        storage.playerSave = new CompletableFuture<>();
+        core.onPlayerJoin(id);
+        core.tick();
+        assertTrue(core.commandArmorCheck(id, false));
+        storage.player = CompletableFuture.completedFuture(core.playerData(id));
+        core.onPlayerLeave(id);
+        core.onPlayerJoin(id);
+        assertEquals(1, storage.playerReads);
+        storage.playerSave.complete(true);
+        core.tick();
+        core.tick();
+        assertEquals(2, storage.playerReads);
+        assertFalse(core.playerData(id).armorCheck());
+    }
+
+    // 离场失败期间保留租约，租约转移后不能覆盖新服数据
+    @Test
+    void offlineSaveRequiresOriginalLease() {
+        FakeBridge bridge = new FakeBridge();
+        AsyncStorage storage = new AsyncStorage();
+        DirtyShoeServerCore core = new DirtyShoeServerCore(bridge, storage);
+        UUID id = bridge.add();
+
+        bridge.ops.add(id);
+        storage.player.complete(PlayerPersistenceData.empty());
+        for (boolean transferred : List.of(false, true)) {
+            core.onPlayerJoin(id);
+            core.tick();
+            assertTrue(core.commandArmorCheck(id, false));
+            storage.failSave = true;
+            core.onPlayerLeave(id);
+            assertEquals(transferred ? 1 : 0, storage.releases);
+            core.tick();
+            storage.failSave = false;
+            storage.owned = !transferred;
+            core.saveAll();
+            assertEquals(1, storage.releases);
+            assertNull(core.playerData(id));
+        }
+        assertEquals(3, storage.writes);
+        assertFalse(bridge.warnings.isEmpty());
+        storage.owned = true;
+        storage.player = CompletableFuture.completedFuture(PlayerPersistenceData.empty());
+        core.onPlayerJoin(id);
+        core.tick();
+        assertTrue(core.playerData(id).armorCheck());
+    }
+
+    // 玩家超时撤销会话，迟到结果不得进入新会话或续期集合
+    @Test
+    void playerTimeoutAndRenewalFilter() {
+        FakeBridge bridge = new FakeBridge();
+        AsyncStorage storage = new AsyncStorage();
+        DirtyShoeServerCore core = new DirtyShoeServerCore(bridge, storage);
+        UUID id = bridge.add();
+        CompletableFuture<PlayerPersistenceData> stale = storage.player;
+
+        bridge.add();
+        core.onPlayerJoin(id);
+        for (int i = 0; i < DirtyShoeServerCore.Const.LOAD_TIMEOUT_TICKS; i++) core.tick();
+        assertTrue(storage.renewed.isEmpty());
+        assertTrue(bridge.disconnected.containsKey(id));
+        assertEquals(1, storage.releases);
+        assertEquals(0, core.sessionCount());
+        bridge.online.add(id);
+        storage.player = new CompletableFuture<>();
+        core.onPlayerJoin(id);
+        stale.complete(player());
+        core.tick();
+        assertNull(core.playerData(id));
+        assertTrue(storage.renewed.isEmpty());
+        storage.player.complete(PlayerPersistenceData.empty());
+        core.tick();
+        assertEquals(List.of(id), storage.renewed);
+        bridge.online.remove(id);
+        core.tick();
+        assertTrue(storage.renewed.isEmpty());
+    }
+
+    // 护甲超时进入退避，迟到的空记录不能覆盖下一代加载
+    @Test
+    void armorTimeoutIgnoresLateMiss() {
+        FakeBridge bridge = new FakeBridge();
+        AsyncStorage storage = new AsyncStorage();
+        DirtyShoeServerCore core = new DirtyShoeServerCore(bridge, storage);
+        UUID id = bridge.add();
+        CompletableFuture<SoilLayer> stale = storage.armor;
+
+        bridge.equipped.get(id)[0] = armorKey("boots");
+        bridge.move(id, 0, 64, 0, true, false, null, false, false);
+        storage.player.complete(PlayerPersistenceData.empty());
+        core.onPlayerJoin(id);
+        core.tick();
+        storage.armor = new CompletableFuture<>();
+        for (int i = 0; i < DirtyShoeServerCore.Const.LOAD_TIMEOUT_TICKS; i++) core.tick();
+        assertEquals(1, storage.reads);
+        assertFalse(bridge.warnings.isEmpty());
+        for (int i = 0; i < DirtyShoeServerCore.Const.ARMOR_RETRY_TICKS; i++) core.tick();
+        assertEquals(2, storage.reads);
+        stale.complete(null);
+        core.tick();
+        assertTrue(core.isArmorUnavailable(armorKey("boots")));
+        storage.armor.complete(dirty());
+        core.tick();
+        assertNotNull(core.armorData(armorKey("boots")));
+        assertTrue(bridge.clearedIds.isEmpty());
+    }
+
+    // 将测试用名称稳定映射为合法护甲标识
+    private static String armorKey(String name) {
+        return UUID.nameUUIDFromBytes(name.getBytes(StandardCharsets.UTF_8)).toString();
+    }
+
+    // 使用不同的护甲标识填充缓存
+    private static void fillArmorCache(DirtyShoeServerCore core, FakeBridge bridge, UUID id, String prefix) {
+        for (int i = 0; i < DirtyShoeServerCore.Const.ARMOR_CACHE_LIMIT; i++) {
+            bridge.equipped.get(id)[0] = armorKey(prefix + i);
+            core.tick();
+            core.tick();
+        }
+    }
+
+    // 在途保护、失败重试和再次修改都必须经受真实缓存淘汰
+    @Test
+    void lazyArmorSavePinsUntilLatestRevisionSucceeds() {
+        FakeBridge bridge = new FakeBridge();
+        AsyncStorage storage = new AsyncStorage();
+        DirtyShoeServerCore core = new DirtyShoeServerCore(bridge, storage);
+        UUID id = bridge.add();
+        CompletableFuture<Boolean> first = new CompletableFuture<>();
+        CompletableFuture<Boolean> second = new CompletableFuture<>();
+        CompletableFuture<Boolean> third = new CompletableFuture<>();
+
+        bridge.ops.add(id);
+        bridge.move(id, 0, 64, 0, true, false, null, false, false);
+        bridge.equipped.get(id)[0] = armorKey("target");
+        storage.player.complete(PlayerPersistenceData.empty());
+        storage.armor.complete(dirty());
+        storage.armorSave = first;
+        core.onPlayerJoin(id);
+        core.tick();
+        core.tick();
+        assertTrue(core.commandSetCoverage(id, 1));
+        core.saveDirty();
+        storage.armorSave = CompletableFuture.completedFuture(true);
+        core.saveDirty();
+        core.tick();
+        assertEquals(1, storage.armorWrites);
+        fillArmorCache(core, bridge, id, "a");
+        assertNotNull(core.armorData(armorKey("target")));
+        storage.armorSave = second;
+        first.complete(false);
+        core.tick();
+        fillArmorCache(core, bridge, id, "b");
+        assertNotNull(core.armorData(armorKey("target")));
+        core.saveDirty();
+        assertEquals(2, storage.armorWrites);
+        bridge.equipped.get(id)[0] = armorKey("target");
+        core.tick();
+        assertTrue(core.commandSetCoverage(id, 0.5));
+        storage.armorSave = third;
+        second.complete(true);
+        core.tick();
+        assertEquals(3, storage.armorWrites);
+        fillArmorCache(core, bridge, id, "c");
+        assertNotNull(core.armorData(armorKey("target")));
+        third.complete(true);
+        core.tick();
+        fillArmorCache(core, bridge, id, "d");
+        assertNull(core.armorData(armorKey("target")));
+    }
+
+    // 已穿戴和最近访问的缓存都不能先于冷记录被淘汰
+    @Test
+    void lazyCacheHonorsAccessAndEquippedIds() {
+        FakeBridge bridge = new FakeBridge();
+        AsyncStorage storage = new AsyncStorage();
+        DirtyShoeServerCore core = new DirtyShoeServerCore(bridge, storage);
+        UUID id = bridge.add();
+
+        bridge.move(id, 0, 64, 0, true, true, null, false, false);
+        bridge.equipped.get(id)[1] = armorKey("pinned");
+        storage.player.complete(PlayerPersistenceData.empty());
+        storage.armor.complete(dirty());
+        core.onPlayerJoin(id);
+        for (int i = 0; i < DirtyShoeServerCore.Const.ARMOR_CACHE_LIMIT; i++) {
+            if (i == DirtyShoeServerCore.Const.ARMOR_CACHE_LIMIT - 1) assertNotNull(core.armorData(armorKey("a0")));
+            bridge.equipped.get(id)[0] = armorKey("a" + i);
+            core.tick();
+            core.tick();
+        }
+        assertNotNull(core.armorData(armorKey("pinned")));
+        assertNotNull(core.armorData(armorKey("a0")));
+        assertNull(core.armorData(armorKey("a1")));
+        storage.evicted = List.of(armorKey("a0"));
+        storage.armor = CompletableFuture.completedFuture(null);
+        bridge.equipped.get(id)[0] = armorKey("missing");
+        core.tick();
+        core.tick();
+        assertNull(core.armorData(armorKey("a0")));
+        assertTrue(bridge.clearedIds.contains(armorKey("missing")));
+        storage.armor = CompletableFuture.completedFuture(dirty());
+        bridge.equipped.get(id)[0] = armorKey("missing");
+        core.tick();
+        core.tick();
+        assertNotNull(core.armorData(armorKey("missing")));
+    }
+
+    // 在查询返回前换装，使空记录进入负缓存而不触发装备删除
+    @Test
+    void negativeCacheExpiresAndEvicts() {
+        FakeBridge bridge = new FakeBridge();
+        AsyncStorage storage = new AsyncStorage();
+        DirtyShoeServerCore core = new DirtyShoeServerCore(bridge, storage);
+        UUID id = bridge.add();
+
+        bridge.move(id, 0, 64, 0, true, false, null, false, false);
+        storage.player.complete(PlayerPersistenceData.empty());
+        storage.armor.complete(null);
+        core.onPlayerJoin(id);
+        core.tick();
+        for (int i = 0; i <= DirtyShoeServerCore.Const.EMPTY_ARMOR_LIMIT; i++) {
+            bridge.equipped.get(id)[0] = armorKey("m" + i);
+            core.tick();
+            bridge.equipped.get(id)[0] = null;
+            core.tick();
+        }
+        assertTrue(bridge.clearedIds.isEmpty());
+        storage.armor = CompletableFuture.completedFuture(dirty());
+        bridge.equipped.get(id)[0] = armorKey("m0");
+        core.tick();
+        core.tick();
+        assertNotNull(core.armorData(armorKey("m0")));
+        for (int i = 0; i < DirtyShoeServerCore.Const.EMPTY_ARMOR_TICKS; i++) core.tick();
+        bridge.equipped.get(id)[0] = armorKey("m" + DirtyShoeServerCore.Const.EMPTY_ARMOR_LIMIT);
+        core.tick();
+        core.tick();
+        assertNotNull(core.armorData(armorKey("m" + DirtyShoeServerCore.Const.EMPTY_ARMOR_LIMIT)));
+    }
+
+    // 默认桥接方法跟随当前生效配置
+    @Test
+    void bridgeReadsConfiguredMessageSettings() {
+        FakeBridge bridge = new FakeBridge();
+
+        bridge.config.messageMode = DirtyShoeConfig.MessageMode.SERVER_ONLY;
+        bridge.config.serverLocale = "zh_cn";
+        assertEquals("server_only", bridge.getMessageMode());
+        assertEquals("zh_cn", bridge.getServerLocale());
+        bridge.config.messageMode = null;
+        bridge.config.serverLocale = null;
+        assertEquals("follow_client", bridge.getMessageMode());
+        assertEquals("en_us", bridge.getServerLocale());
+    }
+    // 失锁后即使玩家仍在线也不再接受指令和物理采样
+    @Test
+    void lostLeaseFreezesSession() {
+        int samples;
+        FakeBridge bridge = new FakeBridge();
+        AsyncStorage storage = new AsyncStorage();
+        DirtyShoeServerCore core = new DirtyShoeServerCore(bridge, storage);
+        UUID id = bridge.add();
+
+        bridge.ops.add(id);
+        bridge.move(id, 0, 64, 0, true, false, null, false, false);
+        storage.player.complete(PlayerPersistenceData.empty());
+        core.onPlayerJoin(id);
+        core.tick();
+        samples = bridge.samples;
+        storage.owned = false;
+        assertFalse(core.commandSetCoverage(id, 1));
+        core.tick();
+        assertTrue(bridge.disconnected.containsKey(id));
+        assertEquals(samples, bridge.samples);
+        assertEquals(0, storage.armorWrites);
+        assertTrue(bridge.assignedIds.isEmpty());
+        assertTrue(bridge.clearedIds.isEmpty());
+        assertEquals(0, storage.writes);
+    }
+
+    // 标签写回失败时保留权威记录，下一次成功才清除
+    @Test
+    void failedArmorClearKeepsRecord() {
+        FakeBridge bridge = new FakeBridge();
+        AsyncStorage storage = new AsyncStorage();
+        DirtyShoeServerCore core = new DirtyShoeServerCore(bridge, storage);
+        UUID id = bridge.add();
+
+        bridge.ops.add(id);
+        bridge.move(id, 0, 64, 0, true, false, null, false, false);
+        bridge.equipped.get(id)[0] = armorKey("boots");
+        storage.player.complete(PlayerPersistenceData.empty());
+        bridge.rejectClear = true;
+        storage.armor.complete(new SoilLayer());
+        core.onPlayerJoin(id);
+        core.tick();
+        core.tick();
+        assertTrue(core.commandSetCoverage(id, 0));
+        assertNotNull(core.armorData(armorKey("boots")));
+        assertEquals(armorKey("boots"), bridge.equipped.get(id)[0]);
+        bridge.rejectClear = false;
+        core.tick();
+        assertNull(core.armorData(armorKey("boots")));
+        assertNull(bridge.equipped.get(id)[0]);
+    }
+
+    // 从背包重新穿戴时重新获取未修改的跨服护甲
+    @Test
+    void reEquipReloadsLazyArmor() {
+        FakeBridge bridge = new FakeBridge();
+        AsyncStorage storage = new AsyncStorage();
+        DirtyShoeServerCore core = new DirtyShoeServerCore(bridge, storage);
+        UUID id = bridge.add();
+        SoilLayer layer = new SoilLayer();
+
+        storage.player.complete(PlayerPersistenceData.empty());
+        storage.armor.complete(dirty());
+        bridge.equipped.get(id)[0] = armorKey("boots");
+        bridge.move(id, 0, 64, 0, true, false, null, false, false);
+        core.onPlayerJoin(id);
+        core.tick();
+        core.tick();
+        assertEquals(1, storage.reads);
+        bridge.equipped.get(id)[0] = null;
+        bridge.move(id, 0, 64, 0, false, false, null, false, false);
+        core.tick();
+        layer.restorePixel(0, 0.5f, 0, 222, 1);
+        storage.armor = CompletableFuture.completedFuture(layer);
+        bridge.equipped.get(id)[0] = armorKey("boots");
+        bridge.move(id, 0, 64, 0, true, false, null, false, false);
+        core.tick();
+        core.tick();
+        assertEquals(2, storage.reads);
+        assertEquals(222, core.armorData(armorKey("boots").toUpperCase()).tint[0]);
+    }
+
+    // 失锁事件先于下一次主循环到达时不得清空未提交的污染
+    @Test
+    void lostLeaseFreezesDeath() throws Exception {
+        FakeBridge bridge = new FakeBridge();
+        AsyncStorage storage = new AsyncStorage();
+        DirtyShoeServerCore core = new DirtyShoeServerCore(bridge, storage);
+        UUID id = bridge.add();
+        byte[] snapshot;
+
+        bridge.ops.add(id);
+        storage.player.complete(PlayerPersistenceData.empty());
+        core.onPlayerJoin(id);
+        core.tick();
+        assertTrue(core.commandSetCoverage(id, 1));
+        snapshot = DirtyShoeCodec.encodePlayerData(core.playerData(id));
+        storage.owned = false;
+        core.onPlayerDeath(id);
+        storage.owned = true;
+        core.onPlayerRespawn(id);
+        core.onDimensionChanged(id);
+        core.onPlayerJump(id);
+        assertFalse(core.commandSetCoverage(id, 0));
+        assertFalse(core.writable(id));
+        assertTrue(Arrays.equals(snapshot, DirtyShoeCodec.encodePlayerData(core.playerData(id))));
     }
 }

@@ -2,6 +2,9 @@ package io.github.bingkkni.dirtyshoe;
 
 import io.github.bingkkni.dirtyshoe.client.ClientPlatform;
 import io.github.bingkkni.dirtyshoe.client.ClientRuntime;
+import io.github.bingkkni.dirtyshoe.client.DirtyShoeConfigScreen;
+import net.neoforged.fml.ModContainer;
+import net.neoforged.neoforge.client.gui.IConfigScreenFactory;
 import io.github.bingkkni.dirtyshoe.client.DirtyCommands;
 import io.github.bingkkni.dirtyshoe.client.render.DustRenderTypes;
 import io.github.bingkkni.dirtyshoe.network.ClientPacketDispatch;
@@ -23,6 +26,7 @@ import net.neoforged.neoforge.client.event.RegisterRenderPipelinesEvent;
 import net.neoforged.neoforge.client.network.ClientPacketDistributor;
 import net.neoforged.neoforge.common.NeoForge;
 import net.neoforged.neoforge.event.GameShuttingDownEvent;
+import net.neoforged.neoforge.event.TagsUpdatedEvent;
 
 // NeoForge 1.21.11 仅在物理客户端加载的客户端模组入口
 @Mod(value = "dirtyshoe", dist = Dist.CLIENT)
@@ -66,7 +70,8 @@ public final class DirtyShoeClient {
     };
 
     // 注册护甲灰尘渲染管线、客户端命令、收包分发及网络连接和 tick 监听
-    public DirtyShoeClient(IEventBus modBus) {
+    public DirtyShoeClient(IEventBus modBus, ModContainer container) {
+        container.registerExtensionPoint(IConfigScreenFactory.class, (mod, parent) -> new DirtyShoeConfigScreen(parent));
         modBus.addListener(RegisterRenderPipelinesEvent.class, event -> event.registerPipeline(DustRenderTypes.PIPELINE));
         ClientRuntime.init(PLATFORM);
         ClientPacketDispatch.register(ClientRuntime::onPayloadReceived);
@@ -77,7 +82,10 @@ public final class DirtyShoeClient {
             if (event.getConnection() != null) ClientRuntime.onDisconnect(event.getConnection());
             else ClientRuntime.onDisconnectedSession();
         });
+        NeoForge.EVENT_BUS.addListener(TagsUpdatedEvent.class, event -> {
+            if (event.getUpdateCause() == TagsUpdatedEvent.UpdateCause.CLIENT_PACKET_RECEIVED) ClientRuntime.onTagsLoaded();
+        });
         NeoForge.EVENT_BUS.addListener(ClientTickEvent.Post.class, event -> ClientRuntime.onClientTick(Minecraft.getInstance()));
-        ClientRuntime.LOG.info("物理灰尘 / DirtyShoe 1.0.2 initialized for NeoForge 1.21.11");
+        ClientRuntime.LOG.info("物理灰尘 / DirtyShoe initialized for NeoForge 1.21.11");
     }
 }

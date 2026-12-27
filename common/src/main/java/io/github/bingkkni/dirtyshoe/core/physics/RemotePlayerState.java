@@ -8,6 +8,8 @@ public final class RemotePlayerState {
     public final SoilState soil = new SoilState(0L);
     private final SoilLayer bootsLayer = new SoilLayer();
     private final SoilLayer leggingsLayer = new SoilLayer();
+    private int absentTicks;
+    public int wetParticleLevel;
     public String bootsId;
     public String leggingsId;
 
@@ -16,8 +18,16 @@ public final class RemotePlayerState {
         update(visual);
     }
 
+    // 仅实体出现才重置缺席计时，重复视觉包不能延长滞留时间
+    public boolean expired(boolean present, int graceTicks) {
+        // 累计连续缺席的客户端刻数
+        absentTicks = present ? 0 : absentTicks + 1;
+        return absentTicks >= graceTicks;
+    }
+
     // 按最新同步包就地刷新远端皮肤与护甲脏污缓存
     public void update(DirtyShoeProtocol.RemoteVisual visual) {
+        wetParticleLevel = visual.wetParticleLevel();
         soil.armorCheck = visual.armorCheck();
         soil.inner.copyVisualIfChanged(visual.innerVisual());
         soil.outer.copyVisualIfChanged(visual.outerVisual());

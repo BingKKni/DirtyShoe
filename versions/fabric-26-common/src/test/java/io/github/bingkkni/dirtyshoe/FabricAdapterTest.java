@@ -3,8 +3,10 @@ package io.github.bingkkni.dirtyshoe;
 import io.github.bingkkni.dirtyshoe.client.EquipmentTracker;
 import io.github.bingkkni.dirtyshoe.core.physics.SoilLayer;
 import io.github.bingkkni.dirtyshoe.core.protocol.DirtyShoeProtocol;
+import io.github.bingkkni.dirtyshoe.core.storage.DirtyShoeConfig;
 import io.github.bingkkni.dirtyshoe.network.DirtyShoePayload;
 import io.github.bingkkni.dirtyshoe.server.DirtyShoeServer;
+import io.github.bingkkni.dirtyshoe.server.GroundFactors;
 import io.netty.buffer.Unpooled;
 import java.lang.reflect.Method;
 import java.nio.charset.StandardCharsets;
@@ -21,6 +23,7 @@ import net.minecraft.server.Bootstrap;
 import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.item.Items;
 import net.minecraft.world.item.component.CustomData;
+import net.minecraft.world.level.block.Blocks;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
@@ -119,6 +122,46 @@ class FabricAdapterTest {
         assertEquals(signature(a), signature(a.copy()));
     }
 
+    // 真实注册表使用完整方块名，重载后重新应用默认材质规则
+    @Test
+    void groundFactorsRefresh() {
+        DirtyShoeConfig config = new DirtyShoeConfig();
+        GroundFactors factors = new GroundFactors(config);
+
+        config.blocks.put("minecraft:sand", 0.0);
+        config.blockDefaults.sand = 2.5;
+        assertEquals(0.0, factors.factor(Blocks.SAND.defaultBlockState()));
+        config.blocks.clear();
+        factors.clear();
+        assertEquals(2.5, factors.factor(Blocks.SAND.defaultBlockState()));
+    }
+
+    // 插件标识只用于身份绑定，其他插件字段仍然参与指纹
+    @Test
+    void bukkitArmorIdentityAndSignature() {
+        ItemStack boots = new ItemStack(Items.LEATHER_BOOTS);
+        String base = signature(boots);
+        CompoundTag root = new CompoundTag();
+        CompoundTag values = new CompoundTag();
+
+        values.putString("dirtyshoe:id", "ABCDEFAB-1234-1234-1234-123456789010");
+        root.put("PublicBukkitValues", values);
+        boots.set(DataComponents.CUSTOM_DATA, CustomData.of(root));
+        assertEquals("abcdefab-1234-1234-1234-123456789010", EquipmentTracker.serverId(boots));
+        assertEquals(base, signature(boots));
+        root.putString("dirtyshoe_id", "abcdefab-1234-1234-1234-123456789011");
+        boots.set(DataComponents.CUSTOM_DATA, CustomData.of(root));
+        assertEquals("abcdefab-1234-1234-1234-123456789011", EquipmentTracker.serverId(boots));
+        assertEquals(base, signature(boots));
+        root.putString("dirtyshoe_id", "");
+        values.putString("other:key", "retained");
+        boots.set(DataComponents.CUSTOM_DATA, CustomData.of(root));
+        assertEquals("abcdefab-1234-1234-1234-123456789010", EquipmentTracker.serverId(boots));
+        assertNotEquals(base, signature(boots));
+        values.remove("dirtyshoe:id");
+        assertEquals("abcdefab-1234-1234-1234-123456789010", EquipmentTracker.serverId(boots));
+    }
+
     // 装备类型与自定义名称参与签名匹配
     @Test
     void signatureIncludesItemNamesAndOtherVanillaComponents() {
@@ -142,12 +185,12 @@ class FabricAdapterTest {
             assertTrue(EquipmentTracker.eligible(stack));
             assertTrue(DirtyShoeServer.eligible(stack));
             assertEquals("", DirtyShoeServer.armorId(stack));
-            assertTrue(EquipmentTracker.matches(stack, "test-piece"));
-            CustomData.update(DataComponents.CUSTOM_DATA, stack, tag -> tag.putString("dirtyshoe_id", "test-piece"));
-            assertEquals("test-piece", DirtyShoeServer.armorId(stack));
-            assertEquals("test-piece", EquipmentTracker.serverId(stack.copy()));
-            assertTrue(EquipmentTracker.matches(stack, "test-piece"));
-            assertFalse(EquipmentTracker.matches(stack, "unrelated"));
+            assertTrue(EquipmentTracker.matches(stack, "abcdefab-1234-1234-1234-123456789012"));
+            CustomData.update(DataComponents.CUSTOM_DATA, stack, tag -> tag.putString("dirtyshoe_id", "abcdefab-1234-1234-1234-123456789012"));
+            assertEquals("abcdefab-1234-1234-1234-123456789012", DirtyShoeServer.armorId(stack));
+            assertEquals("abcdefab-1234-1234-1234-123456789012", EquipmentTracker.serverId(stack.copy()));
+            assertTrue(EquipmentTracker.matches(stack, "abcdefab-1234-1234-1234-123456789012"));
+            assertFalse(EquipmentTracker.matches(stack, "abcdefab-1234-1234-1234-123456789013"));
         }
         for (ItemStack stack : List.of(chest, ItemStack.EMPTY)) {
             assertFalse(EquipmentTracker.eligible(stack));
@@ -220,8 +263,8 @@ class FabricAdapterTest {
         dirty.hit(0, SoilLayer.Const.DEFAULT_TINT_RGB, true);
         tracker.applyRemoteArmor(null, dirty);
         tracker.applyRemoteArmor(" ", dirty);
-        tracker.applyRemoteArmor("boot-remote-test", dirty);
-        tracker.applyRemoteArmor("boot-remote-test", null);
+        tracker.applyRemoteArmor("abcdefab-1234-1234-1234-123456789014", dirty);
+        tracker.applyRemoteArmor("abcdefab-1234-1234-1234-123456789014", null);
         tracker.clear();
         assertFalse(tracker.isServerMode());
     }

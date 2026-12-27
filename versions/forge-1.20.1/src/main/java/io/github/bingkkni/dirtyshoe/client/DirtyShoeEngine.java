@@ -6,15 +6,15 @@ import io.github.bingkkni.dirtyshoe.core.physics.MediumContact;
 import io.github.bingkkni.dirtyshoe.core.physics.PlayerSimulation;
 import io.github.bingkkni.dirtyshoe.core.physics.RemotePlayerState;
 import io.github.bingkkni.dirtyshoe.core.physics.SoilState;
-import io.github.bingkkni.dirtyshoe.core.protocol.DirtyShoeProtocol;
-import java.util.HashMap;
+import io.github.bingkkni.dirtyshoe.core.storage.DirtyShoeConfig.DimensionClimate;
+import io.github.bingkkni.dirtyshoe.server.DirtyShoeServer;
 import java.util.Map;
 import java.util.UUID;
 import net.minecraft.client.Minecraft;
+import net.minecraft.client.player.AbstractClientPlayer;
 import net.minecraft.core.BlockPos;
 import net.minecraft.util.Mth;
 import net.minecraft.world.entity.player.PlayerModelPart;
-import net.minecraft.world.level.block.state.BlockState;
 
 // Forge 1.20.1 客户端驱动引擎：双端模式仅负责渲染同步，单边模式委托 PlayerSimulation 本地模拟
 public final class DirtyShoeEngine implements AutoCloseable {
@@ -31,13 +31,13 @@ public final class DirtyShoeEngine implements AutoCloseable {
     public final PlayerSimulation simulation;
     public final EquipmentTracker equipment = new EquipmentTracker();
     public final DirtyTextures textures = new DirtyTextures();
-    public final Map<UUID, RemotePlayerState> remoteVisuals = new HashMap<>();
+    final WetParticles particles = new WetParticles();
+    public final Map<UUID, RemotePlayerState> remoteVisuals = particles.visuals;
     public final DirtyShoeSession session = new DirtyShoeSession(this);
     public final GroundRules rules;
     private final BlockPos.MutableBlockPos rainPos = new BlockPos.MutableBlockPos();
     private Object previousDimension;
     public double ground = 1.0;
-    public double dimension = 1.0;
     public double rain;
     public double currentMultiplier = 1.0;
     public double dirtRateMultiplier = 1.0;
@@ -49,6 +49,7 @@ public final class DirtyShoeEngine implements AutoCloseable {
     // 构造客户端引擎并绑定双端共用模拟步进器与配置倍率
     public DirtyShoeEngine(GroundRules rules) {
         this.rules = rules;
+        rules.invalidateCache();
         this.soil.armorCheck = rules.armorCheck();
         this.dirtRateMultiplier = rules.dirtRateMultiplier();
         this.simulation = new PlayerSimulation(soil, climate, System.nanoTime() ^ 0x9e3779b97f4a7c15L);
@@ -61,7 +62,13 @@ public final class DirtyShoeEngine implements AutoCloseable {
 
     // 发生传送、重生或切维度时重置位移参考点与清洗会话
     public void teleport() {
+        particles.resetMotion();
         simulation.teleport();
+    }
+
+    // 获取水花位置使用的实体缩放
+    static double particleScale(AbstractClientPlayer player) {
+        return 1.0;
     }
 
     // 玩家起跳时在单边本地模式下通知共享步进器开启跳跃结算
@@ -69,18 +76,9 @@ public final class DirtyShoeEngine implements AutoCloseable {
         if (!session.isServerHandled()) simulation.jump();
     }
 
-    // 应用服务端下发的自身气候快照与倍率指标，驱动 HUD 与背包效果图标
-    public void applyServerSelfState(DirtyShoeProtocol.SelfState state) {
-        climate.restore(state.climate());
-        ground = state.ground();
-        currentMultiplier = state.currentMultiplier();
-        dirtRateMultiplier = state.dirtRateMultiplier();
-    }
-
     // 从共享步进器同步最新状态指标到引擎公开字段
     private void syncMetricsFromSimulation() {
         ground = simulation.ground;
-        dimension = simulation.dimension;
         rain = simulation.rain;
         currentMultiplier = simulation.currentMultiplier;
         inWater = simulation.inWater;
@@ -90,26 +88,25 @@ public final class DirtyShoeEngine implements AutoCloseable {
 
     // 每客户端 tick 执行资源重载、装备追踪、双端视觉同步或单边本地物理步进
     public void tick(Minecraft mc) {
-        double dx;
-        double dy;
-        double dz;
         double groundFactor;
         double rainLevel;
-        double dimensionFactor;
         boolean moving;
         boolean canMove;
+        DimensionClimate dimension;
         var player = mc.player;
-        BlockState groundState;
 
         if (refreshTextures) {
             // 重载回调只置位，配置重读与纹理释放延后至客户端主线程执行
             refreshTextures = false;
             LocalEffects.invalidateResourceCache();
             rules.reload();
-            dirtRateMultiplier = rules.dirtRateMultiplier();
+            if (!session.isServerHandled()) {
+                simulation.setArmorCheck(rules.armorCheck());
+                dirtRateMultiplier = rules.dirtRateMultiplier();
+            }
             textures.close();
         }
-        if (player == null || mc.level == null || mc.isPaused()) return;
+        if (player == null || mc.level == null || mc.isPaused() || session.protocolMismatch) return;
         if (previousDimension != mc.level.dimension()) {
             if (previousDimension != null && !session.isServerHandled()) {
                 equipment.pluginMemory.onDimensionChanged();
@@ -125,26 +122,16 @@ public final class DirtyShoeEngine implements AutoCloseable {
                 textures.prepare(soil, equipment, true);
                 session.maybeSendSkinMask();
             }
-            session.afterTick(mc);
+            session.afterTick();
             return;
         }
         textures.prepare(soil, equipment, false);
-        // 优先采样脚底所在格的地毯或薄雪等非液体方块，否则回退 getOnPos
-        groundState = mc.level.getBlockState(player.blockPosition());
-        if (groundState.isAir() || !groundState.getFluidState().isEmpty()) {
-            groundState = mc.level.getBlockState(player.getOnPos());
-        }
-        groundFactor = rules.factor(groundState);
-        // 与共享步进器保持一致，按本 tick 实际三维位移判定移动状态
-        dx = player.getX() - player.xo;
-        dy = player.getY() - player.yo;
-        dz = player.getZ() - player.zo;
-        moving = Math.sqrt(dx * dx + dy * dy + dz * dz) > PlayerSimulation.Const.MOVE_EPSILON;
+        groundFactor = rules.factor(DirtyShoeServer.resolveGroundState(mc.level, player));
+        moving = simulation.isMovingTo(player.getX(), player.getY(), player.getZ());
         contact = FluidContact.sample(mc, rules, moving);
         rainPos.set(Mth.floor(player.getX()), Mth.floor(player.getBoundingBox().maxY), Mth.floor(player.getZ()));
         rainLevel = mc.level.isRainingAt(rainPos) ? (mc.level.isThundering() ? Const.RAIN_THUNDER : Const.RAIN_NORMAL) : 0.0;
-        dimensionFactor = PlayerSimulation.dimensionFactor(mc.level.dimension().location().toString());
-        dirtRateMultiplier = rules.dirtRateMultiplier();
+        dimension = rules.config.dimensionClimate(mc.level.dimension().location().toString());
         canMove = !player.isPassenger() && !player.getAbilities().flying && !player.isFallFlying()
             && !player.isSpectator() && !player.isSleeping();
         simulation.step(new PlayerSimulation.StepInput(
@@ -153,18 +140,18 @@ public final class DirtyShoeEngine implements AutoCloseable {
             player.isSpectator(), canMove,
             player.isModelPartShown(PlayerModelPart.LEFT_PANTS_LEG),
             player.isModelPartShown(PlayerModelPart.RIGHT_PANTS_LEG),
-            groundFactor, rainLevel, dimensionFactor, dirtRateMultiplier, contact
+            groundFactor, rainLevel, dimension.wet, dimension.dry, rules.config.rain, dirtRateMultiplier, contact
         ));
         syncMetricsFromSimulation();
-        session.afterTick(mc);
+        session.afterTick();
     }
 
     // 关闭引擎：单边模式下同步保存本地缓存，随后释放全部贴图与缓存
     @Override
     public void close() {
-        session.beforeDisconnect();
+        session.saveLocalIfActive();
         textures.close();
-        remoteVisuals.clear();
+        particles.clear();
         equipment.clear();
     }
 }

@@ -1,11 +1,16 @@
 package io.github.bingkkni.dirtyshoe.core.storage;
 
+import io.github.bingkkni.dirtyshoe.core.physics.Climate;
 import io.github.bingkkni.dirtyshoe.core.physics.SoilLayer;
+import io.github.bingkkni.dirtyshoe.core.physics.SoilState;
 import io.github.bingkkni.dirtyshoe.core.protocol.DirtyShoeCodec;
 import java.io.IOException;
 import java.nio.file.Files;
+import java.nio.file.LinkOption;
+import java.nio.file.NoSuchFileException;
 import java.nio.file.Path;
 import java.util.ArrayList;
+import java.util.BitSet;
 import java.util.HashSet;
 import java.util.Iterator;
 import java.util.LinkedHashMap;
@@ -21,17 +26,16 @@ import java.util.logging.Level;
 import java.util.logging.Logger;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
-import java.util.stream.Stream;
 
 // 世界级持久化存储，按实际存在分片加载、支持护甲 LRU 淘汰及有序异步批量落盘
-public final class WorldDirtyStorage {
+public final class WorldDirtyStorage implements DirtyStorage {
     // 世界存档子目录、分片命名与护甲容量常量
     public static final class Const {
+        public static final int SHARD_COUNT = 256; // 稳定哈希分桶数量
+        public static final int MAX_ACTIVE_ARMOR_ENTRIES = 16384; // 全局保留的最近活跃护甲上限
         public static final String DIR_NAME = "dirtyshoe"; // 世界目录下模组存档根文件夹名
         public static final String PLAYERS_DIR = "players"; // 玩家数据子目录名
         public static final String ARMOR_DIR = "armor"; // 护甲分片目录
-        public static final int SHARD_COUNT = 256; // 稳定哈希分桶数量
-        public static final int MAX_ACTIVE_ARMOR_ENTRIES = 16384; // 全局保留的最近活跃护甲上限
         public static final String ARMOR_FILE = "armor.dat"; // 旧版单一护甲脏污字典文件名
         public static final String FILE_EXT = ".dat"; // 数据文件扩展名
         private static final Pattern SHARD_NAME = Pattern.compile("^shard_([0-9a-f]{2})\\.dat$"); // 合法分片文件名匹配模式
@@ -42,16 +46,19 @@ public final class WorldDirtyStorage {
     // 主线程序列化后等待后台线程落盘的单分片快照
     private record PendingShard(int index, Path file, byte[] bytes) {}
 
-    private final Set<Path> damaged = new HashSet<>();
+    private int maxGlobalArmorEntries = Const.MAX_ACTIVE_ARMOR_ENTRIES;
+    private int maxShardArmorEntries = DirtyShoeCodec.Const.MAX_ARMOR_ENTRIES;
+    private boolean armorLoaded;
+    private boolean trimAllShards;
+    private final Set<Path> damagedPlayers = new HashSet<>();
     private final Set<Integer> dirtyShards = new HashSet<>();
+    private final BitSet unavailableShards = new BitSet(Const.SHARD_COUNT);
     private final Map<Integer, Map<String, SoilLayer>> shards = new LinkedHashMap<>();
     private final LinkedHashMap<String, Integer> armorAccess = new LinkedHashMap<>(16, 0.75f, true);
     private final ConcurrentLinkedQueue<Integer> failedShards = new ConcurrentLinkedQueue<>();
     private final Path overworldRoot;
     private final Path root;
     private final BiConsumer<String, Throwable> warning;
-    private int maxGlobalArmorEntries = Const.MAX_ACTIVE_ARMOR_ENTRIES;
-    private int maxShardArmorEntries = DirtyShoeCodec.Const.MAX_ARMOR_ENTRIES;
 
     // 绑定世界根目录与异常警告日志回调
     public WorldDirtyStorage(Path overworldRoot, BiConsumer<String, Throwable> warning) {
@@ -70,6 +77,7 @@ public final class WorldDirtyStorage {
         if (globalLimit < 1 || shardLimit < 1 || shardLimit > DirtyShoeCodec.Const.MAX_ARMOR_ENTRIES) {
             throw new IllegalArgumentException("Invalid armor capacity limits");
         }
+        if (shardLimit < maxShardArmorEntries && !shards.isEmpty()) trimAllShards = true;
         maxGlobalArmorEntries = globalLimit;
         maxShardArmorEntries = shardLimit;
     }
@@ -84,36 +92,49 @@ public final class WorldDirtyStorage {
         return root.resolve(Const.ARMOR_FILE);
     }
 
-    // 读取不超过编码体积上限的存档文件，防止异常巨型文件耗尽内存
+    // 按实际读取量限制容量，避免文件在检查大小后增长导致无界分配
     static byte[] readBounded(Path path) throws IOException {
-        if (Files.exists(path) && Files.size(path) > DirtyShoeCodec.Const.MAX_ENCODED_BYTES) {
-            throw new IOException("Storage file exceeds limit");
+        byte[] bytes;
+
+        try (var input = Files.newInputStream(path)) {
+            // 多读一个字节以区分刚好达到上限与超限
+            bytes = input.readNBytes(DirtyShoeCodec.Const.MAX_ENCODED_BYTES + 1);
+            if (bytes.length > DirtyShoeCodec.Const.MAX_ENCODED_BYTES) throw new IOException("Storage file exceeds limit");
+            return bytes;
+        } catch (NoSuchFileException ex) {
+            if (Files.notExists(path, LinkOption.NOFOLLOW_LINKS)) return null;
+            throw ex;
         }
-        return AtomicFiles.readIfExists(path);
     }
 
-    // 加载指定玩家存档；缺失或损坏时记录警告并返回全干净状态
-    public DirtyShoeCodec.PlayerPersistenceData loadPlayer(UUID uuid) {
+    // 优先使用已验证的个人存档，只有新建或临时回退状态使用世界默认开关
+    public DirtyShoeCodec.PlayerPersistenceData loadPlayer(UUID uuid, boolean defaultArmorCheck) {
         byte[] bytes;
         Path file = playerPath(uuid);
+        DirtyShoeCodec.PlayerPersistenceData loaded;
+        SoilState state;
 
         try {
             bytes = readBounded(file);
-            return bytes == null ? DirtyShoeCodec.PlayerPersistenceData.empty() : DirtyShoeCodec.decodePlayerData(bytes);
+            loaded = bytes == null ? null : DirtyShoeCodec.decodePlayerData(bytes);
+            damagedPlayers.remove(file);
+            if (loaded != null) return loaded;
         } catch (IOException | RuntimeException ex) {
-            if (!Files.notExists(file)) damaged.add(file);
+            damagedPlayers.add(file);
             warning.accept("Cannot load " + file, ex);
-            return DirtyShoeCodec.PlayerPersistenceData.empty();
         }
+        state = new SoilState(0L);
+        state.armorCheck = defaultArmorCheck;
+        return DirtyShoeCodec.PlayerPersistenceData.capture(state, new Climate());
     }
 
     // 同步原子保存单个玩家存档（先等待此前异步任务完成以防旧快照覆盖）
     public boolean savePlayer(UUID uuid, DirtyShoeCodec.PlayerPersistenceData data) {
         Path file = playerPath(uuid);
 
-        flushPending();
+        if (damagedPlayers.contains(file)) return false;
+        AtomicFiles.flushPending();
         try {
-            if (damaged.contains(file)) return false;
             AtomicFiles.writeAtomic(file, DirtyShoeCodec.encodePlayerData(data));
             return true;
         } catch (IOException | RuntimeException ex) {
@@ -123,12 +144,12 @@ public final class WorldDirtyStorage {
     }
 
     // 在调用线程完成序列化后提交后台单线程执行器有序异步落盘
-    public CompletableFuture<Boolean> savePlayerAsync(UUID uuid, DirtyShoeCodec.PlayerPersistenceData data) {
+    public CompletableFuture<Boolean> savePlayerAsync(UUID uuid, DirtyShoeCodec.PlayerPersistenceData data, boolean releaseLock) {
         byte[] encoded;
         Path file = playerPath(uuid);
 
+        if (damagedPlayers.contains(file)) return CompletableFuture.completedFuture(false);
         try {
-            if (damaged.contains(file)) return CompletableFuture.completedFuture(false);
             encoded = DirtyShoeCodec.encodePlayerData(data);
         } catch (IOException | RuntimeException ex) {
             warning.accept("Cannot encode " + file, ex);
@@ -147,7 +168,7 @@ public final class WorldDirtyStorage {
 
     // 等待所有已提交至单线程 I/O 执行器的异步写入任务执行完毕
     public void flushPending() {
-        AtomicFiles.runIoAsync(() -> Boolean.TRUE).join();
+        AtomicFiles.flushPending();
         drainFailedShards();
     }
 
@@ -173,86 +194,121 @@ public final class WorldDirtyStorage {
         return root.resolve(Const.ARMOR_DIR).resolve(String.format(Locale.ROOT, "shard_%02x.dat", index));
     }
 
-    // 读取单个护甲字典文件，解码失败时锁定禁止覆盖
-    private Map<String, SoilLayer> readArmor(Path file, int index) {
-        byte[] bytes;
+    // 已列出的分片即使随后消失也不能当作空桶，避免旧档覆盖新数据
+    private Map<String, SoilLayer> readArmor(Path file, int index) throws IOException {
+        byte[] bytes = readBounded(file);
         Map<String, SoilLayer> data;
 
-        try {
-            bytes = readBounded(file);
-            if (bytes == null) return null;
-            data = DirtyShoeCodec.decodeArmorStore(bytes);
-            for (String id : data.keySet()) {
-                if (id.isBlank() || (index >= 0 && shard(id) != index)) throw new IOException("Invalid armor shard");
-            }
-            return data;
-        } catch (IOException | RuntimeException ex) {
-            damaged.add(file);
-            warning.accept("Cannot load " + file, ex);
-            return new LinkedHashMap<>();
+        if (bytes == null) {
+            if (index < 0) return Map.of();
+            throw new NoSuchFileException(file.toString());
         }
+        data = DirtyShoeCodec.decodeArmorStore(bytes);
+        for (String id : data.keySet()) {
+            if (id.isBlank() || (index >= 0 && shard(id) != index)) throw new IOException("Invalid armor shard");
+        }
+        return data;
     }
 
-    // 仅枚举实际存在的分片文件读取，并保留旧版单一字典的兼容覆盖语义
-    public Map<String, SoilLayer> loadArmor() {
-        int index;
+    // 仅确认目录不存在时允许新建分片，枚举失败则锁定所有未验证的桶
+    private Map<Integer, Path> listShards() {
         Path armorDir = root.resolve(Const.ARMOR_DIR);
-        Map<String, SoilLayer> legacy = readArmor(armorPath(), -1);
-        Map<String, SoilLayer> current;
-        Map<String, SoilLayer> result = new LinkedHashMap<>();
+        Map<Integer, Path> files = new LinkedHashMap<>();
         Matcher matcher;
 
+        try (var entries = Files.newDirectoryStream(armorDir)) {
+            for (Path file : entries) {
+                matcher = Const.SHARD_NAME.matcher(file.getFileName().toString());
+                if (!matcher.matches()) continue;
+                // 从两位十六进制文件名解析对应桶号
+                files.put(Integer.parseInt(matcher.group(1), 16), file);
+            }
+        } catch (IOException | RuntimeException ex) {
+            if (!(ex instanceof NoSuchFileException && Files.notExists(armorDir, LinkOption.NOFOLLOW_LINKS))) {
+                unavailableShards.set(0, Const.SHARD_COUNT);
+                warning.accept("Cannot list " + armorDir, ex);
+            }
+        }
+        return files;
+    }
+
+    // 先排除已有分片的旧档记录，再逐桶校验，只有完整读取的分片可以解除保护
+    public Map<String, SoilLayer> loadArmor() {
+        int index;
+        Map<Integer, Path> files;
+        Map<String, SoilLayer> current;
+        Map<String, SoilLayer> result = new LinkedHashMap<>();
+
+        AtomicFiles.flushPending();
         shards.clear();
         dirtyShards.clear();
         failedShards.clear();
         armorAccess.clear();
-        if (legacy != null) {
-            for (var entry : legacy.entrySet()) markArmorDirty(entry.getKey(), entry.getValue());
+        unavailableShards.clear();
+        trimAllShards = false;
+        files = listShards();
+        try {
+            for (var entry : readArmor(armorPath(), -1).entrySet()) {
+                index = shard(entry.getKey());
+                if (files.containsKey(index) || unavailableShards.get(index)) continue;
+                bucket(index).put(entry.getKey(), entry.getValue());
+                armorAccess.put(entry.getKey(), index);
+                dirtyShards.add(index);
+            }
+        } catch (IOException | RuntimeException ex) {
+            unavailableShards.set(0, Const.SHARD_COUNT);
+            warning.accept("Cannot load " + armorPath(), ex);
         }
-        if (Files.isDirectory(armorDir)) {
-            try (Stream<Path> files = Files.list(armorDir)) {
-                for (Path file : files.toList()) {
-                    matcher = Const.SHARD_NAME.matcher(file.getFileName().toString());
-                    if (!matcher.matches()) continue;
-                    // 从两位十六进制文件名解析对应桶号
-                    index = Integer.parseInt(matcher.group(1), 16);
-                    current = readArmor(file, index);
-                    if (current == null) continue;
-                    replaceBucket(index, current);
-                    dirtyShards.remove(index);
-                }
+        for (int migrated : shards.keySet()) trimShard(migrated, null);
+        trimGlobal(null);
+        for (var entry : files.entrySet()) {
+            index = entry.getKey();
+            try {
+                current = readArmor(entry.getValue(), index);
+                unavailableShards.clear(index);
+                bucket(index).putAll(current);
+                for (String id : current.keySet()) armorAccess.put(id, index);
+                trimShard(index, null);
+                trimGlobal(null);
             } catch (IOException | RuntimeException ex) {
-                warning.accept("Cannot list " + armorDir, ex);
+                unavailableShards.set(index);
+                warning.accept("Cannot load " + entry.getValue(), ex);
             }
         }
-        evictExcess(null);
+        armorLoaded = true;
         for (var bucket : shards.values()) result.putAll(bucket);
         return result;
     }
 
-    // 用分片文件内容替换对应桶并同步更新活跃访问索引
-    private void replaceBucket(int index, Map<String, SoilLayer> current) {
-        Map<String, SoilLayer> previous = shards.put(index, current);
-
-        if (previous != null) {
-            for (String id : previous.keySet()) armorAccess.remove(id);
-        }
-        for (String id : current.keySet()) armorAccess.put(id, index);
+    // 存档来源无法验证时不能将缺失记录视为已洗净，也不能移除物品标签
+    public boolean isArmorUnavailable(String id) {
+        if (id == null) return false;
+        if (!armorLoaded) loadArmor();
+        return unavailableShards.get(shard(id));
     }
 
-    // 刷新护甲活跃时间戳以避免正在穿戴的护甲被 LRU 误淘汰
+    // 分片内也维护访问顺序，淘汰时可直接取桶首而无需扫描全局索引
+    private Map<String, SoilLayer> bucket(int index) {
+        return shards.computeIfAbsent(index, ignored -> new LinkedHashMap<>(16, 0.75f, true));
+    }
+
+    // 同步刷新全局和分片内的活跃顺序
     public void touchArmor(String id) {
-        if (id != null && armorAccess.containsKey(id)) {
-            armorAccess.get(id);
-        }
+        Integer index = armorAccess.get(id);
+
+        if (index != null) shards.get(index).get(id);
     }
 
     // 更新受影响分片并按容量上限淘汰最久未活跃护甲，返回本次被淘汰的 ID 列表
     public List<String> markArmorDirty(String id, SoilLayer layer) {
         int index = shard(id);
-        Map<String, SoilLayer> bucket = shards.computeIfAbsent(index, ignored -> new LinkedHashMap<>());
-        List<String> evicted = new ArrayList<>();
+        Map<String, SoilLayer> bucket;
+        List<String> evicted;
 
+        if (!armorLoaded) loadArmor();
+        dirtyShards.add(index);
+        if (unavailableShards.get(index)) return List.of();
+        bucket = bucket(index);
         if (layer == null || layer.isEmpty()) {
             bucket.remove(id);
             armorAccess.remove(id);
@@ -260,47 +316,48 @@ public final class WorldDirtyStorage {
             bucket.put(id, layer);
             armorAccess.put(id, index);
         }
-        dirtyShards.add(index);
-        evictExcess(evicted);
+        if (!trimAllShards && bucket.size() <= maxShardArmorEntries && armorAccess.size() <= maxGlobalArmorEntries) return List.of();
+        evicted = new ArrayList<>();
+        if (trimAllShards) {
+            for (int changed : shards.keySet()) trimShard(changed, evicted);
+            trimAllShards = false;
+        } else {
+            trimShard(index, evicted);
+        }
+        trimGlobal(evicted);
         return evicted;
     }
 
-    // 先控制单分片不超过编码硬上限，再控制全局活跃总数不超过容量上限
-    private void evictExcess(List<String> evicted) {
-        int bucketIndex;
+    // 先裁剪超限分片，避免全局淘汰误删其他分片中仍可保留的条目
+    private void trimShard(int index, List<String> evicted) {
         String oldest;
-        Iterator<Map.Entry<String, Integer>> it;
-        Map<String, SoilLayer> bucket;
+        Iterator<String> local;
+        Map<String, SoilLayer> bucket = shards.get(index);
+
+        if (bucket.size() <= maxShardArmorEntries) return;
+        local = bucket.keySet().iterator();
+        while (bucket.size() > maxShardArmorEntries) {
+            oldest = local.next();
+            local.remove();
+            armorAccess.remove(oldest);
+            dirtyShards.add(index);
+            if (evicted != null) evicted.add(oldest);
+        }
+    }
+
+    // 从全局访问队首淘汰最久未访问的护甲，同步标记受影响的分片
+    private void trimGlobal(List<String> evicted) {
+        Iterator<Map.Entry<String, Integer>> global;
         Map.Entry<String, Integer> entry;
 
-        for (var shardEntry : shards.entrySet()) {
-            bucketIndex = shardEntry.getKey();
-            bucket = shardEntry.getValue();
-            if (bucket.size() <= maxShardArmorEntries) continue;
-            it = armorAccess.entrySet().iterator();
-            while (bucket.size() > maxShardArmorEntries && it.hasNext()) {
-                entry = it.next();
-                if (entry.getValue() != bucketIndex) continue;
-                oldest = entry.getKey();
-                it.remove();
-                bucket.remove(oldest);
-                dirtyShards.add(bucketIndex);
-                if (evicted != null) evicted.add(oldest);
-            }
-        }
         if (armorAccess.size() <= maxGlobalArmorEntries) return;
-        it = armorAccess.entrySet().iterator();
-        while (armorAccess.size() > maxGlobalArmorEntries && it.hasNext()) {
-            entry = it.next();
-            oldest = entry.getKey();
-            bucketIndex = entry.getValue();
-            it.remove();
-            bucket = shards.get(bucketIndex);
-            if (bucket != null) {
-                bucket.remove(oldest);
-                dirtyShards.add(bucketIndex);
-            }
-            if (evicted != null) evicted.add(oldest);
+        global = armorAccess.entrySet().iterator();
+        while (armorAccess.size() > maxGlobalArmorEntries) {
+            entry = global.next();
+            global.remove();
+            shards.get(entry.getValue()).remove(entry.getKey());
+            dirtyShards.add(entry.getValue());
+            if (evicted != null) evicted.add(entry.getKey());
         }
     }
 
@@ -310,8 +367,8 @@ public final class WorldDirtyStorage {
 
         flushPending();
         for (int index : List.copyOf(dirtyShards)) {
+            if (unavailableShards.get(index)) continue;
             file = shardPath(index);
-            if (damaged.contains(file) || (damaged.contains(armorPath()) && Files.notExists(file))) continue;
             try {
                 AtomicFiles.writeAtomic(file, DirtyShoeCodec.encodeArmorStore(shards.get(index)));
                 dirtyShards.remove(index);
@@ -324,14 +381,15 @@ public final class WorldDirtyStorage {
 
     // 主线程序列化全部脏分片快照后提交后台单线程执行器批量落盘
     public CompletableFuture<Boolean> saveDirtyArmorAsync() {
+        boolean allEncoded;
         Path file;
         List<PendingShard> batch = new ArrayList<>();
 
         drainFailedShards();
         if (dirtyShards.isEmpty()) return CompletableFuture.completedFuture(true);
         for (int index : List.copyOf(dirtyShards)) {
+            if (unavailableShards.get(index)) continue;
             file = shardPath(index);
-            if (damaged.contains(file) || (damaged.contains(armorPath()) && Files.notExists(file))) continue;
             try {
                 batch.add(new PendingShard(index, file, DirtyShoeCodec.encodeArmorStore(shards.get(index))));
                 dirtyShards.remove(index);
@@ -339,9 +397,11 @@ public final class WorldDirtyStorage {
                 warning.accept("Cannot encode " + file, ex);
             }
         }
-        if (batch.isEmpty()) return CompletableFuture.completedFuture(dirtyShards.isEmpty());
+        // 快照中遗漏受保护或编码失败的桶时，即使其余分片全部写入也不能报告成功
+        allEncoded = dirtyShards.isEmpty();
+        if (batch.isEmpty()) return CompletableFuture.completedFuture(allEncoded);
         return AtomicFiles.runIoAsync(() -> {
-            boolean allOk = true;
+            boolean allOk = allEncoded;
 
             for (PendingShard shard : batch) {
                 try {
@@ -368,17 +428,18 @@ public final class WorldDirtyStorage {
                 markArmorDirty(entry.getKey(), entry.getValue());
             }
         }
-        return saveDirtyArmor() && !damaged.contains(armorPath())
-            && damaged.stream().noneMatch(file -> file.startsWith(root.resolve(Const.ARMOR_DIR)));
+        return saveDirtyArmor() && unavailableShards.isEmpty();
     }
 
     // 异步完整导出使用独立索引与深拷贝，后台线程不访问主线程的分片集合
     public CompletableFuture<Boolean> saveArmorAsync(Map<String, SoilLayer> armor) {
         Map<String, SoilLayer> copy = new LinkedHashMap<>();
+        WorldDirtyStorage target = new WorldDirtyStorage(overworldRoot, warning);
 
+        target.setArmorCapacity(maxGlobalArmorEntries, maxShardArmorEntries);
         for (var entry : armor.entrySet()) {
             if (entry.getValue() != null) copy.put(entry.getKey(), DirtyShoeCodec.copyLayer(entry.getValue()));
         }
-        return AtomicFiles.runIoAsync(() -> new WorldDirtyStorage(overworldRoot, warning).saveArmor(copy));
+        return AtomicFiles.runIoAsync(() -> target.saveArmor(copy));
     }
 }

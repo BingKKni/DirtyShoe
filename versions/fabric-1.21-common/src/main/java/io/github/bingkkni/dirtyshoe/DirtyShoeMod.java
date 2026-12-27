@@ -30,6 +30,9 @@ public final class DirtyShoeMod implements ModInitializer {
         CommandRegistrationCallback.EVENT.register((dispatcher, registry, selection) ->
             DirtyShoeServerCommands.register(dispatcher, selection));
         ServerLifecycleEvents.SERVER_STARTING.register(server -> DirtyShoeServer.start(server, FabricServerPlatform.INSTANCE));
+        ServerLifecycleEvents.END_DATA_PACK_RELOAD.register((server, resources, success) -> {
+            if (success) DirtyShoeServer.reloadRules(server);
+        });
         ServerLifecycleEvents.BEFORE_SAVE.register((server, flush, force) -> {
             DirtyShoeServer adapter = DirtyShoeServer.get(server);
             if (adapter != null) adapter.core.saveDirty();

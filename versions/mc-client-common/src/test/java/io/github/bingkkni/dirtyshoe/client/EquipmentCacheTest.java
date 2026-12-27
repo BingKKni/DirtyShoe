@@ -1,6 +1,7 @@
 package io.github.bingkkni.dirtyshoe.client;
 
 import io.github.bingkkni.dirtyshoe.core.physics.SoilLayer;
+import java.util.UUID;
 import org.junit.jupiter.api.Test;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
@@ -13,6 +14,7 @@ class EquipmentCacheTest {
     // 切换至服务端模式后清空临时状态，超上限时按访问顺序淘汰非穿戴条目
     @Test
     void serverModeResetsAndEvictsOldestInactiveEntries() {
+        String id = "abcdefab-1234-1234-1234-123456789010";
         EquipmentTracker tracker = new EquipmentTracker();
         EquipmentTracker.Piece first;
         SoilLayer soil = new SoilLayer();
@@ -21,13 +23,13 @@ class EquipmentCacheTest {
         tracker.serverMode();
         assertTrue(tracker.isServerMode());
         soil.hit(0, 0x112233, false);
-        tracker.applyRemoteArmor("first", soil);
-        first = tracker.piece("first");
+        tracker.applyRemoteArmor(id.toUpperCase(), soil);
+        first = tracker.piece(id);
         assertEquals(0x112233, first.soil().tint[0]);
-        for (int i = 0; i < 300; i++) tracker.applyRemoteArmor("piece/" + i, new SoilLayer());
-        assertNotSame(first, tracker.piece("first"));
+        for (int i = 0; i < 300; i++) tracker.applyRemoteArmor(new UUID(0, i).toString(), new SoilLayer());
+        assertNotSame(first, tracker.piece(id));
         tracker.clear();
         assertFalse(tracker.isServerMode());
-        assertSame(tracker.piece("a"), tracker.piece("a"));
+        assertSame(tracker.piece(id), tracker.piece(id));
     }
 }

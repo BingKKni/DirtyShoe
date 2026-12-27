@@ -2,33 +2,33 @@ package io.github.bingkkni.dirtyshoe.client.render;
 
 import io.github.bingkkni.dirtyshoe.mixin.ModelPartAccess;
 import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Map;
+import net.minecraft.client.model.HumanoidModel;
 import net.minecraft.client.model.Model;
 import net.minecraft.client.model.geom.ModelPart;
 import net.minecraft.client.model.geom.PartPose;
 import net.minecraft.client.renderer.rendertype.RenderTypes;
 
-// 延迟渲染仅修改独立的姿态树，避免覆盖原版或其他渲染层正在使用的模型
+// 在提交时求出当前玩家的双腿姿态，延迟绘制只修改独立的骨骼树
 final class PoseModel extends Model<PoseModel.PartSnapshot> {
-    // 每个骨骼显式保存缩放，原版姿态只记录位移与旋转
-    record PartSnapshot(PartPose pose, float xScale, float yScale, float zScale,
-                        boolean visible, boolean skip, PartSnapshot[] children) {
-        // 仅根部件外扩，子节点沿用自身缩放并继承父级变换
-        static PartSnapshot capture(ModelPart part, boolean root, PartSnapshot[] children) {
-            // 将防共面外扩直接合入快照，绝不临时修改源骨骼
-            return new PartSnapshot(part.storePose(),
-                root ? part.xScale * DirtyTextures.Const.ARMOR_SCALE_XZ : part.xScale,
-                root ? part.yScale * DirtyTextures.Const.ARMOR_SCALE_Y : part.yScale,
-                root ? part.zScale * DirtyTextures.Const.ARMOR_SCALE_XZ : part.zScale,
-                part.visible, part.skipDraw, children);
+    // 保存动画可能修改的骨骼状态，原版 storePose 不记录缩放
+    record PartSnapshot(PartPose pose, PartPose initial, boolean visible, boolean skip, PartSnapshot[] children) {
+        // 仅腿部根节点外扩，保存共享模型和子节点时不改变缩放
+        static PartSnapshot capture(ModelPart part, boolean expand, PartSnapshot[] children) {
+            // 将防共面外扩直接合入快照，避免影响原版护甲
+            PartPose pose = new PartPose(part.x, part.y, part.z, part.xRot, part.yRot, part.zRot,
+                expand ? part.xScale * DirtyTextures.Const.ARMOR_SCALE_XZ : part.xScale,
+                expand ? part.yScale * DirtyTextures.Const.ARMOR_SCALE_Y : part.yScale,
+                expand ? part.zScale * DirtyTextures.Const.ARMOR_SCALE_XZ : part.zScale);
+
+            return new PartSnapshot(pose, part.getInitialPose(), part.visible, part.skipDraw, children);
         }
 
-        // 原版载入姿态会重置缩放，必须在其后显式还原
+        // 还原初始姿态、当前变换和独立绘制开关
         void apply(ModelPart part) {
+            part.setInitialPose(initial);
             part.loadPose(pose);
-            part.xScale = xScale;
-            part.yScale = yScale;
-            part.zScale = zScale;
             part.visible = visible;
             part.skipDraw = skip;
         }
@@ -37,11 +37,16 @@ final class PoseModel extends Model<PoseModel.PartSnapshot> {
     private final ModelPart[] source;
     private final ModelPart[] target;
 
-    // 仅首次绑定模型时复制节点结构，按相同遍历顺序缓存源和目标
-    PoseModel(ModelPart root) {
-        super(copy(root), RenderTypes::entityTranslucent);
-        source = root.getAllParts().toArray(ModelPart[]::new);
+    // 按同一遍历顺序绑定原版部件与独立的绘制副本
+    PoseModel(ModelPart part, ModelPart copy) {
+        super(copy, RenderTypes::entityTranslucent);
+        source = part.getAllParts().toArray(ModelPart[]::new);
         target = allParts().toArray(ModelPart[]::new);
+    }
+
+    // 首次遇到护甲模型时按腿部纹理顺序创建副本
+    static PoseModel[] legs(HumanoidModel<?> model) {
+        return new PoseModel[]{new PoseModel(model.rightLeg, copy(model.rightLeg)), new PoseModel(model.leftLeg, copy(model.leftLeg))};
     }
 
     // 复用只读几何体并保留所有子节点
@@ -53,8 +58,23 @@ final class PoseModel extends Model<PoseModel.PartSnapshot> {
         return new ModelPart(access.dirtyshoe$cubes(), children);
     }
 
+    // 原版到绘制阶段才计算动画，必须用同一提交的状态计算一次并同时截取双腿
+    static <S> PartSnapshot[] capture(Model<S> model, S state, PoseModel[] legs) {
+        List<ModelPart> parts = model.allParts();
+        PartSnapshot[] saved = new PartSnapshot[parts.size()];
+
+        // 动画会重置整个模型，不能只备份腿部或用默认姿态代替原值
+        for (int i = 0; i < parts.size(); i++) saved[i] = PartSnapshot.capture(parts.get(i), false, null);
+        try {
+            model.setupAnim(state);
+            return new PartSnapshot[]{legs[0].snapshot(), legs[1].snapshot()};
+        } finally {
+            for (int i = 0; i < parts.size(); i++) saved[i].apply(parts.get(i));
+        }
+    }
+
     // 扁平捕获全部后代，普通单骨骼不分配额外数组
-    PartSnapshot snapshot() {
+    private PartSnapshot snapshot() {
         PartSnapshot[] children = source.length == 1 ? null : new PartSnapshot[source.length - 1];
 
         // 后代数组不含根节点，索引相对源数组前移

@@ -6,7 +6,8 @@ public enum DirtyPermission {
     CURRENT(2, "current", "dirtyshoe.current", true),
     ARMOR_CHECK(3, "armorcheck", "dirtyshoe.armorcheck", false),
     SET(4, "set", "dirtyshoe.set", false),
-    EFFECT(5, "effect", "dirtyshoe.effect", false);
+    EFFECT(5, "effect", "dirtyshoe.effect", false),
+    RELOAD(6, "reload", "dirtyshoe.reload", false);
 
     // 权限通配符常量
     public static final class Const {

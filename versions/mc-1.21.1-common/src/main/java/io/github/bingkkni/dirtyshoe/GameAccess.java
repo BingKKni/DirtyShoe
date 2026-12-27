@@ -46,6 +46,11 @@ public final class GameAccess {
         return tag.getString(key);
     }
 
+    // 1.21.1 潜行时腿部仍采用旧版旋转支点
+    public static boolean legacyCrouchPivot() {
+        return true;
+    }
+
     // 判断是否拥有游戏管理员命令权限
     public static boolean isGameMaster(ServerPlayer player) {
         return player.hasPermissions(Commands.LEVEL_GAMEMASTERS);

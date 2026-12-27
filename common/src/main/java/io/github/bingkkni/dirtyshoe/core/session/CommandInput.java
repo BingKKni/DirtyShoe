@@ -8,16 +8,17 @@ import java.util.OptionalDouble;
 public final class CommandInput {
     // 指令参数边界、补全候选项与罗马数字映射常量
     public static final class Const {
-        public static final double MIN_PERCENT = 0.0; // 允许输入的最小百分比
-        public static final double MAX_PERCENT = 100.0; // 允许输入的最大百分比
+        public static final int DEFAULT_LEVEL = 1; // 省略等级时的起始效果等级
         public static final int MIN_LEVEL = 0; // 允许设置的最低效果等级
         public static final int MAX_LEVEL = Climate.Const.MAX_LEVEL; // 允许设置的最高效果等级
-        public static final long MIN_DURATION_SECONDS = 1L; // 非永久效果允许的最短持续秒数
+        public static final long MIN_DURATION_SECONDS = 0L; // 清除效果允许的最短时长
+        public static final double MIN_PERCENT = 0.0; // 允许输入的最小百分比
+        public static final double MAX_PERCENT = 100.0; // 允许输入的最大百分比
         public static final double PERMANENT_DURATION = Climate.Const.PERMANENT; // 永久效果内部时长标记
         public static final String INFINITY_LITERAL = "infinity"; // 表示永久时长的指令关键字
         public static final List<String> PERCENT_SUGGESTIONS = List.of("0%", "25%", "50%", "75%", "100%"); // 百分比补全候选
+        public static final List<String> DURATION_SUGGESTIONS = List.of("clear", "0", "30", "60", "300", "infinity"); // 时长补全候选
         public static final List<Integer> LEVEL_SUGGESTIONS = List.of(0, 1, 2, 3, 4, 5, 255); // 等级补全候选
-        public static final List<String> DURATION_SUGGESTIONS = List.of("30", "60", "300", "infinity"); // 时长补全候选
         public static final String[] ROMAN = {"", "I", "II", "III", "IV", "V", "VI", "VII", "VIII", "IX", "X"}; // 罗马数字等级表
 
         private Const() {}
@@ -44,7 +45,7 @@ public final class CommandInput {
         }
     }
 
-    // 解析效果持续时长：仅接受合法正整数秒或永久关键字
+    // 解析效果持续时长：接受非负整数秒或永久关键字
     public static OptionalDouble parseDuration(String input) {
         long seconds;
 
@@ -57,6 +58,40 @@ public final class CommandInput {
         } catch (NumberFormatException ex) {
             return OptionalDouble.empty();
         }
+    }
+
+    // 解析效果参数，清除指令统一归零
+    public record Effect(boolean wet, int level, double seconds, boolean hideParticles) {}
+
+    // 校验完整设置指令中的效果类型、时长、等级和隐藏标志
+    public static Effect parseEffect(String[] args) {
+        int level;
+        boolean wet;
+        boolean hide;
+
+        if (args.length < 4 || args.length > 6) return null;
+        wet = "wet".equals(args[2]);
+        if (!wet && !"dry".equals(args[2])) return null;
+        if (args.length == 4 && ("clear".equals(args[3]) || "0".equals(args[3]))) {
+            return new Effect(wet, 0, 0.0, false);
+        }
+        try {
+            level = args.length < 5 ? Const.DEFAULT_LEVEL : Integer.parseInt(args[4]);
+        } catch (NumberFormatException ex) {
+            return null;
+        }
+        hide = args.length == 6 && "true".equals(args[5]);
+        if (args.length == 6 && !hide && !"false".equals(args[5])) return null;
+        return effect(wet, args[3], level, hide);
+    }
+
+    // 两端的类型化指令参数使用同一校验与清除规则
+    public static Effect effect(boolean wet, String seconds, int level, boolean hide) {
+        OptionalDouble duration = parseDuration(seconds);
+
+        if (duration.isEmpty() || level < Const.MIN_LEVEL || level > Const.MAX_LEVEL) return null;
+        if (level == 0 || duration.getAsDouble() == 0.0) return new Effect(wet, 0, 0.0, false);
+        return new Effect(wet, level, duration.getAsDouble(), hide);
     }
 
     // 校验归一化后的覆盖率或浓度比例是否位于合法范围

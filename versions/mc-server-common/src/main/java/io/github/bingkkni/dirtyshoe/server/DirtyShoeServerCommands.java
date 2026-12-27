@@ -2,10 +2,7 @@ package io.github.bingkkni.dirtyshoe.server;
 
 import com.mojang.brigadier.Command;
 import com.mojang.brigadier.CommandDispatcher;
-import com.mojang.brigadier.arguments.IntegerArgumentType;
-import com.mojang.brigadier.arguments.StringArgumentType;
 import com.mojang.brigadier.builder.LiteralArgumentBuilder;
-import com.mojang.brigadier.builder.RequiredArgumentBuilder;
 import com.mojang.brigadier.context.CommandContext;
 import io.github.bingkkni.dirtyshoe.core.protocol.DirtyPermission;
 import io.github.bingkkni.dirtyshoe.core.session.CommandInput;
@@ -26,77 +23,56 @@ public final class DirtyShoeServerCommands {
 
     // 注册完整 /dirtyshoe 指令树与控制台专属 status 查询
     public static void register(CommandDispatcher<CommandSourceStack> dispatcher, CommandSelection selection) {
-        LiteralArgumentBuilder<CommandSourceStack> root = LiteralArgumentBuilder.<CommandSourceStack>literal("dirtyshoe")
-            .requires(source -> source != null)
+        LiteralArgumentBuilder<CommandSourceStack> root = CommandPlatform.guarded("dirtyshoe", source -> source != null)
             .executes(ctx -> help(ctx.getSource()));
-        LiteralArgumentBuilder<CommandSourceStack> setNode = LiteralArgumentBuilder.<CommandSourceStack>literal("set")
-            .requires(source -> canUse(source, DirtyPermission.SET));
-        LiteralArgumentBuilder<CommandSourceStack> effectNode = LiteralArgumentBuilder.<CommandSourceStack>literal("effect")
-            .requires(source -> canUse(source, DirtyPermission.EFFECT));
 
-        root.then(LiteralArgumentBuilder.<CommandSourceStack>literal("help")
-            .requires(source -> canUse(source, DirtyPermission.HELP))
-            .executes(ctx -> help(ctx.getSource())));
-        root.then(LiteralArgumentBuilder.<CommandSourceStack>literal("current")
-            .requires(source -> canUse(source, DirtyPermission.CURRENT))
-            .executes(ctx -> current(ctx.getSource())));
-        root.then(LiteralArgumentBuilder.<CommandSourceStack>literal("armorcheck")
-            .requires(source -> canUse(source, DirtyPermission.ARMOR_CHECK))
-            .then(LiteralArgumentBuilder.<CommandSourceStack>literal("enable").executes(ctx -> armorCheck(ctx.getSource(), true)))
-            .then(LiteralArgumentBuilder.<CommandSourceStack>literal("disable").executes(ctx -> armorCheck(ctx.getSource(), false))));
-        setNode.then(buildSetBranch("coverage", true));
-        setNode.then(buildSetBranch("concentration", false));
-        root.then(setNode);
-        effectNode.then(buildEffectBranch("wet", true));
-        effectNode.then(buildEffectBranch("dry", false));
-        root.then(effectNode);
-        root.then(LiteralArgumentBuilder.<CommandSourceStack>literal("status")
-            .requires(ConsoleRequirement.consoleOnly())
+        root.then(playerCommand(DirtyPermission.HELP).executes(ctx -> help(ctx.getSource())));
+        root.then(playerCommand(DirtyPermission.CURRENT).executes(ctx -> current(ctx.getSource())));
+        root.then(CommandPlatform.guarded("set", source -> canUse(source, DirtyPermission.SET)
+                || canUse(source, DirtyPermission.ARMOR_CHECK) || canUse(source, DirtyPermission.EFFECT))
+            .then(playerCommand(DirtyPermission.ARMOR_CHECK)
+                .then(CommandPlatform.literal("enable").executes(ctx -> armorCheck(ctx.getSource(), true)))
+                .then(CommandPlatform.literal("disable").executes(ctx -> armorCheck(ctx.getSource(), false))))
+            .then(buildSetBranch("coverage", true))
+            .then(buildSetBranch("concentration", false))
+            .then(playerCommand(DirtyPermission.EFFECT)
+                .then(buildEffectBranch("wet", true))
+                .then(buildEffectBranch("dry", false))));
+        root.then(CommandPlatform.guarded("reload", source -> isConsole(source) || canUse(source, DirtyPermission.RELOAD))
+            .executes(ctx -> reload(ctx.getSource())));
+        root.then(CommandPlatform.guarded("status", DirtyShoeServerCommands::isConsole)
             .executes(ctx -> status(ctx.getSource())));
         dispatcher.register(root);
     }
 
+    // 按权限节点名称创建玩家子命令，执行时仍由核心复核权限
+    private static LiteralArgumentBuilder<CommandSourceStack> playerCommand(DirtyPermission permission) {
+        return CommandPlatform.guarded(permission.id, source -> canUse(source, permission));
+    }
+
     // 构建 set 子命令的百分比参数分支与自动补全
     private static LiteralArgumentBuilder<CommandSourceStack> buildSetBranch(String literalName, boolean coverage) {
-        return LiteralArgumentBuilder.<CommandSourceStack>literal(literalName).then(
-            RequiredArgumentBuilder.<CommandSourceStack, String>argument("value", StringArgumentType.greedyString())
-                .suggests((ctx, builder) -> {
-                    for (String s : CommandInput.Const.PERCENT_SUGGESTIONS) {
-                        if (s.startsWith(builder.getRemaining())) builder.suggest(s);
-                    }
-                    return builder.buildFuture();
-                })
+        return CommandPlatform.guarded(literalName, source -> canUse(source, DirtyPermission.SET)).then(
+            CommandPlatform.greedyString("value", CommandInput.Const.PERCENT_SUGGESTIONS)
                 .executes(ctx -> executeSet(ctx, coverage))
         );
     }
 
-    // 构建 effect 子命令的等级与时长参数分支（等级为零时允许省略时长快捷清除）
-    private static LiteralArgumentBuilder<CommandSourceStack> buildEffectBranch(String literalName, boolean wet) {
-        return LiteralArgumentBuilder.<CommandSourceStack>literal(literalName).then(
-            RequiredArgumentBuilder.<CommandSourceStack, Integer>argument(
-                "level",
-                IntegerArgumentType.integer(CommandInput.Const.MIN_LEVEL, CommandInput.Const.MAX_LEVEL)
-            )
-                .suggests((ctx, builder) -> {
-                    for (int n : CommandInput.Const.LEVEL_SUGGESTIONS) {
-                        if (String.valueOf(n).startsWith(builder.getRemaining())) builder.suggest(n);
-                    }
-                    return builder.buildFuture();
-                })
-                .executes(ctx -> executeEffectClear(ctx, wet))
-                .then(RequiredArgumentBuilder.<CommandSourceStack, String>argument("seconds", StringArgumentType.word())
-                    .suggests((ctx, builder) -> {
-                        for (String s : CommandInput.Const.DURATION_SUGGESTIONS) {
-                            if (s.startsWith(builder.getRemaining())) builder.suggest(s);
-                        }
-                        return builder.buildFuture();
-                    })
-                    .executes(ctx -> executeEffect(ctx, wet)))
-        );
+    // 时长在前，明确清除指令不接收后续参数
+    private static LiteralArgumentBuilder<CommandSourceStack> buildEffectBranch(String name, boolean wet) {
+        return CommandPlatform.literal(name)
+            .then(CommandPlatform.literal("clear").executes(ctx -> applyEffect(ctx, new CommandInput.Effect(wet, 0, 0, false))))
+            .then(CommandPlatform.word("seconds", CommandInput.Const.DURATION_SUGGESTIONS)
+                .executes(ctx -> executeEffect(ctx, wet, CommandInput.Const.DEFAULT_LEVEL, false))
+                .then(CommandPlatform.integer("level", CommandInput.Const.MIN_LEVEL, CommandInput.Const.MAX_LEVEL,
+                        CommandInput.Const.LEVEL_SUGGESTIONS)
+                    .executes(ctx -> executeEffect(ctx, wet, ctx.getArgument("level", Integer.class), false))
+                    .then(CommandPlatform.hideParticles().executes(ctx -> executeEffect(ctx, wet,
+                        ctx.getArgument("level", Integer.class), ctx.getArgument("hideParticles", Boolean.class))))));
     }
 
     // 判断原始来源是否为服务器控制台，排除玩家、命令方块和远程控制台
-    static boolean isConsole(CommandSourceStack source) {
+    private static boolean isConsole(CommandSourceStack source) {
         MinecraftServer server;
 
         if (source == null || source.getEntity() != null) return false;
@@ -113,7 +89,8 @@ public final class DirtyShoeServerCommands {
         player = source.getPlayer();
         if (player == null || source.getServer() == null) return false;
         adapter = DirtyShoeServer.get(source.getServer());
-        return adapter != null && adapter.core.hasPermission(player.getUUID(), permission);
+        // 首次下发命令树时玩家可能尚未加入在线玩家索引，直接检查指令源持有的实例
+        return adapter != null && adapter.canUseCommand(player, permission);
     }
 
     // 解析并获取当前执行源对应的玩家与服务端适配器，失败时返回 null 并提示原因
@@ -166,7 +143,7 @@ public final class DirtyShoeServerCommands {
         OptionalDouble parsed;
 
         if (adapter == null) return 0;
-        parsed = CommandInput.parsePercent(StringArgumentType.getString(ctx, "value"));
+        parsed = CommandInput.parsePercent(ctx.getArgument("value", String.class));
         if (parsed.isEmpty()) {
             source.sendFailure(legacy(DirtyMessages.invalidPercent(adapter.core.translator(source.getPlayer().getUUID()))));
             return 0;
@@ -177,35 +154,32 @@ public final class DirtyShoeServerCommands {
             ? Command.SINGLE_SUCCESS : 0;
     }
 
-    // 处理省略时长的 effect 指令，仅允许等级归零清除效果
-    private static int executeEffectClear(CommandContext<CommandSourceStack> ctx, boolean wet) {
-        int level = IntegerArgumentType.getInteger(ctx, "level");
-        CommandSourceStack source = ctx.getSource();
-        DirtyShoeServer adapter = requireAdapter(source);
-
-        if (adapter == null) return 0;
-        if (level != 0) {
-            source.sendFailure(legacy(DirtyMessages.invalidDuration(adapter.core.translator(source.getPlayer().getUUID()))));
-            return 0;
-        }
-        return adapter.core.commandEffect(source.getPlayer().getUUID(), wet, 0, 0.0) ? Command.SINGLE_SUCCESS : 0;
+    // 在执行前统一校验时长和等级
+    private static int executeEffect(CommandContext<CommandSourceStack> ctx, boolean wet, int level, boolean hide) {
+        return applyEffect(ctx, CommandInput.effect(wet, ctx.getArgument("seconds", String.class), level, hide));
     }
 
-    // 解析时长并执行手动潮湿或干燥效果指令
-    private static int executeEffect(CommandContext<CommandSourceStack> ctx, boolean wet) {
-        int level = IntegerArgumentType.getInteger(ctx, "level");
+    // 核心负责玩家权限复核和效果同步
+    private static int applyEffect(CommandContext<CommandSourceStack> ctx, CommandInput.Effect effect) {
         CommandSourceStack source = ctx.getSource();
         DirtyShoeServer adapter = requireAdapter(source);
-        OptionalDouble duration;
 
         if (adapter == null) return 0;
-        duration = CommandInput.parseDuration(StringArgumentType.getString(ctx, "seconds"));
-        if (duration.isEmpty()) {
+        if (effect == null) {
             source.sendFailure(legacy(DirtyMessages.invalidDuration(adapter.core.translator(source.getPlayer().getUUID()))));
             return 0;
         }
-        return adapter.core.commandEffect(source.getPlayer().getUUID(), wet, level, duration.getAsDouble())
-            ? Command.SINGLE_SUCCESS : 0;
+        return adapter.core.commandEffect(source.getPlayer().getUUID(), effect.wet(), effect.level(),
+            effect.seconds(), effect.hideParticles()) ? Command.SINGLE_SUCCESS : 0;
+    }
+
+    // 仅允许本机控制台绕过玩家会话检查
+    private static int reload(CommandSourceStack source) {
+        boolean console = isConsole(source);
+        DirtyShoeServer adapter = console ? DirtyShoeServer.get(source.getServer()) : requireAdapter(source);
+
+        if (adapter == null) return 0;
+        return adapter.core.commandReload(console ? null : source.getPlayer().getUUID()) ? Command.SINGLE_SUCCESS : 0;
     }
 
     // 执行仅控制台可用的只读状态查询，输出会话数与已认证客户端数

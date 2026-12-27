@@ -2,32 +2,20 @@ package io.github.bingkkni.dirtyshoe.server;
 
 import io.github.bingkkni.dirtyshoe.core.physics.LegKinematics;
 import io.github.bingkkni.dirtyshoe.core.physics.PlayerSimulation;
-import io.github.bingkkni.dirtyshoe.core.physics.SurfaceRules;
 import io.github.bingkkni.dirtyshoe.core.protocol.DirtyPermission;
-import io.github.bingkkni.dirtyshoe.core.protocol.DirtyShoeProtocol;
 import io.github.bingkkni.dirtyshoe.core.server.DirtyShoeServerCore;
 import io.github.bingkkni.dirtyshoe.core.server.PermissionBridge;
 import io.github.bingkkni.dirtyshoe.core.server.ServerI18n;
-import io.github.bingkkni.dirtyshoe.core.storage.DirtyShoeConfig;
-import io.github.bingkkni.dirtyshoe.core.storage.WorldDirtyStorage;
+import io.github.bingkkni.dirtyshoe.core.storage.DirtyShoeConfig.DimensionClimate;
 import io.github.bingkkni.dirtyshoe.network.DirtyShoeNetwork;
-import it.unimi.dsi.fastutil.objects.Reference2DoubleOpenHashMap;
-import java.nio.file.Path;
-import java.util.ArrayList;
-import java.util.Collection;
-import java.util.Collections;
 import java.util.EnumMap;
 import java.util.HashMap;
-import java.util.HashSet;
 import java.util.IdentityHashMap;
-import java.util.List;
 import java.util.Locale;
 import java.util.Map;
-import java.util.Set;
 import java.util.UUID;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.Holder;
-import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.core.registries.Registries;
 import net.minecraft.nbt.CompoundTag;
 import net.minecraft.network.chat.Component;
@@ -44,17 +32,15 @@ import net.minecraft.world.item.ArmorItem;
 import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.level.Level;
 import net.minecraft.world.level.biome.Biome;
-import net.minecraft.world.level.block.Block;
 import net.minecraft.world.level.block.Blocks;
 import net.minecraft.world.level.block.LayeredCauldronBlock;
 import net.minecraft.world.level.block.SnowLayerBlock;
 import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.level.material.FluidState;
-import net.minecraft.world.level.storage.LevelResource;
 import net.minecraft.world.phys.AABB;
 import net.minecraftforge.common.util.FakePlayer;
+import net.minecraftforge.event.OnDatapackSyncEvent;
 import net.minecraftforge.event.RegisterCommandsEvent;
-import net.minecraftforge.event.TagsUpdatedEvent;
 import net.minecraftforge.event.TickEvent;
 import net.minecraftforge.event.entity.living.LivingDeathEvent;
 import net.minecraftforge.event.entity.player.PlayerEvent;
@@ -68,15 +54,12 @@ import net.minecraftforge.server.permission.PermissionAPI;
 import net.minecraftforge.server.permission.events.PermissionGatherEvent;
 import net.minecraftforge.server.permission.nodes.PermissionNode;
 import net.minecraftforge.server.permission.nodes.PermissionTypes;
-import org.slf4j.Logger;
-import org.slf4j.LoggerFactory;
 
 // Forge 1.20.1 权威服务端适配器，严格隔离客户端类并独立完成环境采样与护甲 ID 生命周期管理
-public final class DirtyShoeServer implements DirtyShoeServerCore.ServerBridge {
+public final class DirtyShoeServer extends ServerAdapter {
     // 护甲标签、采样阈值、雨量与方块/群系标签常量
     public static final class Const {
         public static final String ARMOR_ID_KEY = "dirtyshoe_id"; // 写入脏护甲根 NBT 的唯一 ID 键名
-        public static final EquipmentSlot[] EQUIPPED_SLOTS = {EquipmentSlot.FEET, EquipmentSlot.LEGS}; // 参与脏污追踪的穿戴槽位
         public static final int MAX_SCAN_SPAN = 16; // 单轴允许粗扫介质的最大方块跨度
         public static final double JUMP_MIN_DELTA_Y = 0.02; // 判定起跳的最小离地纵向上升量
         public static final double RAIN_NORMAL = 0.75; // 普通降雨环境强度
@@ -84,14 +67,6 @@ public final class DirtyShoeServer implements DirtyShoeServerCore.ServerBridge {
         public static final float WALK_SPEED_SCALE = 4.0f; // 水平步距折算目标摆腿速度系数
         public static final float WALK_SPEED_LERP = 0.4f; // 摆腿速度逐 tick 平滑插值系数
 
-        public static final TagKey<Block> TAG_TRANSPARENT = TagKey.create(Registries.BLOCK, new ResourceLocation("dirtyshoe", "transparent")); // 透明光滑表面标签
-        public static final TagKey<Block> TAG_FORGE_GLASS = TagKey.create(Registries.BLOCK, new ResourceLocation("forge", "glass")); // Forge 玻璃方块标签
-        public static final TagKey<Block> TAG_FORGE_GLASS_PANES = TagKey.create(Registries.BLOCK, new ResourceLocation("forge", "glass_panes")); // Forge 玻璃板标签
-        public static final TagKey<Block> TAG_C_GLASS_BLOCKS = TagKey.create(Registries.BLOCK, new ResourceLocation("c", "glass_blocks")); // 通用玻璃方块标签
-        public static final TagKey<Block> TAG_C_GLASS_PANES = TagKey.create(Registries.BLOCK, new ResourceLocation("c", "glass_panes")); // 通用玻璃板标签
-        public static final TagKey<Block> TAG_SMOOTH = TagKey.create(Registries.BLOCK, new ResourceLocation("dirtyshoe", "smooth")); // 平滑表面标签
-        public static final TagKey<Block> TAG_VERY_DIRTY = TagKey.create(Registries.BLOCK, new ResourceLocation("dirtyshoe", "very_dirty")); // 极易沾灰地面标签
-        public static final TagKey<Block> TAG_ROUGH = TagKey.create(Registries.BLOCK, new ResourceLocation("dirtyshoe", "rough")); // 粗糙地面标签
 
         public static final TagKey<Biome> TAG_FORGE_SWAMPS = TagKey.create(Registries.BIOME, new ResourceLocation("forge", "is_swamp")); // Forge 沼泽群系标签
         public static final TagKey<Biome> TAG_C_SWAMPS = TagKey.create(Registries.BIOME, new ResourceLocation("c", "is_swamp")); // 通用沼泽群系标签
@@ -112,33 +87,16 @@ public final class DirtyShoeServer implements DirtyShoeServerCore.ServerBridge {
         float walkSpeed;
     }
 
-    private static final Logger LOG = LoggerFactory.getLogger("DirtyShoe/Server"); // 服务端日志记录器
     private static final Map<MinecraftServer, DirtyShoeServer> INSTANCES = new IdentityHashMap<>(); // 运行中服务端适配器映射表
     private static final EnumMap<DirtyPermission, PermissionNode<Boolean>> PERMISSION_NODES = createPermissionNodes(); // 权限节点查表
 
-    private final MinecraftServer server;
-    private final Path configDir;
-    private final DirtyShoeConfig config;
-    public final DirtyShoeServerCore core;
-    private final Reference2DoubleOpenHashMap<Block> factorCache = new Reference2DoubleOpenHashMap<>();
     private final BlockPos.MutableBlockPos samplePos = new BlockPos.MutableBlockPos();
     private final Map<UUID, String> dimensions = new HashMap<>();
     private final Map<UUID, MotionState> motions = new HashMap<>();
-    private final Set<UUID> knownChannels = new HashSet<>();
-    private final Set<String> seenIds = new HashSet<>();
-    private final Set<ItemStack> visitedStacks = Collections.newSetFromMap(new IdentityHashMap<>());
-    private boolean inTick;
 
     // 绑定服务端实例，加载配置文件并初始化权威核心与世界存储
     private DirtyShoeServer(MinecraftServer server) {
-        this.server = server;
-        this.configDir = FMLPaths.CONFIGDIR.get();
-        this.config = DirtyShoeConfig.load(this.configDir, this::logWarn);
-        this.factorCache.defaultReturnValue(Double.NaN);
-        this.core = new DirtyShoeServerCore(
-            this,
-            new WorldDirtyStorage(server.getWorldPath(LevelResource.ROOT), this::logWarn)
-        );
+        super(server, FMLPaths.CONFIGDIR.get());
     }
 
     // 为全部权限枚举构造 Forge 权限节点与默认裁决器
@@ -166,10 +124,9 @@ public final class DirtyShoeServer implements DirtyShoeServerCore.ServerBridge {
             DirtyShoeServerCommands.register(event.getDispatcher(), event.getCommandSelection()));
         bus.addListener((ServerStartingEvent event) -> start(event.getServer()));
         bus.addListener((ServerStoppingEvent event) -> stop(event.getServer()));
-        bus.addListener((TagsUpdatedEvent event) -> {
-            if (event.getUpdateCause() == TagsUpdatedEvent.UpdateCause.SERVER_DATA_LOAD) {
-                for (DirtyShoeServer adapter : INSTANCES.values()) adapter.reloadRules();
-            }
+        bus.addListener((OnDatapackSyncEvent event) -> {
+            // 单个玩家入服同步不代表服务端重载
+            if (event.getPlayer() == null) reloadRules(event.getPlayerList().getServer());
         });
         bus.addListener((LevelEvent.Save event) -> {
             DirtyShoeServer adapter;
@@ -276,84 +233,61 @@ public final class DirtyShoeServer implements DirtyShoeServerCore.ServerBridge {
             adapter.core.saveAll();
             adapter.dimensions.clear();
             adapter.motions.clear();
-            adapter.knownChannels.clear();
             adapter.factorCache.clear();
         }
-    }
-
-    // 重载服务端配置文件并清空方块倍率缓存
-    private void reloadRules() {
-        config.reload(configDir, this::logWarn);
-        factorCache.clear();
     }
 
     // 玩家登入时执行重复 ID 清理、记录维度并创建权威会话
     public void join(ServerPlayer player) {
         UUID uuid = player.getUUID();
 
+        armorIds.forget(uuid);
         if (!isRealPlayer(uuid)) return;
-        deduplicateArmorIds();
         dimensions.put(uuid, getDimensionKey(uuid));
         motions.remove(uuid);
         core.onPlayerJoin(uuid);
     }
 
-    // 玩家登出时清理辅助状态并通知核心同步落盘离场
+    // 玩家登出时清理辅助状态并通知核心提交离场快照
     public void leave(ServerPlayer player) {
         UUID uuid = player.getUUID();
 
+        armorIds.forget(uuid);
         dimensions.remove(uuid);
         motions.remove(uuid);
-        knownChannels.remove(uuid);
         core.onPlayerLeave(uuid);
     }
 
-    // 接收客户端上行负载，兼容经由代理连接且握手后才确认可用通道的客户端
+    // 仅将当前连接的上行负载交由核心解码并验证握手
     public void onPayload(ServerPlayer player, byte[] data) {
-        boolean wasKnown;
         UUID uuid = player.getUUID();
 
-        if (!isRealPlayer(uuid)) return;
-        wasKnown = knownChannels.contains(uuid);
-        if (!wasKnown && data != null && data.length >= DirtyShoeNetwork.Const.MIN_FRAME_BYTES
-                && Byte.toUnsignedInt(data[0]) == DirtyShoeProtocol.Opcode.CLIENT_HELLO) {
-            knownChannels.add(uuid);
-        }
-        core.onPayload(uuid, data);
-        if (!wasKnown && !core.isAuthenticated(uuid)) {
-            knownChannels.remove(uuid);
-        }
+        if (player(uuid) == player) core.onPayload(uuid, data);
     }
 
     // 玩家死亡重生后重置运动学状态并通知核心恢复会话
     public void respawn(ServerPlayer player) {
         UUID uuid = player.getUUID();
 
+        armorIds.forget(uuid);
         if (!isRealPlayer(uuid)) return;
-        deduplicateArmorIds();
         motions.remove(uuid);
         core.onPlayerRespawn(uuid);
     }
 
-    // 每服务端 tick 执行已有护甲 ID 去重、维度变更检测与核心权威步进
-    public void tick() {
+    // 在核心步进前处理玩家加入与维度变动
+    @Override
+    void tickPlayers() {
         String dimension;
         String old;
 
-        inTick = true;
-        try {
-            deduplicateArmorIds();
-            for (UUID uuid : getOnlinePlayers()) {
-                dimension = getDimensionKey(uuid);
-                old = dimensions.put(uuid, dimension);
-                if (old != null && !old.equals(dimension)) {
-                    motions.remove(uuid);
-                    core.onDimensionChanged(uuid);
-                }
+        for (UUID uuid : getOnlinePlayers()) {
+            dimension = getDimensionKey(uuid);
+            old = dimensions.put(uuid, dimension);
+            if (old != null && !old.equals(dimension)) {
+                motions.remove(uuid);
+                core.onDimensionChanged(uuid);
             }
-            core.tick();
-        } finally {
-            inTick = false;
         }
     }
 
@@ -366,7 +300,7 @@ public final class DirtyShoeServer implements DirtyShoeServerCore.ServerBridge {
     }
 
     // 判断物品堆是否严格匹配目标脚部或腿部槽位
-    private static boolean eligibleForSlot(ItemStack stack, EquipmentSlot slot) {
+    static boolean eligibleForSlot(ItemStack stack, EquipmentSlot slot) {
         return stack != null
             && !stack.isEmpty()
             && stack.getItem() instanceof ArmorItem armor
@@ -380,76 +314,19 @@ public final class DirtyShoeServer implements DirtyShoeServerCore.ServerBridge {
         return tag == null ? "" : tag.getString(Const.ARMOR_ID_KEY);
     }
 
+    // 将核心分配的护甲标识写入物品根标签
+    static void writeArmorId(ItemStack stack, String id) {
+        stack.getOrCreateTag().putString(Const.ARMOR_ID_KEY, id);
+    }
+
     // 从物品移除护甲唯一 ID，若 NBT 变空则彻底置空还原为纯净物品
-    private static boolean removeArmorId(ItemStack stack) {
+    static boolean removeArmorId(ItemStack stack) {
         CompoundTag tag = stack.getTag();
 
         if (tag == null || !tag.contains(Const.ARMOR_ID_KEY)) return false;
         tag.remove(Const.ARMOR_ID_KEY);
         if (tag.isEmpty()) stack.setTag(null);
         return true;
-    }
-
-    // 仅扫描已存在的非空 dirtyshoe_id 执行冲突去重，绝不给干净护甲预写 NBT
-    private void deduplicateArmorIds() {
-        boolean changed;
-        boolean[] playerChanged = null;
-        String id;
-        String fresh;
-        ServerPlayer player;
-        ItemStack stack;
-        List<ServerPlayer> players = server.getPlayerList().getPlayers();
-
-        if (players.isEmpty()) return;
-        seenIds.clear();
-        visitedStacks.clear();
-        // 穿戴槽位原件优先保留已有 ID，发生撞号时重发新 ID 给后续穿戴件
-        for (int pIdx = 0; pIdx < players.size(); pIdx++) {
-            player = players.get(pIdx);
-            if (!isRealPlayer(player.getUUID())) continue;
-            for (EquipmentSlot slot : Const.EQUIPPED_SLOTS) {
-                stack = player.getItemBySlot(slot);
-                if (!eligibleForSlot(stack, slot)) continue;
-                id = armorId(stack);
-                if (id.isEmpty() || !visitedStacks.add(stack) || seenIds.add(id)) continue;
-                fresh = UUID.randomUUID().toString();
-                seenIds.add(fresh);
-                stack.getOrCreateTag().putString(Const.ARMOR_ID_KEY, fresh);
-                if (playerChanged == null) playerChanged = new boolean[players.size()];
-                playerChanged[pIdx] = true;
-            }
-        }
-        // 背包与鼠标光标中的重复复制品直接剥离 ID 标签
-        for (int pIdx = 0; pIdx < players.size(); pIdx++) {
-            player = players.get(pIdx);
-            if (!isRealPlayer(player.getUUID())) continue;
-            changed = playerChanged != null && playerChanged[pIdx];
-            for (int i = 0; i < player.getInventory().getContainerSize(); i++) {
-                changed |= stripDuplicateId(player.getInventory().getItem(i));
-            }
-            changed |= stripDuplicateId(player.containerMenu.getCarried());
-            if (changed) {
-                player.getInventory().setChanged();
-                player.containerMenu.broadcastChanges();
-            }
-        }
-        seenIds.clear();
-        visitedStacks.clear();
-    }
-
-    // 剥离背包或鼠标光标中与其他物品冲突的重复护甲 ID
-    private boolean stripDuplicateId(ItemStack stack) {
-        String id;
-
-        if (!eligible(stack)) return false;
-        id = armorId(stack);
-        if (id.isEmpty() || !visitedStacks.add(stack) || seenIds.add(id)) return false;
-        return removeArmorId(stack);
-    }
-
-    // 按 UUID 获取在线服务端玩家实例
-    private ServerPlayer player(UUID uuid) {
-        return server.getPlayerList().getPlayer(uuid);
     }
 
     // 判断目标是否为活跃真人玩家连接（过滤假人与无效连接）
@@ -466,32 +343,25 @@ public final class DirtyShoeServer implements DirtyShoeServerCore.ServerBridge {
             && !p.getClass().getSimpleName().toLowerCase(Locale.ROOT).contains("fake");
     }
 
-    // 判断当前是否为多人联机环境
+    // 选择当前原版模型对应的潜行腿部支点
     @Override
-    public boolean isMultiplayer() {
-        return server.isDedicatedServer() || server.isPublished();
+    public boolean legacyCrouchPivot() {
+        return true;
     }
 
-    // 判断玩家是否为单人房主或具备管理员权限等级
+    // 判断传入实体是否为单人房主或具备管理员权限
     @Override
-    public boolean hasOpPermission(UUID uuid) {
-        ServerPlayer p = player(uuid);
-
-        return p != null && (server.isSingleplayerOwner(p.getGameProfile()) || p.hasPermissions(2));
+    boolean isAdmin(ServerPlayer p) {
+        return server.isSingleplayerOwner(p.getGameProfile()) || p.hasPermissions(2);
     }
 
-    // 按管理员、外部权限桥接、Forge 权限 API 与默认策略裁决权限
+    // 按外部权限桥接、Forge 权限 API 与默认策略裁决权限
     @Override
-    public boolean hasPermission(UUID uuid, DirtyPermission perm) {
+    boolean checkPermission(ServerPlayer p, DirtyPermission perm) {
         Boolean ext;
-        ServerPlayer p;
         PermissionNode<Boolean> node;
 
-        if (perm == null) return false;
-        if (hasOpPermission(uuid)) return true;
-        p = player(uuid);
-        if (p == null) return false;
-        ext = PermissionBridge.queryExternal(uuid, p, perm);
+        ext = PermissionBridge.queryExternal(p.getUUID(), p, perm);
         if (ext != null) return ext;
         node = PERMISSION_NODES.get(perm);
         // 混合端或特殊生命周期可能无活跃权限处理器，调用前判空
@@ -501,13 +371,15 @@ public final class DirtyShoeServer implements DirtyShoeServerCore.ServerBridge {
         return perm.defaultAllowInMultiplayer;
     }
 
-    // 检查是否可通过 Forge 通道或已收过握手包的代理连接向目标发送数据
+    // 异版握手仅由核心回送版本通告，代理缺失协商记录时仍须排除传输版本冲突
     @Override
     public boolean canSend(UUID uuid) {
         ServerPlayer p = player(uuid);
 
         if (!isRealPlayer(uuid)) return false;
-        return DirtyShoeNetwork.available(p.connection.connection) || knownChannels.contains(uuid);
+        return core.hasValidClientHello(uuid) || core.isProtocolMismatch(uuid)
+            ? DirtyShoeNetwork.compatible(p.connection.connection)
+            : DirtyShoeNetwork.available(p.connection.connection);
     }
 
     // 以指定原因断开目标玩家连接
@@ -546,23 +418,6 @@ public final class DirtyShoeServer implements DirtyShoeServerCore.ServerBridge {
         return lang == null || lang.isBlank() ? ServerI18n.Const.FALLBACK_LOCALE : lang;
     }
 
-    // 返回服务端当前生效的配置实例
-    @Override
-    public DirtyShoeConfig getConfig() {
-        return config;
-    }
-
-    // 收集当前全部在线真人玩家 UUID
-    @Override
-    public Collection<UUID> getOnlinePlayers() {
-        List<UUID> result = new ArrayList<>();
-
-        for (ServerPlayer p : server.getPlayerList().getPlayers()) {
-            if (isRealPlayer(p.getUUID())) result.add(p.getUUID());
-        }
-        return result;
-    }
-
     // 获取玩家当前所在维度注册名
     @Override
     public String getDimensionKey(UUID uuid) {
@@ -579,65 +434,6 @@ public final class DirtyShoeServer implements DirtyShoeServerCore.ServerBridge {
         return p == null ? null : new double[]{p.getX(), p.getY(), p.getZ()};
     }
 
-    // 读取玩家穿戴靴子与护腿的现有脏污 ID（干净无标签返回 null）
-    @Override
-    public String[] getEquippedArmorIds(UUID uuid) {
-        String id;
-        String[] result = new String[2];
-        ServerPlayer p = player(uuid);
-        ItemStack stack;
-
-        if (p == null) return result;
-        for (int i = 0; i < Const.EQUIPPED_SLOTS.length; i++) {
-            stack = p.getItemBySlot(Const.EQUIPPED_SLOTS[i]);
-            id = eligibleForSlot(stack, Const.EQUIPPED_SLOTS[i]) ? armorId(stack) : "";
-            result[i] = id.isEmpty() ? null : id;
-        }
-        return result;
-    }
-
-    // 当穿戴护甲首次沾灰时懒分配并写入唯一 ID 标签，同步更新背包
-    @Override
-    public String assignArmorId(UUID uuid, int slot) {
-        String existing;
-        String fresh;
-        EquipmentSlot eqSlot;
-        ServerPlayer p = player(uuid);
-        ItemStack stack;
-
-        if (p == null || (slot != DirtyShoeServerCore.Slot.BOOTS && slot != DirtyShoeServerCore.Slot.LEGGINGS)) {
-            return null;
-        }
-        eqSlot = slot == DirtyShoeServerCore.Slot.BOOTS ? EquipmentSlot.FEET : EquipmentSlot.LEGS;
-        stack = p.getItemBySlot(eqSlot);
-        if (!eligibleForSlot(stack, eqSlot)) return null;
-        existing = armorId(stack);
-        if (!existing.isEmpty()) return existing;
-        fresh = UUID.randomUUID().toString();
-        stack.getOrCreateTag().putString(Const.ARMOR_ID_KEY, fresh);
-        p.getInventory().setChanged();
-        p.containerMenu.broadcastChanges();
-        return fresh;
-    }
-
-    // 当穿戴护甲洗净时清除唯一 ID 标签并同步更新背包
-    @Override
-    public void clearArmorId(UUID uuid, int slot) {
-        EquipmentSlot eqSlot;
-        ServerPlayer p = player(uuid);
-        ItemStack stack;
-
-        if (p == null || (slot != DirtyShoeServerCore.Slot.BOOTS && slot != DirtyShoeServerCore.Slot.LEGGINGS)) {
-            return;
-        }
-        eqSlot = slot == DirtyShoeServerCore.Slot.BOOTS ? EquipmentSlot.FEET : EquipmentSlot.LEGS;
-        stack = p.getItemBySlot(eqSlot);
-        if (stack != null && !stack.isEmpty() && removeArmorId(stack)) {
-            p.getInventory().setChanged();
-            p.containerMenu.broadcastChanges();
-        }
-    }
-
     // 采样指定玩家本 tick 的完整环境、地表倍率、运动状态与介质查询回调
     @Override
     public DirtyShoeServerCore.PlayerTickInput samplePlayer(UUID uuid) {
@@ -651,27 +447,29 @@ public final class DirtyShoeServer implements DirtyShoeServerCore.ServerBridge {
         double horizontal;
         double groundFactor;
         double rain;
-        double dimensionFactor;
         boolean onGround;
         boolean jumping;
         boolean canMove;
+        boolean inWater;
         boolean checkFluid;
         boolean checkSnow;
         boolean hasBoots;
         boolean hasLeggings;
         ServerPlayer p = player(uuid);
+        DimensionClimate dimension;
         ServerLevel level;
         MotionState motion;
-        BlockState groundState;
         AABB box;
         LegKinematics.BlockLookup lookup;
 
         if (p == null || !isRealPlayer(uuid)) return null;
         level = p.serverLevel();
+        dimension = config.dimensionClimate(level.dimension().location().toString());
         x = p.getX();
         y = p.getY();
         z = p.getZ();
         onGround = p.onGround();
+        inWater = p.isInWater();
         motion = motions.computeIfAbsent(uuid, ignored -> new MotionState());
         if (inTick) {
             if (motion.initialized) {
@@ -686,7 +484,7 @@ public final class DirtyShoeServer implements DirtyShoeServerCore.ServerBridge {
                     horizontal = Math.hypot(dx, dz);
                     // 仅在地面离地且存在明显上升位移的非攀爬/飞行/骑乘帧判定起跳
                     jumping = motion.wasOnGround && !onGround && y > motion.prevY + Const.JUMP_MIN_DELTA_Y
-                        && !p.isInWater() && !p.isInLava() && !p.onClimbable()
+                        && !inWater && !p.isInLava() && !p.onClimbable()
                         && !p.getAbilities().flying && !p.isPassenger();
                 }
                 // 按水平位移平滑推算步行摆腿速度与相位
@@ -705,19 +503,13 @@ public final class DirtyShoeServer implements DirtyShoeServerCore.ServerBridge {
         } else {
             jumping = motion.lastJumping;
         }
-        // 优先采样脚底所在格中的地毯或薄雪等非液体方块，否则回退 getOnPos
-        groundState = level.getBlockState(p.blockPosition());
-        if (groundState.isAir() || !groundState.getFluidState().isEmpty()) {
-            groundState = level.getBlockState(p.getOnPos());
-        }
-        groundFactor = groundFactor(groundState);
+        groundFactor = factorCache.factor(resolveGroundState(level, p));
         box = p.getBoundingBox();
         samplePos.set(Mth.floor(x), Mth.floor(box.maxY), Mth.floor(z));
         rain = level.isRainingAt(samplePos) ? (level.isThundering() ? Const.RAIN_THUNDER : Const.RAIN_NORMAL) : 0.0;
-        dimensionFactor = PlayerSimulation.dimensionFactor(level.dimension().location().toString());
         canMove = !p.isPassenger() && !p.getAbilities().flying && !p.isFallFlying()
             && !p.isSpectator() && !p.isSleeping();
-        checkFluid = p.isInWater() || p.isInLava() || hasWaterCauldronNearby(level, box);
+        checkFluid = inWater || p.isInLava() || hasWaterCauldronNearby(level, box);
         checkSnow = !p.isSpectator() && (p.isInPowderSnow || hasSnowNearby(level, box));
         hasBoots = eligibleForSlot(p.getItemBySlot(EquipmentSlot.FEET), EquipmentSlot.FEET);
         hasLeggings = eligibleForSlot(p.getItemBySlot(EquipmentSlot.LEGS), EquipmentSlot.LEGS);
@@ -730,38 +522,9 @@ public final class DirtyShoeServer implements DirtyShoeServerCore.ServerBridge {
             p.isModelPartShown(PlayerModelPart.LEFT_PANTS_LEG),
             p.isModelPartShown(PlayerModelPart.RIGHT_PANTS_LEG),
             p.getSwimAmount(1.0f), 1.0f,
-            groundFactor, rain, dimensionFactor,
-            checkFluid, checkSnow, hasBoots, hasLeggings, lookup
+            groundFactor, rain, dimension.wet, dimension.dry, config.rain,
+            checkFluid, checkSnow, hasBoots, hasLeggings, lookup, inWater, p.isVisuallySwimming()
         );
-    }
-
-    // 查询服务端缓存的地表沾灰倍率
-    private double groundFactor(BlockState state) {
-        double cached;
-        double computed;
-        Block block = state.getBlock();
-
-        cached = factorCache.getDouble(block);
-        if (!Double.isNaN(cached)) return cached;
-        computed = computeGroundFactor(state, block);
-        factorCache.put(block, computed);
-        return computed;
-    }
-
-    // 按显式配置、方块标签与内置方块名称规则计算地表倍率
-    private double computeGroundFactor(BlockState state, Block block) {
-        String id = BuiltInRegistries.BLOCK.getKey(block).toString();
-        Double explicit = config.blocks.get(id);
-
-        if (explicit != null && Double.isFinite(explicit)) return SurfaceRules.clampFactor(explicit);
-        if (state.is(Const.TAG_TRANSPARENT) || state.is(Const.TAG_FORGE_GLASS) || state.is(Const.TAG_FORGE_GLASS_PANES)
-                || state.is(Const.TAG_C_GLASS_BLOCKS) || state.is(Const.TAG_C_GLASS_PANES)) {
-            return SurfaceRules.Const.FACTOR_GLASS_ICE;
-        }
-        if (state.is(Const.TAG_SMOOTH)) return SurfaceRules.Const.FACTOR_SMOOTH;
-        if (state.is(Const.TAG_VERY_DIRTY)) return SurfaceRules.Const.FACTOR_MUD;
-        if (state.is(Const.TAG_ROUGH)) return SurfaceRules.Const.FACTOR_ROUGH;
-        return SurfaceRules.factorByBlockName(id);
     }
 
     // 拦截极端坐标与超大包围盒，防止粗扫循环溢出
@@ -873,17 +636,5 @@ public final class DirtyShoeServer implements DirtyShoeServerCore.ServerBridge {
         return biome.is(Const.TAG_FORGE_SWAMPS) || biome.is(Const.TAG_C_SWAMPS) || biome.is(Const.TAG_DIRTY_WATER)
             || (!config.dirtyWaterBiomes.isEmpty()
                 && biome.unwrapKey().map(k -> config.dirtyWaterBiomes.contains(k.location().toString())).orElse(false));
-    }
-
-    // 输出服务端普通日志
-    @Override
-    public void logInfo(String message) {
-        LOG.info(message);
-    }
-
-    // 输出服务端警告与异常日志
-    @Override
-    public void logWarn(String message, Throwable error) {
-        LOG.warn(message, error);
     }
 }

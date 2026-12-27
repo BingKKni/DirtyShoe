@@ -4,12 +4,17 @@ package io.github.bingkkni.dirtyshoe.core.physics;
 public final class LegKinematics {
     // 原版人形双腿骨骼尺寸、旋转偏移与采样容差常量
     public static final class Const {
+        public static final int CACHE_CAPACITY = 16; // 单次采样循环复用的方块槽位数
         public static final double PLAYER_RENDER_SCALE = 0.9375; // 原版玩家模型基础缩放比例
         public static final double MODEL_ORIGIN_Y = 1.501; // 原版模型原点相对脚底的纵向偏移
         public static final double LEG_PIVOT_X = 1.9 / 16.0; // 左右腿枢轴相对中线的横向偏移
         public static final double LEG_PIVOT_Y = 12.0 / 16.0; // 站立状态腿部枢轴纵向偏移
-        public static final double CROUCH_PIVOT_Y = 12.2 / 16.0; // 潜行状态腿部枢轴纵向偏移
+        public static final double CROUCH_PIVOT_Y = 12.2 / 16.0; // 1.20.1 与 1.21.1 潜行时的腿部枢轴高度
         public static final double CROUCH_PIVOT_Z = 4.0 / 16.0; // 潜行状态腿部枢轴前后偏移
+        public static final double CROUCH_RENDER_Y = -2.0 / 16.0; // 潜行时整个实体相对脚底的渲染偏移
+        private static final double LEG_TILT = 0.005; // 原版双腿绕纵轴和前后轴的对称微倾角
+        private static final double COS_TILT = Math.cos(LEG_TILT); // 腿部微倾角余弦
+        private static final double SIN_TILT = Math.sin(LEG_TILT); // 右腿微倾角正弦
         public static final double LEG_LENGTH = 12.0 / 16.0; // 腿部逻辑长度（方块单位）
         public static final double PIXEL_UNIT = 1.0 / 16.0; // 逻辑像素换算为方块单位的系数
         public static final double SWIM_OFFSET_Y = -1.0; // 俯卧姿态相对旋转轴的纵向修正
@@ -27,7 +32,6 @@ public final class LegKinematics {
         public static final double CAULDRON_BASE_HEIGHT = 6.0 / 16.0; // 炼药锅空底到液面基准高度
         public static final double CAULDRON_LEVEL_STEP = 3.0 / 16.0; // 炼药锅每档水位增量高度
         public static final double DEGREE_TO_RAD = Math.PI / 180.0; // 角度转弧度系数
-        public static final int CACHE_CAPACITY = 16; // 单次采样循环复用的方块槽位数
 
         private Const() {}
     }
@@ -55,7 +59,8 @@ public final class LegKinematics {
         boolean swimming,
         boolean inWater,
         float swimAmount,
-        float scale
+        float scale,
+        boolean visuallySwimming
     ) {
         // 构造普通站立、行走或潜行姿态快照
         public Pose(
@@ -69,21 +74,21 @@ public final class LegKinematics {
             boolean swimming,
             float scale
         ) {
-            this(x, y, z, bodyRot, 0.0f, walkPos, walkSpeed, crouching, swimming, swimming, swimming ? 1.0f : 0.0f, scale);
+            this(x, y, z, bodyRot, 0.0f, walkPos, walkSpeed, crouching, swimming, swimming, swimming ? 1.0f : 0.0f, scale, swimming);
         }
     }
 
     // 单个方块格子的介质查询结果槽位
     public static final class Cell {
-        long key;
         public int fluid;
+        public int waterColor = MediumContact.Const.DEFAULT_WATER_COLOR;
+        long key;
         public double fluidBottom;
         public double fluidTop;
         public double fluidInset;
-        public int waterColor = MediumContact.Const.DEFAULT_WATER_COLOR;
+        public double snowTop;
         public boolean snow;
         public boolean powderSnow;
-        public double snowTop;
 
         // 重置槽位为空气无接触状态
         public void reset() {
@@ -105,6 +110,145 @@ public final class LegKinematics {
         void lookup(int bx, int by, int bz, Cell out);
     }
 
+    // 在同一线程顺序复用投影缓冲和方块槽位，每次返回独立的非空接触结果
+    public static final class Sampler {
+        private int size;
+        private int cursor;
+        private final boolean legacyCrouchPivot;
+        private final Cell[] cache = new Cell[Const.CACHE_CAPACITY];
+        private double[] coords;
+
+        // 默认使用 1.21.11 与 26.x 的潜行枢轴
+        public Sampler() {
+            this(false);
+        }
+
+        // 仅 1.20.1 与 1.21.1 的潜行动画会额外下移腿部枢轴
+        public Sampler(boolean legacyCrouchPivot) {
+            this.legacyCrouchPivot = legacyCrouchPivot;
+        }
+
+        // 按当前姿态投影双腿并采样周围介质
+        public MediumContact sample(Pose pose, boolean moving, boolean checkSnow, boolean checkFluid, BlockLookup lookup) {
+            if ((!checkSnow && !checkFluid) || lookup == null) return MediumContact.Const.EMPTY;
+            if (coords == null) coords = new double[LegPixel.Const.COUNT * 3];
+            project(pose, coords, legacyCrouchPivot);
+            return sampleProjected(pose.y(), coords, splashHeight(moving, pose.scale()), checkSnow, checkFluid, lookup);
+        }
+
+        // 逐像素判定介质接触，只有命中时才分配结果掩码
+        private MediumContact sampleProjected(
+            double playerY,
+            double[] worldCoords,
+            double splash,
+            boolean checkSnow,
+            boolean checkFluid,
+            BlockLookup lookup
+        ) {
+            int colors = 0;
+            int base;
+            int bx;
+            int by;
+            int bz;
+            int probeY;
+            long red = 0L;
+            long green = 0L;
+            long blue = 0L;
+            double x;
+            double y;
+            double z;
+            double sy;
+            double edge;
+            MediumContact result = null;
+            Cell cell;
+
+            // 槽位对象可以复用，世界和方块状态只能在本次采样中命中
+            size = cursor = 0;
+            for (int i = 0; i < LegPixel.Const.COUNT; i++) {
+                // 取像素世界坐标，雪层采样点不低于脚底以免摆腿穿入地面
+                base = i * 3;
+                x = worldCoords[base];
+                y = worldCoords[base + 1];
+                z = worldCoords[base + 2];
+                sy = checkSnow ? Math.max(y, playerY + Const.SNOW_FLOOR_EPSILON) : y;
+                bx = floor(x);
+                by = floor(sy);
+                bz = floor(z);
+                cell = lookupCell(bx, by, bz, lookup);
+                if (checkSnow && (cell.powderSnow || (cell.snow && sy <= cell.snowTop))) {
+                    if (result == null) result = new MediumContact();
+                    if (cell.powderSnow) {
+                        result.powderSnow[i] = true;
+                        result.hasPowderSnow = true;
+                    } else {
+                        result.snow[i] = true;
+                        result.hasSnow = true;
+                    }
+                }
+                if (!checkFluid) continue;
+                // 液体按真实像素高度判定，只有跨格时才需要另查方块
+                probeY = floor(y);
+                if (probeY != by) cell = lookupCell(bx, probeY, bz, lookup);
+                if (!insideFluid(cell, x, y, z, bx, bz, cell.fluidTop)) {
+                    // 向下探测飞溅带所在方块
+                    by = floor(y - splash);
+                    if (by != probeY) cell = lookupCell(bx, by, bz, lookup);
+                    // 按像素编号生成稳定的高度扰动，让飞溅带边缘自然起伏
+                    edge = splash * (0.6 + 0.4 * ((i * 37 % 101) / 100.0));
+                    if (y < by || !insideFluid(cell, x, y, z, bx, bz, cell.fluidTop + edge)) continue;
+                }
+                if ((cell.fluid & Medium.LAVA) != 0) {
+                    if (result == null) result = new MediumContact();
+                    result.lava[i] = true;
+                    result.hasLava = true;
+                } else if ((cell.fluid & Medium.WATER) != 0) {
+                    if (result == null) result = new MediumContact();
+                    result.water[i] = true;
+                    result.hasWater = true;
+                    if ((cell.fluid & Medium.DIRTY_WATER) != 0) {
+                        result.dirty[i] = true;
+                        result.hasDirty = true;
+                        // 按浸入浑水的像素累加平均群系水色
+                        red += (cell.waterColor >> 16) & 255;
+                        green += (cell.waterColor >> 8) & 255;
+                        blue += cell.waterColor & 255;
+                        colors++;
+                    } else if (cell.fluidInset > 0.0) {
+                        result.cauldron[i] = true;
+                    }
+                }
+            }
+            if (result == null) return MediumContact.Const.EMPTY;
+            if (colors > 0) {
+                // 合成接触区域的平均浑水色调
+                result.waterColor = ((int) (red / colors) << 16) | ((int) (green / colors) << 8) | (int) (blue / colors);
+            }
+            return result;
+        }
+
+        // 只检索本次采样已填充的槽位，满容量后循环替换最早查询的方块
+        private Cell lookupCell(int bx, int by, int bz, BlockLookup lookup) {
+            long key = packKey(bx, by, bz);
+            Cell cell;
+
+            for (int i = 0; i < size; i++) {
+                if (cache[i].key == key) return cache[i];
+            }
+            cell = cache[cursor];
+            if (cell == null) {
+                cell = new Cell();
+                cache[cursor] = cell;
+            }
+            cell.reset();
+            cell.key = key;
+            lookup.lookup(bx, by, bz, cell);
+            // 更新循环写入位置和有效槽位数量
+            cursor = (cursor + 1) % cache.length;
+            if (size < cache.length) size++;
+            return cell;
+        }
+    }
+
     private LegKinematics() {}
 
     // 根据炼药锅整数水位计算世界坐标下的液面顶部高度
@@ -124,117 +268,117 @@ public final class LegKinematics {
 
     // 将双腿全部逻辑像素按原版人形骨骼姿态投影到世界坐标数组
     public static void project(Pose pose, double[] outCoords) {
+        project(pose, outCoords, false);
+    }
+
+    // 按版本选择潜行腿轴，并将每条腿共用的骨骼变换移到像素循环外
+    private static void project(Pose pose, double[] outCoords, boolean legacyCrouchPivot) {
         int base;
+        int start;
         double safeScale;
         double totalScale;
+        double renderY;
         double bodyRad;
         double cosBody;
         double sinBody;
         double swimWeight;
+        double swimY;
+        double swimZ;
         double targetPitch;
         double pitchRad;
         double cosPitch;
         double sinPitch;
+        double pivotX;
         double pivotY;
         double pivotZ;
         double speed;
-        double rightRot;
-        double leftRot;
         double legRot;
         double cosLeg;
         double sinLeg;
-        double pivotX;
+        double sinTilt;
         double lx;
         double ly;
         double lz;
+        double rx;
+        double ry;
+        double rz;
         double mx;
         double my;
         double mz;
         double sx;
         double sy;
         double sz;
-        double px;
-        double py;
         double pz;
-        double wx;
-        double wy;
-        double wz;
+        boolean prone;
+        boolean right;
         LegPixel pixel;
 
         safeScale = Double.isFinite(pose.scale()) && pose.scale() > 0.0 ? pose.scale() : 1.0;
-        // 合并实体缩放与原版玩家模型基础缩放系数
+        // 潜行整体下移只受实体缩放影响，不跟随模型缩放或俯仰旋转
+        renderY = pose.y() + (pose.crouching() ? Const.CROUCH_RENDER_Y * safeScale : 0.0);
         totalScale = safeScale * Const.PLAYER_RENDER_SCALE;
         // 原版身体水平朝向先按偏航补角绕纵轴旋转
         bodyRad = (180.0 - pose.bodyRot()) * Const.DEGREE_TO_RAD;
         cosBody = Math.cos(bodyRad);
         sinBody = Math.sin(bodyRad);
-        swimWeight = pose.swimming()
-            ? 1.0
-            : Math.max(0.0, Math.min(1.0, Double.isFinite(pose.swimAmount()) ? pose.swimAmount() : 0.0));
-        // 游泳或爬行时插值俯卧旋转倾角
-        targetPitch = pose.inWater() ? Const.SWIM_PITCH_DEGREES - pose.xRot() : Const.SWIM_PITCH_DEGREES;
+        // 游泳和爬行共用姿态插值，只有真正入水才跟随视角俯仰
+        swimWeight = Float.isFinite(pose.swimAmount()) ? Math.max(0.0, Math.min(1.0, pose.swimAmount())) : 0.0;
+        targetPitch = pose.inWater() && Float.isFinite(pose.xRot()) ? Const.SWIM_PITCH_DEGREES - pose.xRot() : Const.SWIM_PITCH_DEGREES;
+        // 按游泳权重插值俯仰角并转为弧度
         pitchRad = targetPitch * swimWeight * Const.DEGREE_TO_RAD;
         cosPitch = Math.cos(pitchRad);
         sinPitch = Math.sin(pitchRad);
-        pivotY = pose.crouching() ? Const.CROUCH_PIVOT_Y : Const.LEG_PIVOT_Y;
+        // 原版只在俯卧渲染时施加完整平移，退出时仍可有旋转插值
+        prone = swimWeight > 0.0 && pose.visuallySwimming();
+        swimY = prone ? Const.SWIM_OFFSET_Y * safeScale : 0.0;
+        swimZ = prone ? Const.SWIM_OFFSET_Z * safeScale : 0.0;
+        pivotY = pose.crouching() && legacyCrouchPivot ? Const.CROUCH_PIVOT_Y : Const.LEG_PIVOT_Y;
         pivotZ = pose.crouching() ? Const.CROUCH_PIVOT_Z : 0.0;
-        speed = Double.isFinite(pose.walkSpeed()) ? Math.max(0.0, Math.min(1.0, pose.walkSpeed())) : 0.0;
-        // 计算左右腿步行摆动角并在俯卧状态下平滑过渡至踢水角
-        rightRot = Math.cos(pose.walkPos() * Const.WALK_FREQUENCY) * Const.WALK_AMPLITUDE * speed;
-        leftRot = Math.cos(pose.walkPos() * Const.WALK_FREQUENCY + Math.PI) * Const.WALK_AMPLITUDE * speed;
+        speed = Float.isFinite(pose.walkSpeed()) ? Math.max(0.0, Math.min(1.0, pose.walkSpeed())) : 0.0;
+        // 左右腿摆动相位相反，插值到踢水角后可共用余弦和相反的正弦
+        legRot = Math.cos(pose.walkPos() * Const.WALK_FREQUENCY) * Const.WALK_AMPLITUDE * speed;
         if (swimWeight > 0.0) {
-            rightRot += (Math.cos(pose.walkPos() * Const.SWIM_KICK_FREQUENCY) * Const.SWIM_KICK_AMPLITUDE - rightRot) * swimWeight;
-            leftRot += (Math.cos(pose.walkPos() * Const.SWIM_KICK_FREQUENCY + Math.PI) * Const.SWIM_KICK_AMPLITUDE - leftRot) * swimWeight;
+            // 用游泳权重将行走摆角平滑过渡到踢水摆角
+            legRot += (Math.cos(pose.walkPos() * Const.SWIM_KICK_FREQUENCY) * Const.SWIM_KICK_AMPLITUDE - legRot) * swimWeight;
         }
-        for (int i = 0; i < LegPixel.Const.COUNT; i++) {
-            pixel = LegPixel.ALL.get(i);
-            pivotX = pixel.leg() == LegPixel.Const.LEG_RIGHT ? -Const.LEG_PIVOT_X : Const.LEG_PIVOT_X;
-            legRot = pixel.leg() == LegPixel.Const.LEG_RIGHT ? rightRot : leftRot;
-            cosLeg = Math.cos(legRot);
-            sinLeg = Math.sin(legRot);
-            // 将逻辑像素坐标换算到腿部枢轴局部空间（方块单位）
-            lx = pixel.x() * Const.PIXEL_UNIT;
-            ly = (12.0 - pixel.height()) * Const.PIXEL_UNIT;
-            lz = pixel.z() * Const.PIXEL_UNIT;
-            // 绕腿部枢轴 X 轴执行前后摆动旋转并平移回模型空间
-            mx = pivotX + lx;
-            my = pivotY + ly * cosLeg - lz * sinLeg;
-            mz = pivotZ + ly * sinLeg + lz * cosLeg;
-            // 复现原版模型原点偏移、俯仰翻转与体型缩放
-            sx = -mx * totalScale;
-            sy = -(my - Const.MODEL_ORIGIN_Y) * totalScale;
-            sz = mz * totalScale;
-            // 俯卧状态下施加模型平移与绕横轴旋转
-            if (swimWeight > 0.0) {
-                sy += Const.SWIM_OFFSET_Y * swimWeight * safeScale;
-                sz += Const.SWIM_OFFSET_Z * swimWeight * safeScale;
-                py = sy * cosPitch - sz * sinPitch;
+        cosLeg = Math.cos(legRot);
+        for (int leg = LegPixel.Const.LEG_RIGHT; leg <= LegPixel.Const.LEG_LEFT; leg++) {
+            right = leg == LegPixel.Const.LEG_RIGHT;
+            pivotX = right ? -Const.LEG_PIVOT_X : Const.LEG_PIVOT_X;
+            sinLeg = Math.sin(right ? legRot : -legRot);
+            sinTilt = right ? Const.SIN_TILT : -Const.SIN_TILT;
+            // 按单腿连续布局遍历像素，避免逐点判断所属腿部
+            start = leg * LegPixel.Const.PER_LEG;
+            for (int i = start; i < start + LegPixel.Const.PER_LEG; i++) {
+                pixel = LegPixel.ALL.get(i);
+                // 将逻辑像素坐标换算到腿部枢轴局部空间
+                lx = pixel.x() * Const.PIXEL_UNIT;
+                ly = Const.LEG_LENGTH - pixel.height() * Const.PIXEL_UNIT;
+                lz = pixel.z() * Const.PIXEL_UNIT;
+                // 原版模型先绕 X 轴摆腿，再绕 Y 和 Z 轴微倾并平移至枢轴
+                ry = ly * cosLeg - lz * sinLeg;
+                rz = ly * sinLeg + lz * cosLeg;
+                rx = lx * Const.COS_TILT + rz * sinTilt;
+                mx = pivotX + rx * Const.COS_TILT - ry * sinTilt;
+                my = pivotY + rx * sinTilt + ry * Const.COS_TILT;
+                mz = pivotZ + rz * Const.COS_TILT - lx * sinTilt;
+                // 翻转并缩放模型，在俯仰旋转前施加俯卧平移
+                sx = -mx * totalScale;
+                sy = (Const.MODEL_ORIGIN_Y - my) * totalScale + swimY;
+                sz = mz * totalScale + swimZ;
                 pz = sy * sinPitch + sz * cosPitch;
-                px = sx;
-            } else {
-                px = sx;
-                py = sy;
-                pz = sz;
+                // 按身体偏航旋转到世界坐标方向并叠加玩家渲染位置
+                base = i * 3;
+                outCoords[base] = pose.x() + (sx * cosBody + pz * sinBody);
+                outCoords[base + 1] = renderY + (sy * cosPitch - sz * sinPitch);
+                outCoords[base + 2] = pose.z() + (-sx * sinBody + pz * cosBody);
             }
-            // 按身体偏航角绕纵轴旋转到世界坐标方向并叠加玩家位置
-            wx = px * cosBody + pz * sinBody;
-            wy = py;
-            wz = -px * sinBody + pz * cosBody;
-            base = i * 3;
-            outCoords[base] = pose.x() + wx;
-            outCoords[base + 1] = pose.y() + wy;
-            outCoords[base + 2] = pose.z() + wz;
         }
     }
 
     // 投影双腿像素并直接执行流体、炼药锅与积雪接触采样
     public static MediumContact sample(Pose pose, boolean moving, boolean checkSnow, boolean checkFluid, BlockLookup lookup) {
-        double[] coords;
-
-        if ((!checkSnow && !checkFluid) || lookup == null) return MediumContact.Const.EMPTY;
-        coords = new double[LegPixel.Const.COUNT * 3];
-        project(pose, coords);
-        return sampleProjected(pose.y(), coords, splashHeight(moving, pose.scale()), checkSnow, checkFluid, lookup);
+        return new Sampler().sample(pose, moving, checkSnow, checkFluid, lookup);
     }
 
     // 根据已投影到世界坐标的双腿像素执行带槽位缓存的介质接触判定
@@ -246,98 +390,8 @@ public final class LegKinematics {
         boolean checkFluid,
         BlockLookup lookup
     ) {
-        int size = 0;
-        int cursor = 0;
-        int colors = 0;
-        int base;
-        int bx;
-        int by;
-        int bz;
-        long red = 0L;
-        long green = 0L;
-        long blue = 0L;
-        double x;
-        double y;
-        double z;
-        double sy;
-        double edge;
-        boolean hit;
-        MediumContact result;
-        Cell[] cache;
-        Cell cell;
-
         if ((!checkSnow && !checkFluid) || lookup == null) return MediumContact.Const.EMPTY;
-        result = new MediumContact();
-        cache = new Cell[Const.CACHE_CAPACITY];
-        for (int i = 0; i < LegPixel.Const.COUNT; i++) {
-            base = i * 3;
-            x = worldCoords[base];
-            y = worldCoords[base + 1];
-            z = worldCoords[base + 2];
-            bx = floor(x);
-            bz = floor(z);
-            if (checkSnow) {
-                // 雪层采样点不低于脚底，避免摆腿穿入地面
-                sy = Math.max(y, playerY + Const.SNOW_FLOOR_EPSILON);
-                by = floor(sy);
-                cell = lookupDirect(cache, bx, by, bz);
-                if (cell == null) {
-                    cell = putCache(cache, cursor, bx, by, bz, lookup);
-                    cursor = (cursor + 1) % Const.CACHE_CAPACITY;
-                    size = Math.min(size + 1, Const.CACHE_CAPACITY);
-                }
-                if (cell.powderSnow) {
-                    result.powderSnow[i] = true;
-                    result.hasPowderSnow = true;
-                } else if (cell.snow && sy <= cell.snowTop) {
-                    result.snow[i] = true;
-                    result.hasSnow = true;
-                }
-            }
-            if (!checkFluid) continue;
-            by = floor(y);
-            cell = lookupDirect(cache, bx, by, bz);
-            if (cell == null) {
-                cell = putCache(cache, cursor, bx, by, bz, lookup);
-                cursor = (cursor + 1) % Const.CACHE_CAPACITY;
-                size = Math.min(size + 1, Const.CACHE_CAPACITY);
-            }
-            hit = insideFluid(cell, x, y, z, bx, bz, cell.fluidTop);
-            if (!hit) {
-                // 向下探测飞溅带，按像素编号扰动水线以形成自然过渡
-                by = floor(y - splash);
-                cell = lookupDirect(cache, bx, by, bz);
-                if (cell == null) {
-                    cell = putCache(cache, cursor, bx, by, bz, lookup);
-                    cursor = (cursor + 1) % Const.CACHE_CAPACITY;
-                    size = Math.min(size + 1, Const.CACHE_CAPACITY);
-                }
-                edge = splash * (0.6 + 0.4 * ((i * 37 % 101) / 100.0));
-                hit = insideFluid(cell, x, y, z, bx, bz, cell.fluidTop + edge) && y >= by;
-            }
-            if (!hit) continue;
-            if ((cell.fluid & Medium.LAVA) != 0) {
-                result.lava[i] = true;
-                result.hasLava = true;
-            } else if ((cell.fluid & Medium.WATER) != 0) {
-                result.water[i] = true;
-                result.hasWater = true;
-                if ((cell.fluid & Medium.DIRTY_WATER) != 0) {
-                    result.dirty[i] = true;
-                    result.hasDirty = true;
-                    // 按浸入浑水的像素累加平均群系水色
-                    red += (cell.waterColor >> 16) & 255;
-                    green += (cell.waterColor >> 8) & 255;
-                    blue += cell.waterColor & 255;
-                    colors++;
-                }
-            }
-        }
-        if (colors > 0) {
-            // 合成接触区域的平均浑水色调
-            result.waterColor = ((int) (red / colors) << 16) | ((int) (green / colors) << 8) | (int) (blue / colors);
-        }
-        return result.isEmpty() ? MediumContact.Const.EMPTY : result;
+        return new Sampler().sampleProjected(playerY, worldCoords, splash, checkSnow, checkFluid, lookup);
     }
 
     // 判断世界坐标是否落入指定方块的液体或炼药锅内腔高度范围
@@ -354,30 +408,6 @@ public final class LegKinematics {
                 && fz >= cell.fluidInset && fz <= 1.0 - cell.fluidInset;
         }
         return true;
-    }
-
-    // 在固定容量循环缓存中查找指定坐标槽位
-    private static Cell lookupDirect(Cell[] cache, int bx, int by, int bz) {
-        long key = packKey(bx, by, bz);
-
-        for (Cell cell : cache) {
-            if (cell != null && cell.key == key) return cell;
-        }
-        return null;
-    }
-
-    // 将新查询结果写入循环缓存槽位并记录打包坐标键
-    private static Cell putCache(Cell[] cache, int cursor, int bx, int by, int bz, BlockLookup lookup) {
-        Cell cell = cache[cursor];
-
-        if (cell == null) {
-            cell = new Cell();
-            cache[cursor] = cell;
-        }
-        cell.reset();
-        cell.key = packKey(bx, by, bz);
-        lookup.lookup(bx, by, bz, cell);
-        return cell;
     }
 
     // 将三维整数方块坐标压缩为长整型缓存键

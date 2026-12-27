@@ -1,20 +1,21 @@
 package io.github.bingkkni.dirtyshoe.network;
 
-import java.util.function.Consumer;
+import java.util.function.BiConsumer;
+import net.minecraft.network.Connection;
 
-// 客户端收包解耦分发器：仅由物理客户端注册实际回调，确保公共网络注册代码在专用服务端安全加载
+// 由物理客户端注入收包回调，公共网络层只保留原始连接与协议字节
 public final class ClientPacketDispatch {
-    private static Consumer<byte[]> receiver = data -> {};
+    private static BiConsumer<Connection, byte[]> receiver = (connection, data) -> {};
 
     private ClientPacketDispatch() {}
 
-    // 由客户端初始化阶段注入真正的协议包处理回调
-    public static void register(Consumer<byte[]> callback) {
+    // 由客户端初始化阶段注册下行处理器
+    public static void register(BiConsumer<Connection, byte[]> callback) {
         receiver = callback;
     }
 
-    // 将网络层收到的 S2C 字节负载转发给已注册的客户端处理器
-    public static void receive(byte[] data) {
-        receiver.accept(data);
+    // 转交收包时的连接，避免延迟任务误用新会话
+    public static void receive(Connection connection, byte[] data) {
+        receiver.accept(connection, data);
     }
 }

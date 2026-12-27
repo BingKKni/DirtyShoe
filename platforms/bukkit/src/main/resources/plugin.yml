@@ -1,0 +1,32 @@
+name: DirtyShoe
+version: '${version}'
+main: io.github.bingkkni.dirtyshoe.bukkit.DirtyShoePlugin
+api-version: '1.20'
+libraries:
+${libraries}
+commands:
+  dirtyshoe:
+    description: Manage dirt, armor and climate effects
+    usage: /dirtyshoe [help|current|set|reload|status]
+permissions:
+  dirtyshoe.*:
+    default: op
+    children:
+      dirtyshoe.help: true
+      dirtyshoe.current: true
+      dirtyshoe.armorcheck: true
+      dirtyshoe.set: true
+      dirtyshoe.effect: true
+      dirtyshoe.reload: true
+  dirtyshoe.help:
+    default: true
+  dirtyshoe.current:
+    default: true
+  dirtyshoe.armorcheck:
+    default: op
+  dirtyshoe.set:
+    default: op
+  dirtyshoe.effect:
+    default: op
+  dirtyshoe.reload:
+    default: op

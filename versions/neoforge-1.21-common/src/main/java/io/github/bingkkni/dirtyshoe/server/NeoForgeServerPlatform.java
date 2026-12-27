@@ -13,6 +13,7 @@ import net.neoforged.bus.api.EventPriority;
 import net.neoforged.bus.api.IEventBus;
 import net.neoforged.fml.loading.FMLPaths;
 import net.neoforged.neoforge.common.util.FakePlayer;
+import net.neoforged.neoforge.event.OnDatapackSyncEvent;
 import net.neoforged.neoforge.event.RegisterCommandsEvent;
 import net.neoforged.neoforge.event.entity.living.LivingDeathEvent;
 import net.neoforged.neoforge.event.entity.player.PlayerEvent;
@@ -29,7 +30,7 @@ import net.neoforged.neoforge.server.permission.nodes.PermissionTypes;
 // NeoForge 1.21 服务端平台桥接与事件总线注册器
 public final class NeoForgeServerPlatform implements ServerPlatform {
     public static final NeoForgeServerPlatform INSTANCE = new NeoForgeServerPlatform(); // 单例平台适配器
-    private static final Map<DirtyPermission, PermissionNode<Boolean>> PERMISSION_NODES = createPermissionNodes();
+    private static final Map<DirtyPermission, PermissionNode<Boolean>> PERMISSION_NODES = createPermissionNodes(); // 权限节点查表
 
     private NeoForgeServerPlatform() {}
 
@@ -58,6 +59,10 @@ public final class NeoForgeServerPlatform implements ServerPlatform {
             DirtyShoeServerCommands.register(event.getDispatcher(), event.getCommandSelection()));
         bus.addListener(ServerStartingEvent.class, event -> DirtyShoeServer.start(event.getServer(), INSTANCE));
         bus.addListener(ServerStoppingEvent.class, event -> DirtyShoeServer.stop(event.getServer()));
+        bus.addListener(OnDatapackSyncEvent.class, event -> {
+            // 单个玩家入服同步不代表服务端重载
+            if (event.getPlayer() == null) DirtyShoeServer.reloadRules(event.getPlayerList().getServer());
+        });
         bus.addListener(LevelEvent.Save.class, event -> {
             if (event.getLevel() instanceof ServerLevel level && level.dimension().equals(Level.OVERWORLD)) {
                 DirtyShoeServer adapter = DirtyShoeServer.get(level.getServer());

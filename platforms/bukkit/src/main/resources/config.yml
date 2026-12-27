@@ -1,0 +1,66 @@
+# 通用设置
+dirtRateMultiplier: 1.0
+armorCheck: true
+showHudEffects: true
+requireClientMod: false
+# follow_client 跟随玩家语言，server_only 固定使用 serverLocale
+messageMode: follow_client
+serverLocale: en_us
+
+# 单方块优先于标签，标签优先于材质和名称规则
+blockDefaults:
+  defaultFactor: 1.0
+  glassIce: 0.02
+  iceBrick: 0.15
+  glazed: 0.2
+  snow: 0.3
+  carpet: 0.4
+  smooth: 0.5
+  cut: 0.7
+  rough: 1.2
+  gravel: 1.3
+  sand: 1.4
+  soil: 1.5
+  mud: 1.6
+blockTags: {}
+#  '#minecraft:wool': 0.5
+blocks: {}
+#  'minecraft:mud': 1.6
+# 可使用世界注册名或世界文件夹名
+dimensions:
+  'minecraft:the_nether': {wet: 0.0, dry: 0.65}
+  'minecraft:the_end': {wet: 0.0, dry: 0.6}
+rain:
+  rainWetGain: 0.03
+  thunderWetGain: 0.04
+  rainWetCap: 1.0
+  thunderWetCap: 1.25
+  rainWetDecay: 0.015
+  rainDirtMultiplier: 1.0
+  thunderDirtMultiplier: 1.0
+dirtyWaterBiomes: ['minecraft:swamp', 'minecraft:mangrove_swamp']
+
+# 存储和通知设置在重启后生效。关闭同步时仅使用本地世界存档
+storage:
+  type: file
+  sync-enabled: true
+  # 每个子服使用不同标识，留空按进程生成
+  server-id: ''
+  # sqlite 和 h2 留空使用插件目录，远程库填写对应 JDBC 地址或 MongoDB URI
+  # mysql 示例 jdbc:mysql://localhost:3306/dirtyshoe
+  # mariadb 示例 jdbc:mariadb://localhost:3306/dirtyshoe
+  # postgresql 示例 jdbc:postgresql://localhost:5432/dirtyshoe
+  # mongodb 示例 mongodb://localhost:27017/dirtyshoe
+  url: ''
+  username: ''
+  password: ''
+  maximumPoolSize: 4
+  minimumIdle: 1
+  lease-ms: 30000
+  wait-ms: 1500
+  # 设为零禁用过期清理
+  armor-retention-days: 90
+redis:
+  enabled: false
+  uri: 'redis://localhost:6379'
+  channel: dirtyshoe-unlock

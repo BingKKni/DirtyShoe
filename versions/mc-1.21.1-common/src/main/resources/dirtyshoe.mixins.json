@@ -11,6 +11,8 @@
     "InventoryEffectsMixin",
     "JumpMixin",
     "PositionMixin",
+    "CommandSendMixin",
+    "UnsignedCommandMixin",
     "MobEffectTextureManagerMixin",
     "HttpTextureMixin",
     "TextureReloadMixin"

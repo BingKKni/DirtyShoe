@@ -9,14 +9,15 @@ public final class SoilLayer {
     public static final class Const {
         public static final int DEFAULT_ORIGINAL_ARGB = 0xffb6a58d; // 默认占位底色 ARGB
         public static final int DEFAULT_TINT_RGB = 0x171719; // 默认普通灰尘 RGB 色调
-        public static final float DIRTY_THRESHOLD = 0.00001f; // 判定像素带污渍的最低浓度阈值
-        public static final float MAX_DEPTH = 0.95f; // 单像素最大脏污浓度上限
-        public static final float LOOSE_RATIO = 0.3f; // 浮尘占新增灰尘浓度的比例
-        public static final float SHAKE_DECAY = 0.005f; // 单次干燥跳跃抖落浮尘的比例
-        public static final double WASH_EPSILON = 1e-7; // 清洗归零的浮点容差
         public static final int MIN_ALPHA = 16; // 判定贴图原像素非透明的最小 Alpha 通道值
         public static final int MAX_HITS_ACCUM = 127; // 单像素运行期累计命中次数上限
         public static final int MAX_HITS_BYTE = 255; // 单像素序列化字节可表示的命中次数上限
+        public static final float DIRTY_THRESHOLD = 0.00001f; // 判定像素带污渍的最低浓度阈值
+        public static final float MAX_DEPTH = 0.95f; // 自然沉积的单像素浓度上限
+        public static final float FIRST_HIT_DEPTH = 0.30f; // 干净像素首次沾灰的浓度增量
+        public static final float LOOSE_RATIO = 0.3f; // 浮尘占新增灰尘浓度的比例
+        public static final float SHAKE_DECAY = 0.005f; // 单次干燥跳跃抖落浮尘的比例
+        public static final double WASH_EPSILON = 1e-7; // 清洗归零的浮点容差
         public static final double BRIGHT_MULTIPLIER = 1.08; // 浅色材质灰尘显色倍率
         public static final double DARK_MULTIPLIER = 0.86; // 深色材质灰尘显色倍率
         public static final double NORMAL_MULTIPLIER = 1.0; // 中性色及自然肤色灰尘显色倍率
@@ -34,7 +35,7 @@ public final class SoilLayer {
     public boolean sampled;
     SoilState outerOwner;
 
-    // 自然物理只处理贴图存在且未被玩家隐藏的像素
+    // 物理、指令与统计只处理贴图存在且未被玩家隐藏的像素
     boolean visible(int i) {
         return outerOwner == null ? exists(i) : outerOwner.outerVisible(i);
     }
@@ -159,7 +160,7 @@ public final class SoilLayer {
         int dirty = 0;
 
         for (int i = 0; i < depth.length; i++) {
-            if (exists(i) && mask.test(i)) {
+            if (visible(i) && mask.test(i)) {
                 total++;
                 if (dirty(i)) dirty++;
             }
@@ -175,7 +176,7 @@ public final class SoilLayer {
 
         if (dirtyCount == 0) return 0.0;
         for (int i = 0; i < depth.length; i++) {
-            if (exists(i) && dirty(i)) {
+            if (visible(i) && dirty(i)) {
                 // 仅累计有效且可见的污渍
                 sum += depth[i];
                 n++;
@@ -190,7 +191,7 @@ public final class SoilLayer {
         int n = 0;
 
         for (int i = 0; i < depth.length; i++) {
-            if (exists(i) && mask.test(i)) n++;
+            if (visible(i) && mask.test(i)) n++;
         }
         return n;
     }
@@ -201,7 +202,7 @@ public final class SoilLayer {
         float increment;
 
         // 首次沾染增幅最大，随后逐步放缓至微增档位
-        increment = hit == 0 ? 0.30f : hit < 3 ? 0.20f : 0.05f;
+        increment = hit == 0 ? Const.FIRST_HIT_DEPTH : hit < 3 ? 0.20f : 0.05f;
         add(i, increment, color, floating);
         hits[i] = (byte) Math.min(Const.MAX_HITS_ACCUM, hit + 1);
     }
@@ -288,22 +289,29 @@ public final class SoilLayer {
         }
     }
 
-    // 将所有已脏像素统一调整到目标浓度（由指令调用）
+    // 统一设置可见污渍深度，用于整层清除或完全染深
     public void setDepth(float value) {
         value = clamp(value);
         for (int i = 0; i < depth.length; i++) {
-            if (!dirty(i)) continue;
-            // 用否定大于判断可同时拦截 NaN 与低于脏污阈值的数值
-            if (!(value > Const.DIRTY_THRESHOLD)) {
-                clear(i);
-                continue;
-            }
-            depth[i] = value;
-            // 浮尘量不得超过新浓度对应的松散上限
-            loose[i] = Math.min(loose[i], value * Const.LOOSE_RATIO);
-            hits[i] = hitsForDepth(value);
+            if (visible(i) && dirty(i)) setPixelDepth(i, value);
         }
-        version++;
+    }
+
+    // 按指令增添普通浮尘或调整原污渍深度，不改变其色调和固着比例
+    void setPixelDepth(int i, float value) {
+        if (depth[i] == value) return;
+        if (!(value > Const.DIRTY_THRESHOLD)) {
+            clear(i);
+        } else if (!dirty(i)) {
+            // 新增位置采用普通行走首击的浮尘比例和命中档位
+            restorePixel(i, value, value * Const.LOOSE_RATIO, Const.DEFAULT_TINT_RGB, 1);
+        } else {
+            // 浮尘随总浓度同比缩放，完全固着的沉积物仍不受跳跃影响
+            loose[i] = loose[i] / depth[i] * value;
+            depth[i] = value;
+            hits[i] = hitsForDepth(value);
+            version++;
+        }
     }
 
     // 根据浓度区间反推对应的命中档位

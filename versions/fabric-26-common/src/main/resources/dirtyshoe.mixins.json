@@ -11,6 +11,8 @@
     "InventoryEffectsMixin",
     "JumpMixin",
     "PositionMixin",
+    "CommandSendMixin",
+    "UnattendedCommandMixin",
     "TextureSourceMixin",
     "TextureReloadMixin"
   ],

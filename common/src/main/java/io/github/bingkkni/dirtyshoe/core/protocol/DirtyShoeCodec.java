@@ -13,7 +13,9 @@ import java.io.DataOutputStream;
 import java.io.IOException;
 import java.io.OutputStream;
 import java.util.HashSet;
+import java.util.HexFormat;
 import java.util.LinkedHashMap;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.TreeMap;
@@ -28,6 +30,7 @@ public final class DirtyShoeCodec {
     public static final class Const {
         public static final int MAGIC = 0x44534831; // 存档文件魔数头
         public static final int FORMAT_VERSION = 1; // 二进制存档格式版本号
+        public static final int EXTENDED_CLIMATE_MARKER = 0x7f; // 与旧版护甲布尔位互斥的存档标记
         public static final int MAX_DECOMPRESSED_BYTES = 2 * 1024 * 1024; // 解压后最大允许字节数
         public static final int MAX_ENCODED_BYTES = MAX_DECOMPRESSED_BYTES + 65536; // 压缩后最大允许字节数
         public static final int MAX_ARMOR_ENTRIES = 4096; // 单文件允许存储的最大护甲条目数
@@ -100,7 +103,7 @@ public final class DirtyShoeCodec {
         }
 
         // 按线协议量化精度重建干净的脏污层，与网络编解码保持一致且脱离调用方引用
-        private static SoilLayer sanitizeLayer(SoilLayer src) {
+        public static SoilLayer sanitizeLayer(SoilLayer src) {
             SoilLayer out = new SoilLayer();
 
             if (src.isEmpty()) return out;
@@ -175,6 +178,25 @@ public final class DirtyShoeCodec {
 
     private DirtyShoeCodec() {}
 
+    // 仅接受标准格式的护甲标识，统一跨端查表键
+    public static String normalizeArmorId(String id) {
+        if (id == null || id.length() != 36) return null;
+        for (int i = 0; i < id.length(); i++) {
+            if (i == 8 || i == 13 || i == 18 || i == 23) {
+                if (id.charAt(i) != '-') return null;
+            } else if (!HexFormat.isHexDigit(id.charAt(i))) return null;
+        }
+        return id.toLowerCase(Locale.ROOT);
+    }
+
+    // 线协议布尔位只接受明确的开关值，不能把任意非零字节当作真
+    public static boolean readFlag(DataInput in) throws IOException {
+        int flag = in.readUnsignedByte();
+
+        if (flag > 1) throw new IOException("Invalid boolean flag");
+        return flag != 0;
+    }
+
     // 创建一份独立拷贝的脏污层
     public static SoilLayer copyLayer(SoilLayer src) {
         SoilLayer result = new SoilLayer();
@@ -189,6 +211,7 @@ public final class DirtyShoeCodec {
         Deflater deflater;
 
         if (raw.length > Const.MAX_DECOMPRESSED_BYTES) throw new IOException("Data exceeds limit");
+        // 预估压缩输出容量并限制初始分配
         bytes = new ByteArrayOutputStream(Math.min(raw.length + 16, 4096));
         deflater = DEFLATER.get();
         deflater.reset();
@@ -206,26 +229,32 @@ public final class DirtyShoeCodec {
     // 解压完整 Zlib 字节数组
     public static byte[] decompress(byte[] compressed) throws IOException {
         if (compressed == null) throw new IOException("Null compressed data");
-        return decompress(compressed, 0, compressed.length);
+        return decompress(compressed, 0, compressed.length, Const.MAX_DECOMPRESSED_BYTES);
     }
 
     // 带解压字节上限保护的 Zlib 区间解压，防御压缩炸弹攻击
-    static byte[] decompress(byte[] compressed, int offset, int length) throws IOException {
+    public static byte[] decompress(byte[] compressed, int offset, int length, int maxDecompressedBytes) throws IOException {
         int read;
         byte[] buffer = new byte[4096];
         ByteArrayOutputStream bytes;
         ByteArrayInputStream input;
         Inflater inflater;
 
+        // 通过减法检查输入切片以免下标溢出
+        if (compressed == null || offset < 0 || length < 0 || offset > compressed.length - length
+                || maxDecompressedBytes < 0 || maxDecompressedBytes > Const.MAX_DECOMPRESSED_BYTES) {
+            throw new IOException("Invalid decompression bounds");
+        }
         if (length > Const.MAX_ENCODED_BYTES) throw new IOException("Compressed data exceeds limit");
         // 按压缩长度预估初始缓冲容量，不按外部输入无限预分配
-        bytes = new ByteArrayOutputStream(Math.min(Math.max(64, length * 2), 8192));
+        bytes = new ByteArrayOutputStream(Math.min(Math.max(64, length * 2), Math.min(8192, maxDecompressedBytes)));
         inflater = INFLATER.get();
         inflater.reset();
         input = new ByteArrayInputStream(compressed, offset, length);
         try (var in = new InflaterInputStream(input, inflater)) {
             while ((read = in.read(buffer)) != -1) {
-                if (bytes.size() > Const.MAX_DECOMPRESSED_BYTES - read) {
+                // 追加前检查剩余解压额度
+                if (bytes.size() > maxDecompressedBytes - read) {
                     throw new IOException("Inflated data exceeds limit");
                 }
                 bytes.write(buffer, 0, read);
@@ -259,11 +288,13 @@ public final class DirtyShoeCodec {
 
     // 将浮点比例量化为指定量程的整型值
     static int quantize(float value, int scale) {
+        // 将单位区间量化为有界整数
         return Float.isNaN(value) ? 0 : Math.max(0, Math.min(scale, Math.round(value * scale)));
     }
 
     // 写入 RGB 三字节颜色通道
     private static void writeRgb(DataOutput out, int color) throws IOException {
+        // 按红绿蓝顺序从高位依次写出颜色分量
         out.writeByte(color >> 16);
         out.writeByte(color >> 8);
         out.writeByte(color);
@@ -271,6 +302,7 @@ public final class DirtyShoeCodec {
 
     // 读取 RGB 三字节颜色并拼装为整型颜色值
     private static int readRgb(DataInput in) throws IOException {
+        // 按大端顺序合并无符号颜色分量
         return (in.readUnsignedByte() << 16) | (in.readUnsignedByte() << 8) | in.readUnsignedByte();
     }
 
@@ -336,6 +368,7 @@ public final class DirtyShoeCodec {
             seen[index] = true;
             // 按对应模式的量程反量化回浮点浓度与松散度
             depth = visual ? in.readUnsignedByte() / 255f : in.readUnsignedShort() / 65535f;
+            // 视觉快照省略浮灰，完整快照恢复浮灰比例
             loose = visual ? 0.0f : in.readUnsignedShort() / 65535f;
             color = readRgb(in);
             if (visual) layer.applyVisualPixel(index, depth, color);
@@ -346,6 +379,11 @@ public final class DirtyShoeCodec {
 
     // 序列化完整气候快照的全部字段
     public static void writeClimate(DataOutput out, Climate.Snapshot s) throws IOException {
+        writeClimate(out, s, false);
+    }
+
+    // 仅持久化布局在扩展字段前插入标记
+    private static void writeClimate(DataOutput out, Climate.Snapshot s, boolean persistent) throws IOException {
         if (s == null || !s.valid()) throw new IOException("Invalid climate");
         out.writeDouble(s.waterAge());
         out.writeDouble(s.rainBonus());
@@ -365,19 +403,68 @@ public final class DirtyShoeCodec {
         out.writeDouble(s.wetManualRemaining());
         out.writeInt(s.dryManualLevel());
         out.writeDouble(s.dryManualRemaining());
+        if (persistent) out.writeByte(Const.EXTENDED_CLIMATE_MARKER);
+        out.writeBoolean(s.dimensionWet());
+        out.writeBoolean(s.dimensionDry());
+        out.writeBoolean(s.wetManualHideParticles());
+        out.writeBoolean(s.dryManualHideParticles());
+        out.writeDouble(s.rainDecay());
     }
 
     // 反序列化气候快照并校验物理范围及手动时长
     public static Climate.Snapshot readClimate(DataInput in) throws IOException {
-        Climate.Snapshot snapshot = new Climate.Snapshot(
-            readFinite(in), readFinite(in), readFinite(in), readFinite(in), readFinite(in), readFinite(in),
-            in.readBoolean(), in.readBoolean(), in.readBoolean(), in.readBoolean(),
-            readFinite(in), readFinite(in), readFinite(in), readFinite(in),
-            in.readInt(), readFinite(in), in.readInt(), readFinite(in)
-        );
+        return readClimateFields(in, false).climate();
+    }
 
+    // 旧版存档的护甲开关同时承担布局判别职责
+    private record ClimateFields(Climate.Snapshot climate, boolean armorCheck) {}
+
+    // 网络固定读取完整气候，存档按首个扩展字节唯一确定布局
+    private static ClimateFields readClimateFields(DataInput in, boolean persistent) throws IOException {
+        int wetLevel;
+        int dryLevel;
+        int next;
+        double waterAge = readFinite(in);
+        double rainBonus = readFinite(in);
+        double snowBonus = readFinite(in);
+        double lavaProtection = readFinite(in);
+        double interval = readFinite(in);
+        double activity = readFinite(in);
+        double automaticWet;
+        double automaticDry;
+        double wet;
+        double dry;
+        double wetRemaining;
+        double dryRemaining;
+        boolean wasWater = readFlag(in);
+        boolean wasLava = readFlag(in);
+        boolean wasRain = readFlag(in);
+        boolean wasSnow = readFlag(in);
+        boolean legacy;
+        boolean dimensionWet;
+        boolean dimensionDry;
+        Climate.Snapshot snapshot;
+
+        automaticWet = readFinite(in);
+        automaticDry = readFinite(in);
+        wet = readFinite(in);
+        dry = readFinite(in);
+        wetLevel = in.readInt();
+        wetRemaining = readFinite(in);
+        dryLevel = in.readInt();
+        dryRemaining = readFinite(in);
+        next = persistent ? in.readUnsignedByte() : Const.EXTENDED_CLIMATE_MARKER;
+        legacy = next == 0 || next == 1;
+        if (!legacy && next != Const.EXTENDED_CLIMATE_MARKER) throw new IOException("Invalid climate marker");
+        dimensionWet = !legacy && readFlag(in);
+        // 仅旧版缺少维度标志，按超出岩浆防护的干燥分量推断
+        dimensionDry = legacy ? automaticDry > lavaProtection + Climate.Const.DIMENSION_EPSILON : readFlag(in);
+        snapshot = new Climate.Snapshot(waterAge, rainBonus, snowBonus, lavaProtection, interval, activity,
+            wasWater, wasLava, wasRain, wasSnow, automaticWet, automaticDry, wet, dry,
+            wetLevel, wetRemaining, dryLevel, dryRemaining, dimensionWet, dimensionDry,
+            !legacy && readFlag(in), !legacy && readFlag(in), legacy ? Climate.Const.RAIN_DECAY : readFinite(in));
         if (!snapshot.valid()) throw new IOException("Invalid climate");
-        return snapshot;
+        return new ClimateFields(snapshot, legacy ? next == 1 : persistent && readFlag(in));
     }
 
     // 读取单个双精度浮点数并拦截 NaN 与无穷大
@@ -393,7 +480,7 @@ public final class DirtyShoeCodec {
         p.validate();
         writeLayerFull(out, p.inner());
         writeLayerFull(out, p.outer());
-        writeClimate(out, p.climate());
+        writeClimate(out, p.climate(), true);
         out.writeBoolean(p.armorCheck());
         out.writeLong(p.contacts());
         out.writeDouble(p.dustBudget());
@@ -403,11 +490,11 @@ public final class DirtyShoeCodec {
 
     // 读取完整玩家持久化数据
     public static PlayerPersistenceData readPlayerData(DataInput in) throws IOException {
+        SoilLayer inner = readLayerFull(in);
+        SoilLayer outer = readLayerFull(in);
+        ClimateFields fields = readClimateFields(in, true);
         PlayerPersistenceData data = new PlayerPersistenceData(
-            readLayerFull(in),
-            readLayerFull(in),
-            readClimate(in),
-            in.readBoolean(),
+            inner, outer, fields.climate(), fields.armorCheck(),
             in.readLong(),
             readFinite(in),
             readFinite(in),
@@ -429,7 +516,7 @@ public final class DirtyShoeCodec {
 
     // 读取可选的已穿戴护甲快照
     public static EquippedArmorSnapshot readSnapshot(DataInput in) throws IOException {
-        return in.readBoolean() ? new EquippedArmorSnapshot(readString(in), readLayerFull(in)) : null;
+        return readFlag(in) ? new EquippedArmorSnapshot(readString(in), readLayerFull(in)) : null;
     }
 
     // 写入客户端无服务端模式下的本地复合数据
@@ -541,12 +628,12 @@ public final class DirtyShoeCodec {
 
     // 解码服务端单个玩家存档文件
     public static PlayerPersistenceData decodePlayerData(byte[] bytes) throws IOException {
-        PlayerPersistenceData result;
+        PlayerPersistenceData player;
 
         try (var in = open(bytes, FileKind.PLAYER)) {
-            result = readPlayerData(in);
+            player = readPlayerData(in);
             requireEnd(in);
-            return result;
+            return player;
         }
     }
 
@@ -557,12 +644,12 @@ public final class DirtyShoeCodec {
 
     // 解码客户端本地服务器缓存文件
     public static ClientServerPersistenceData decodeClientServerData(byte[] bytes) throws IOException {
-        ClientServerPersistenceData result;
+        ClientServerPersistenceData data;
 
         try (var in = open(bytes, FileKind.CLIENT_SERVER)) {
-            result = readClientServerData(in);
+            data = readClientServerData(in);
             requireEnd(in);
-            return result;
+            return data;
         }
     }
 

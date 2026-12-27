@@ -1,5 +1,6 @@
 package io.github.bingkkni.dirtyshoe.client.render;
 
+import com.google.common.collect.MapMaker;
 import com.google.gson.JsonParser;
 import com.mojang.blaze3d.platform.NativeImage;
 import com.mojang.blaze3d.vertex.PoseStack;
@@ -18,7 +19,6 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HashMap;
 import java.util.HashSet;
-import java.util.IdentityHashMap;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
@@ -26,7 +26,6 @@ import java.util.UUID;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.model.HumanoidModel;
 import net.minecraft.client.model.Model;
-import net.minecraft.client.model.geom.ModelPart;
 import net.minecraft.client.player.AbstractClientPlayer;
 import net.minecraft.client.renderer.SubmitNodeCollector;
 import net.minecraft.client.renderer.entity.state.AvatarRenderState;
@@ -91,7 +90,7 @@ public final class DirtyTextures implements AutoCloseable {
     private final Map<Identifier, NativeImage> images = new HashMap<>();
     private final Map<Identifier, EquipmentClientInfo> assets = new HashMap<>();
     private final Map<UUID, PlayerRenderEntry> players = new HashMap<>();
-    private final Map<ModelPart, PoseModel> poseModels = new IdentityHashMap<>();
+    private final Map<HumanoidModel<?>, PoseModel[]> poseModels = new MapMaker().weakKeys().makeMap();
     private final Map<Identifier, RenderType> armorTypes = new HashMap<>();
     private int evictionTick;
 
@@ -440,11 +439,11 @@ public final class DirtyTextures implements AutoCloseable {
         Generated g;
         NativeImage pixels;
         LegPixel pixel;
-        ModelPart part;
-        PoseModel overlay;
+        PoseModel[] legs;
+        PoseModel.PartSnapshot[] snapshots;
 
-        if (!(renderState instanceof AvatarRenderState state) || mc.level == null || engine == null
-                || !(model instanceof HumanoidModel humanoid)
+        if (!mc.isSameThread() || !(renderState instanceof AvatarRenderState state) || mc.level == null || engine == null
+                || !(model instanceof HumanoidModel<?> humanoid)
                 || !(mc.level.getEntity(state.id) instanceof AbstractClientPlayer player)
                 || !EquipmentTracker.eligible(stack)) {
             return;
@@ -468,7 +467,9 @@ public final class DirtyTextures implements AutoCloseable {
         if (!prepareEquipment(entry, stack, piece, eq.slot())) return;
         soil = piece.soil();
         if (!soil.hasVisibleSoil()) return;
-        for (int leg = 0; leg < 2; leg++) {
+        legs = poseModels.computeIfAbsent(humanoid, PoseModel::legs);
+        snapshots = PoseModel.capture(model, state, legs);
+        for (int leg = 0; leg < legs.length; leg++) {
             key = eq.slot().getName() + "/" + leg;
             g = entry.generated.get(key);
             if (g == null) g = make(entry, key, 64, 32);
@@ -488,10 +489,8 @@ public final class DirtyTextures implements AutoCloseable {
                 g.owner = piece.id();
                 g.layer = soil;
             }
-            part = leg == 0 ? humanoid.rightLeg : humanoid.leftLeg;
-            overlay = poseModels.computeIfAbsent(part, PoseModel::new);
             collector.order(Const.ARMOR_SUBMIT_ORDER).submitModel(
-                overlay, overlay.snapshot(), pose, armorTypes.computeIfAbsent(g.id, DustRenderTypes::armor),
+                legs[leg], snapshots[leg], pose, armorTypes.computeIfAbsent(g.id, DustRenderTypes::armor),
                 light, OverlayTexture.NO_OVERLAY, -1, null, 0, null
             );
         }
