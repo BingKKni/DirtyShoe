@@ -1,0 +1,21 @@
+{
+  "replace": false,
+  "values": [
+    {
+      "id": "#minecraft:wool",
+      "required": false
+    },
+    {
+      "id": "#c:concretes",
+      "required": false
+    },
+    {
+      "id": "#forge:storage_blocks",
+      "required": false
+    },
+    {
+      "id": "#c:storage_blocks",
+      "required": false
+    }
+  ]
+}

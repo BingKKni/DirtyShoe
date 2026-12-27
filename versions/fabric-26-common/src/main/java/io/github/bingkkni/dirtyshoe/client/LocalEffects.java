@@ -62,7 +62,7 @@ public final class LocalEffects {
         classicEffectStyle = null;
     }
 
-    // 在原版活跃效果集合末尾追加当前生效的潮湿与干燥虚拟效果（旁观模式下隐藏）
+    // 在原版活跃效果集合末尾追加当前生效的潮湿与干燥虚拟效果（旁观或关闭开关时隐藏）
     public static Collection<MobEffectInstance> collect(Collection<MobEffectInstance> original, boolean hud) {
         int wetLevel;
         int dryLevel;
@@ -71,7 +71,7 @@ public final class LocalEffects {
         Climate climate;
         List<MobEffectInstance> result;
 
-        if (mc.player == null || mc.player.isSpectator() || engine == null) return original;
+        if (mc.player == null || mc.player.isSpectator() || engine == null || !engine.rules.showHudEffects()) return original;
         climate = engine.climate;
         // 取自动环境等级与手动指令等级的较大值作为展示等级
         wetLevel = Math.max(Climate.level(climate.automaticWet), climate.wetCommand.level);

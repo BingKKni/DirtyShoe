@@ -134,7 +134,7 @@ public final class DirtyTextures implements AutoCloseable {
         if (rebuild && entry.prepareSkinUpload(state, false)) rebuildSkin(entry, state);
         for (EquipmentSlot slot : Const.ARMOR_SLOTS) {
             stack = mc.player.getItemBySlot(slot);
-            piece = tracker.equipped(stack);
+            piece = tracker.serverPiece(stack);
             if (slot == EquipmentSlot.FEET) state.boots = piece == null ? null : piece.soil();
             else state.leggings = piece == null ? null : piece.soil();
             if (piece != null) prepareEquipment(entry, mc.player, stack, piece.soil(), slot);
@@ -377,7 +377,7 @@ public final class DirtyTextures implements AutoCloseable {
         mc = Minecraft.getInstance();
         if (player == mc.player) {
             if (!engine.soil.armorCheck) return;
-            piece = engine.equipment.equipped(stack);
+            piece = engine.equipment.serverPiece(stack);
             if (piece == null) return;
             pieceId = piece.id();
             soil = piece.soil();

@@ -8,13 +8,9 @@ import com.mojang.brigadier.context.CommandContext;
 import com.mojang.brigadier.exceptions.CommandSyntaxException;
 import com.mojang.brigadier.exceptions.SimpleCommandExceptionType;
 import io.github.bingkkni.dirtyshoe.DirtyShoeClient;
-import io.github.bingkkni.dirtyshoe.core.physics.Climate;
-import io.github.bingkkni.dirtyshoe.core.physics.SoilLayer;
-import io.github.bingkkni.dirtyshoe.core.physics.SurfaceRules;
-import io.github.bingkkni.dirtyshoe.core.protocol.DirtyShoeProtocol;
 import io.github.bingkkni.dirtyshoe.core.session.CommandInput;
+import io.github.bingkkni.dirtyshoe.core.session.DirtyMessages;
 import java.util.OptionalDouble;
-import java.util.function.IntPredicate;
 import net.minecraft.ChatFormatting;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.resources.language.I18n;
@@ -22,35 +18,49 @@ import net.minecraft.network.chat.Component;
 import net.minecraft.network.chat.MutableComponent;
 import net.minecraft.network.chat.Style;
 
-// Fabric 26.x 客户端指令树构建与状态/帮助聊天栏输出器
+// Fabric 26.x 客户端单边模式指令树与无前缀聊天反馈输出器
 public final class DirtyCommands {
-    private static final IntPredicate ALL_PIXELS = i -> true; // 匹配全腿所有有效像素的复用谓词
+    // 单边本地命令动作编码定义
+    public static final class LocalAction {
+        public static final int HELP = 0; // 输出帮助菜单
+        public static final int CURRENT = 1; // 查询当前倍率与各层数据
+        public static final int ARMOR_CHECK = 2; // 切换护甲沾灰开关
+        public static final int SET_COVERAGE = 3; // 设置污渍覆盖比例
+        public static final int SET_CONCENTRATION = 4; // 设置污渍浓度
+        public static final int EFFECT_WET = 5; // 施加或清除手动潮湿效果
+        public static final int EFFECT_DRY = 6; // 施加或清除手动干燥效果
+
+        private LocalAction() {}
+    }
+
+    private static final DirtyMessages.Translator TRANSLATOR = DirtyCommands::tr; // 复用客户端语言翻译器
 
     private DirtyCommands() {}
 
-    // 构建完整的 /dirtyshoe Brigadier 指令树
+    // 构建仅在单边模式生效的 /dirtyshoe Brigadier 指令树
     public static <S> LiteralArgumentBuilder<S> buildCommandTree() {
         LiteralArgumentBuilder<S> root = LiteralArgumentBuilder.<S>literal("dirtyshoe")
-            .executes(ctx -> dispatchSimple(DirtyShoeProtocol.Action.HELP));
+            .requires(src -> DirtyShoeClient.shouldUseClientCommands())
+            .executes(ctx -> dispatchSimple(LocalAction.HELP));
         LiteralArgumentBuilder<S> setNode = LiteralArgumentBuilder.literal("set");
         LiteralArgumentBuilder<S> effectNode = LiteralArgumentBuilder.literal("effect");
 
-        root.then(LiteralArgumentBuilder.<S>literal("help").executes(ctx -> dispatchSimple(DirtyShoeProtocol.Action.HELP)));
-        root.then(LiteralArgumentBuilder.<S>literal("current").executes(ctx -> dispatchSimple(DirtyShoeProtocol.Action.CURRENT)));
+        root.then(LiteralArgumentBuilder.<S>literal("help").executes(ctx -> dispatchSimple(LocalAction.HELP)));
+        root.then(LiteralArgumentBuilder.<S>literal("current").executes(ctx -> dispatchSimple(LocalAction.CURRENT)));
         root.then(LiteralArgumentBuilder.<S>literal("armorcheck")
             .then(LiteralArgumentBuilder.<S>literal("disable").executes(ctx -> dispatchArmorCheck(false)))
             .then(LiteralArgumentBuilder.<S>literal("enable").executes(ctx -> dispatchArmorCheck(true))));
-        setNode.then(buildSetBranch("coverage", DirtyShoeProtocol.Action.SET_COVERAGE));
-        setNode.then(buildSetBranch("concentration", DirtyShoeProtocol.Action.SET_CONCENTRATION));
+        setNode.then(buildSetBranch("coverage", LocalAction.SET_COVERAGE));
+        setNode.then(buildSetBranch("concentration", LocalAction.SET_CONCENTRATION));
         root.then(setNode);
-        effectNode.then(buildEffectBranch("wet", DirtyShoeProtocol.Action.EFFECT_WET));
-        effectNode.then(buildEffectBranch("dry", DirtyShoeProtocol.Action.EFFECT_DRY));
+        effectNode.then(buildEffectBranch("wet", LocalAction.EFFECT_WET));
+        effectNode.then(buildEffectBranch("dry", LocalAction.EFFECT_DRY));
         root.then(effectNode);
         return root;
     }
 
     // 构建 set 子命令的百分比参数节点与自动补全
-    private static <S> LiteralArgumentBuilder<S> buildSetBranch(String literalName, byte actionType) {
+    private static <S> LiteralArgumentBuilder<S> buildSetBranch(String literalName, int actionType) {
         return LiteralArgumentBuilder.<S>literal(literalName).then(
             RequiredArgumentBuilder.<S, String>argument("value", StringArgumentType.greedyString())
                 .suggests((ctx, builder) -> {
@@ -63,10 +73,13 @@ public final class DirtyCommands {
         );
     }
 
-    // 构建 effect 子命令的等级与时长参数节点（支持等级为 0 时省略时长快捷清除）
-    private static <S> LiteralArgumentBuilder<S> buildEffectBranch(String literalName, byte actionType) {
+    // 构建 effect 子命令的等级与时长参数节点（等级为零时允许省略时长快捷清除）
+    private static <S> LiteralArgumentBuilder<S> buildEffectBranch(String literalName, int actionType) {
         return LiteralArgumentBuilder.<S>literal(literalName).then(
-            RequiredArgumentBuilder.<S, Integer>argument("level", IntegerArgumentType.integer(CommandInput.Const.MIN_LEVEL, CommandInput.Const.MAX_LEVEL))
+            RequiredArgumentBuilder.<S, Integer>argument(
+                "level",
+                IntegerArgumentType.integer(CommandInput.Const.MIN_LEVEL, CommandInput.Const.MAX_LEVEL)
+            )
                 .suggests((ctx, builder) -> {
                     for (int n : CommandInput.Const.LEVEL_SUGGESTIONS) {
                         if (String.valueOf(n).startsWith(builder.getRemaining())) builder.suggest(n);
@@ -85,6 +98,11 @@ public final class DirtyCommands {
         );
     }
 
+    // 返回绑定客户端语言的共享翻译回调
+    public static DirtyMessages.Translator translator() {
+        return TRANSLATOR;
+    }
+
     // 解析客户端当前语言的格式化翻译文本
     public static String tr(String key, Object... args) {
         return I18n.get(key, args);
@@ -94,111 +112,72 @@ public final class DirtyCommands {
     private static DirtyShoeEngine requireEngine() throws CommandSyntaxException {
         DirtyShoeEngine engine = DirtyShoeClient.engine();
 
-        if (engine == null) throw error(tr("dirtyshoe.command.not_in_world"));
+        if (engine == null) throw error(DirtyMessages.notInWorld(TRANSLATOR));
         return engine;
     }
 
     // 构造带本地化提示文本的指令语法异常
     private static CommandSyntaxException error(String message) {
-        return new SimpleCommandExceptionType(Component.literal(message)).create();
+        return new SimpleCommandExceptionType(legacy(message)).create();
     }
 
     // 派发无参指令（help / current）到会话层
-    private static int dispatchSimple(byte actionType) throws CommandSyntaxException {
+    private static int dispatchSimple(int actionType) throws CommandSyntaxException {
         requireEngine().session.command(actionType, 0.0, 0, false);
         return 1;
     }
 
     // 派发护甲沾灰开关指令到会话层
     private static int dispatchArmorCheck(boolean enabled) throws CommandSyntaxException {
-        requireEngine().session.command(DirtyShoeProtocol.Action.ARMOR_CHECK, 0.0, 0, enabled);
+        requireEngine().session.command(LocalAction.ARMOR_CHECK, 0.0, 0, enabled);
         return 1;
     }
 
     // 校验百分比输入并派发面积或浓度设置指令
-    private static int executeSet(CommandContext<?> ctx, byte actionType) throws CommandSyntaxException {
+    private static int executeSet(CommandContext<?> ctx, int actionType) throws CommandSyntaxException {
         DirtyShoeEngine engine = requireEngine();
         OptionalDouble parsed = CommandInput.parsePercent(StringArgumentType.getString(ctx, "value"));
 
-        if (parsed.isEmpty()) throw error(tr("dirtyshoe.command.invalid_percent", "0%~100%"));
+        if (parsed.isEmpty()) throw error(DirtyMessages.invalidPercent(TRANSLATOR));
         engine.session.command(actionType, parsed.getAsDouble(), 0, false);
         return 1;
     }
 
     // 处理省略时长的 effect 指令，仅允许等级归零快捷清除
-    private static int executeEffectClear(CommandContext<?> ctx, byte actionType) throws CommandSyntaxException {
+    private static int executeEffectClear(CommandContext<?> ctx, int actionType) throws CommandSyntaxException {
         int level = IntegerArgumentType.getInteger(ctx, "level");
         DirtyShoeEngine engine = requireEngine();
 
-        if (level != 0) throw error(tr("dirtyshoe.command.invalid_duration"));
+        if (level != 0) throw error(DirtyMessages.invalidDuration(TRANSLATOR));
         engine.session.command(actionType, 0.0, 0, false);
         return 1;
     }
 
     // 校验等级与持续时长并派发手动潮湿或干燥效果指令
-    private static int executeEffect(CommandContext<?> ctx, byte actionType) throws CommandSyntaxException {
+    private static int executeEffect(CommandContext<?> ctx, int actionType) throws CommandSyntaxException {
         int level = IntegerArgumentType.getInteger(ctx, "level");
         DirtyShoeEngine engine = requireEngine();
         OptionalDouble duration = CommandInput.parseDuration(StringArgumentType.getString(ctx, "seconds"));
 
-        if (duration.isEmpty()) throw error(tr("dirtyshoe.command.invalid_duration"));
+        if (duration.isEmpty()) throw error(DirtyMessages.invalidDuration(TRANSLATOR));
         engine.session.command(actionType, duration.getAsDouble(), level, false);
         return 1;
     }
 
-    // 向聊天栏输出当前综合沾灰倍率、护甲开关、各图层面积/浓度及手动效果状态
+    // 向聊天栏输出无前缀的当前倍率、护甲开关、各图层数据与手动效果状态
     public static void printCurrent(DirtyShoeEngine engine) {
-        // 结合当前暴露腿部底色的平均显色系数算出最终有效沾灰倍率
-        tell(tr(
-            "dirtyshoe.status.multiplier",
-            SurfaceRules.pct(engine.currentMultiplier * engine.soil.meanColor(ALL_PIXELS)),
-            SurfaceRules.number(engine.ground),
-            SurfaceRules.pct(engine.climate.wet),
-            SurfaceRules.pct(engine.climate.dry)
-        ));
-        line(tr("dirtyshoe.status.armor", tr(engine.soil.armorCheck ? "dirtyshoe.status.enabled" : "dirtyshoe.status.disabled")));
-        printLayer(tr("dirtyshoe.layer.boots"), engine.soil.boots);
-        printLayer(tr("dirtyshoe.layer.leggings"), engine.soil.leggings);
-        printLayer(tr("dirtyshoe.layer.outer"), engine.soil.outer);
-        printLayer(tr("dirtyshoe.layer.inner"), engine.soil.inner);
-        printManual(tr("effect.dirtyshoe.wet"), engine.climate.wetCommand);
-        printManual(tr("effect.dirtyshoe.dry"), engine.climate.dryCommand);
+        for (String line : DirtyMessages.current(TRANSLATOR, engine.soil, engine.climate, engine.ground, engine.currentMultiplier)) {
+            tellRaw(line);
+        }
     }
 
-    // 打印单个非空有效图层的面积与平均浓度
-    private static void printLayer(String name, SoilLayer layer) {
-        if (layer == null || layer.count(ALL_PIXELS) == 0) return;
-        line(tr("dirtyshoe.status.layer", name, SurfaceRules.pct(layer.coverage(ALL_PIXELS)), SurfaceRules.pct(layer.concentration())));
-    }
-
-    // 打印激活中的手动效果等级与剩余时间
-    private static void printManual(String name, Climate.Manual manual) {
-        String rem;
-
-        if (manual.level == 0) return;
-        rem = manual.remaining < 0.0
-            ? tr("dirtyshoe.duration.permanent")
-            : tr("dirtyshoe.duration.remaining_seconds", (long) Math.ceil(manual.remaining));
-        line(tr("dirtyshoe.status.manual", name, manual.level, rem));
-    }
-
-    // 打印全部可用子命令的帮助菜单
+    // 向聊天栏输出无标题无前缀的五条帮助行
     public static void printMenu() {
-        tell(tr("dirtyshoe.menu.title"));
-        line("§d/dirtyshoe current §7- " + tr("dirtyshoe.menu.current"));
-        line("§d/dirtyshoe armorcheck <enable|disable> §7- " + tr("dirtyshoe.menu.armorcheck"));
-        line("§d/dirtyshoe set coverage <0%~100%> §7- " + tr("dirtyshoe.menu.coverage"));
-        line("§d/dirtyshoe set concentration <0%~100%> §7- " + tr("dirtyshoe.menu.concentration"));
-        line("§d/dirtyshoe effect <wet|dry> <0~255> " + tr("dirtyshoe.menu.effect_arg") + " §7- " + tr("dirtyshoe.menu.effect"));
+        for (String line : DirtyMessages.help(TRANSLATOR)) tellRaw(line);
     }
 
-    // 输出带模组前缀的聊天栏提示
-    public static void tell(String message) {
-        line("§6[DirtyShoe] " + message);
-    }
-
-    // 向本地玩家聊天栏发送单行富文本系统消息（26.x 使用 sendSystemMessage）
-    private static void line(String message) {
+    // 向本地玩家聊天栏直接输出无模组前缀的样式化系统消息
+    public static void tellRaw(String message) {
         Minecraft mc = Minecraft.getInstance();
 
         if (mc.player != null) mc.player.sendSystemMessage(legacy(message));
@@ -212,17 +191,21 @@ public final class DirtyCommands {
         MutableComponent result = Component.empty();
         StringBuilder chunk = new StringBuilder();
 
+        if (text == null || text.isEmpty()) return Component.empty();
         for (int i = 0; i < text.length(); i++) {
             c = text.charAt(i);
             if (c == '§' && i + 1 < text.length()) {
-                result.append(Component.literal(chunk.toString()).setStyle(style));
-                chunk.setLength(0);
+                if (chunk.length() > 0) {
+                    result.append(Component.literal(chunk.toString()).setStyle(style));
+                    chunk.setLength(0);
+                }
                 format = ChatFormatting.getByCode(text.charAt(++i));
                 if (format != null) style = format == ChatFormatting.RESET ? Style.EMPTY : style.applyFormat(format);
             } else {
                 chunk.append(c);
             }
         }
-        return result.append(Component.literal(chunk.toString()).setStyle(style));
+        if (chunk.length() > 0) result.append(Component.literal(chunk.toString()).setStyle(style));
+        return result;
     }
 }

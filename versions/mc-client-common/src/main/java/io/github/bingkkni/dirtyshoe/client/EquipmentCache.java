@@ -3,7 +3,6 @@ package io.github.bingkkni.dirtyshoe.client;
 import io.github.bingkkni.dirtyshoe.core.physics.SoilLayer;
 import io.github.bingkkni.dirtyshoe.core.session.PluginArmorMemory;
 import java.util.ArrayList;
-import java.util.HashSet;
 import java.util.IdentityHashMap;
 import java.util.Iterator;
 import java.util.LinkedHashMap;
@@ -15,27 +14,24 @@ import net.minecraft.core.BlockPos;
 import net.minecraft.world.entity.item.ItemEntity;
 import net.minecraft.world.item.ItemStack;
 
-// 客户端装备缓存与掉落物定位，物品签名由各版本适配层提供
+// 客户端装备缓存与单边模式掉落物定位，权威模式下仅按服务端视觉包渲染
 public abstract class EquipmentCache {
-    // 已同步的非穿戴装备缓存限制
+    // 非活跃装备缓存容量常量
     private static final class Const {
-        private static final int CACHE_LIMIT = 256; // 非活跃装备缓存清理门槛
+        private static final int CACHE_LIMIT = 256; // 非活跃装备缓存淘汰上限
 
         private Const() {}
     }
 
-    // 装备唯一标识与独立污渍层
+    // 装备唯一标识与独立脏污层
     public record Piece(String id, SoilLayer soil) {}
 
     public final PluginArmorMemory pluginMemory = new PluginArmorMemory();
     final IdentityHashMap<ItemStack, Piece> equipped = new IdentityHashMap<>();
     private final Map<String, Piece> pieces = new LinkedHashMap<>(16, 0.75f, true);
-    private final Set<String> hydratedIds = new HashSet<>();
-    private final Set<String> locallyModified = new HashSet<>();
     boolean synced;
-    boolean echoPending;
 
-    // 首次进入双端模式时隔离插件服的临时身份
+    // 首次进入服务端权威模式时清除单边模式的临时追踪记录
     public void serverMode() {
         if (!synced) {
             clear();
@@ -43,14 +39,17 @@ public abstract class EquipmentCache {
         }
     }
 
-    // 清空当前会话的装备追踪和待上传标记
+    // 判断当前是否处于服务端权威渲染模式
+    public boolean isServerMode() {
+        return synced;
+    }
+
+    // 清空当前会话的装备追踪与视觉缓存
     public void clear() {
         pluginMemory.clearAll();
         pieces.clear();
-        hydratedIds.clear();
-        locallyModified.clear();
         equipped.clear();
-        echoPending = false;
+        synced = false;
     }
 
     // 装备实体与远端视觉均携带身份时必须一致，缺少标识时兼容原版装备
@@ -60,22 +59,21 @@ public abstract class EquipmentCache {
         return remoteId == null || remoteId.isBlank() || id.isBlank() || id.equals(remoteId);
     }
 
-    // 同一标识始终复用原对象，保证渲染和物理引用同步
+    // 同一标识始终复用原对象，供渲染层按 ID 读取脏污层
     final Piece piece(String id) {
-        return pieces.computeIfAbsent(id, key -> new Piece(key, new SoilLayer()));
-    }
+        Piece result = pieces.computeIfAbsent(id, key -> new Piece(key, new SoilLayer()));
 
-    // 权威空层也要覆盖本地缓存，下一次物理推进前回显该状态
-    public void hydrate(String id, SoilLayer soil) {
-        if (id == null || id.isBlank() || soil == null) return;
-        piece(id).soil().copyFrom(soil);
-        hydratedIds.add(id);
-        locallyModified.remove(id);
-        echoPending = true;
         trim();
+        return result;
     }
 
-    // 清理最久未访问条目，保护当前穿戴和未成功上报的修改
+    // 按服务端权威视觉包刷新缓存中的单件护甲脏污层
+    public void applyRemoteArmor(String id, SoilLayer visual) {
+        if (id == null || id.isBlank()) return;
+        piece(id).soil().copyVisualIfChanged(visual);
+    }
+
+    // 淘汰最久未访问的非穿戴护甲缓存条目
     final void trim() {
         Iterator<Piece> iterator;
         Piece piece;
@@ -84,30 +82,12 @@ public abstract class EquipmentCache {
         iterator = pieces.values().iterator();
         while (pieces.size() > Const.CACHE_LIMIT && iterator.hasNext()) {
             piece = iterator.next();
-            if (equipped.containsValue(piece) || locallyModified.contains(piece.id())) continue;
+            if (equipped.containsValue(piece)) continue;
             iterator.remove();
-            hydratedIds.remove(piece.id());
         }
     }
 
-    // 指令主动洗净也必须同步空层
-    public void markEquippedModified() {
-        for (Piece piece : equipped.values()) locallyModified.add(piece.id());
-    }
-
-    // 未收到权威数据且未在本地修改的干净装备不主动上传
-    public SoilLayer upload(Piece piece) {
-        if (piece == null) return null;
-        if (!piece.soil().isEmpty()) locallyModified.add(piece.id());
-        return hydratedIds.contains(piece.id()) || locallyModified.contains(piece.id()) ? piece.soil() : null;
-    }
-
-    // 成功发送后才解除待上传保护，保留后续洗净时发送空层的资格
-    final void uploaded(String id) {
-        if (locallyModified.remove(id)) hydratedIds.add(id);
-    }
-
-    // 直接定位已追踪实体，只在玩家近身范围发现新掉落物
+    // 单边模式下直接定位已追踪实体，仅在近身范围发现新掉落物
     final List<PluginArmorMemory.WorldDropSnapshot> drops(Minecraft mc, List<PluginArmorMemory.SlotEntry> entries) {
         Set<Integer> tracked = pluginMemory.trackedDropIds();
         List<PluginArmorMemory.WorldDropSnapshot> result = new ArrayList<>();
@@ -115,7 +95,7 @@ public abstract class EquipmentCache {
         for (int id : tracked) {
             if (mc.level.getEntity(id) instanceof ItemEntity drop) addDrop(result, drop);
         }
-        // 已知实体仍在且没有新的槽位变动时，跳过范围查询
+        // 已知实体仍在且没有新的槽位变动时跳过范围查询
         if (result.size() == tracked.size() && !pluginMemory.needsDropSearch(entries)) return result;
         for (ItemEntity drop : mc.level.getEntitiesOfClass(ItemEntity.class,
                 mc.player.getBoundingBox().inflate(PluginArmorMemory.Const.SEARCH_RADIUS_IDLE))) {
@@ -133,7 +113,7 @@ public abstract class EquipmentCache {
 
         if (signature == null) return;
         pos = drop.blockPosition();
-        // 方块坐标右移得到所在区块
+        // 方块坐标右移换算为所在区块坐标
         result.add(new PluginArmorMemory.WorldDropSnapshot(
             drop.getId(), signature, drop.getX(), drop.getY(), drop.getZ(), pos.getX() >> 4, pos.getZ() >> 4
         ));

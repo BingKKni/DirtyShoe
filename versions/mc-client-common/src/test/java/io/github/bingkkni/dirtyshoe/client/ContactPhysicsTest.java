@@ -1,6 +1,7 @@
 package io.github.bingkkni.dirtyshoe.client;
 
 import io.github.bingkkni.dirtyshoe.core.physics.Climate;
+import io.github.bingkkni.dirtyshoe.core.physics.MediumContact;
 import io.github.bingkkni.dirtyshoe.core.physics.SoilLayer;
 import io.github.bingkkni.dirtyshoe.core.physics.SoilState;
 import java.util.Arrays;
@@ -10,7 +11,7 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
-// 在各版本实际接触掩码上验证介质分流和换装边界
+// 在共享接触掩码上验证介质分流和换装边界
 class ContactPhysicsTest {
     // 清水不应冲淡同一接触区域内的浑水像素，积雪与细雪分别结算
     @Test
@@ -18,7 +19,7 @@ class ContactPhysicsTest {
         float before;
         SoilState soil = new SoilState(3L);
         ContactPhysics physics = new ContactPhysics(soil, new Climate());
-        FluidContact contact = new FluidContact();
+        MediumContact contact = new MediumContact();
 
         for (int i = 0; i < 5; i++) soil.inner.hit(i, 0, false);
         before = soil.inner.depth[0];
@@ -45,7 +46,7 @@ class ContactPhysicsTest {
     void swimmingInDirtyWaterStainsWithoutHorizontalTravel() {
         SoilState soil = new SoilState(8L);
         ContactPhysics physics = new ContactPhysics(soil, new Climate());
-        FluidContact contact = new FluidContact();
+        MediumContact contact = new MediumContact();
 
         contact.hasWater = contact.hasDirty = true;
         Arrays.fill(contact.water, true);
@@ -64,7 +65,7 @@ class ContactPhysicsTest {
         SoilState soil = new SoilState(7L);
         SoilLayer old = new SoilLayer();
         ContactPhysics physics = new ContactPhysics(soil, new Climate());
-        FluidContact contact = new FluidContact();
+        MediumContact contact = new MediumContact();
 
         contact.hasWater = contact.water[0] = true;
         soil.boots = old;
@@ -76,7 +77,7 @@ class ContactPhysicsTest {
         physics.tick(contact, false, false, true, 0, 0);
         physics.tick(contact, false, false, true, 0.1, 0.1);
         assertEquals(before, soil.boots.depth[0]);
-        physics.tick(ContactPhysics.Const.EMPTY, false, false, true, 0, 0);
+        physics.tick(MediumContact.Const.EMPTY, false, false, true, 0, 0);
         physics.tick(contact, false, false, true, 0.4, 0.4);
         assertEquals(before, soil.boots.depth[0]);
         physics.tick(contact, false, false, true, 0.1, 0.1);

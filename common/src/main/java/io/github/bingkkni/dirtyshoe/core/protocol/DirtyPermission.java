@@ -27,16 +27,4 @@ public enum DirtyPermission {
         this.node = node;
         this.defaultAllowInMultiplayer = defaultAllowInMultiplayer;
     }
-
-    // 根据协议指令操作码映射对应的权限节点，未知操作码返回 null
-    public static DirtyPermission forAction(byte actionType) {
-        return switch (actionType) {
-            case DirtyShoeProtocol.Action.SET_COVERAGE, DirtyShoeProtocol.Action.SET_CONCENTRATION -> SET;
-            case DirtyShoeProtocol.Action.EFFECT_WET, DirtyShoeProtocol.Action.EFFECT_DRY -> EFFECT;
-            case DirtyShoeProtocol.Action.ARMOR_CHECK -> ARMOR_CHECK;
-            case DirtyShoeProtocol.Action.HELP -> HELP;
-            case DirtyShoeProtocol.Action.CURRENT -> CURRENT;
-            default -> null;
-        };
-    }
 }

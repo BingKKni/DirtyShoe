@@ -33,6 +33,14 @@ public final class GameAccess {
         return slot == EquipmentSlot.FEET || slot == EquipmentSlot.LEGS;
     }
 
+    // 校验物品堆是否为合法护甲且声明槽位严格匹配目标穿戴槽
+    public static boolean eligibleForSlot(ItemStack stack, EquipmentSlot slot) {
+        return (slot == EquipmentSlot.FEET || slot == EquipmentSlot.LEGS)
+            && stack != null && !stack.isEmpty()
+            && stack.getItem() instanceof ArmorItem armor
+            && armor.getEquipmentSlot() == slot;
+    }
+
     // 缺失或类型错误的护甲标识视为未分配
     public static String armorId(CompoundTag tag, String key) {
         return tag.getString(key);

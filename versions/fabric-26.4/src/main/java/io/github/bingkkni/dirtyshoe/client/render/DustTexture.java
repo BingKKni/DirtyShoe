@@ -3,8 +3,8 @@ package io.github.bingkkni.dirtyshoe.client.render;
 import com.mojang.blaze3d.platform.NativeImage;
 import com.mojang.blaze3d.systems.RenderSystem;
 import java.util.Collections;
+import java.util.LinkedHashMap;
 import java.util.Map;
-import java.util.WeakHashMap;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.renderer.texture.ExternalTextureProvider;
 import net.minecraft.client.renderer.texture.TextureResources;
@@ -12,10 +12,25 @@ import net.minecraft.resources.Identifier;
 
 // 26.4 外部纹理提供器不拥有资源，由生成贴图负责画布和显存的释放
 public final class DustTexture implements AutoCloseable {
+    // 在线与第三方皮肤快照缓存容量常量
+    public static final class Const {
+        public static final int SKIN_CACHE_LIMIT = 256; // 有界 LRU 皮肤快照缓存容量上限
+
+        private Const() {}
+    }
+
     // 下载线程只保留托管像素副本，不向渲染线程传递即将关闭的原生图像
     record Skin(int width, int height, int[] pixels) {}
 
-    private static final Map<Identifier, Skin> SKINS = Collections.synchronizedMap(new WeakHashMap<>()); // 随原版皮肤标识回收的下载快照
+    private static final Map<Identifier, Skin> SKINS = Collections.synchronizedMap(
+        new LinkedHashMap<>(64, 0.75f, true) {
+            // 超出容量上限时淘汰最久未访问的皮肤快照
+            @Override
+            protected boolean removeEldestEntry(Map.Entry<Identifier, Skin> eldest) {
+                return size() > Const.SKIN_CACHE_LIMIT;
+            }
+        }
+    ); // 线程安全的有界 LRU 皮肤快照缓存，避免弱键提前回收丢图
     private final Identifier id;
     private final NativeImage pixels;
     private final TextureResources resources;
@@ -28,22 +43,18 @@ public final class DustTexture implements AutoCloseable {
         Minecraft.getInstance().getTextureManager().registerProvider(id, new ExternalTextureProvider(resources));
     }
 
-    // 在原版将在线皮肤交给渲染线程之前深拷贝已展开的 RGBA 像素
+    // 在原版将在线或第三方皮肤交给渲染线程之前深拷贝已展开的 RGBA 像素
     public static void capture(Identifier id, NativeImage image) {
-        Skin skin;
-
-        if (!id.getPath().startsWith("skins/") || image.format() != NativeImage.Format.RGBA) return;
-        skin = new Skin(image.getWidth(), image.getHeight(), image.getPixelsABGR());
-        // 同名纹理重新下载时让弱键跟随新标识，避免旧标识被回收时移除最新快照
-        synchronized (SKINS) {
-            SKINS.remove(id);
-            SKINS.put(id, skin);
+        if (id == null || "dirtyshoe".equals(id.getNamespace()) || image == null
+                || image.isClosed() || image.format() != NativeImage.Format.RGBA) {
+            return;
         }
+        SKINS.put(id, new Skin(image.getWidth(), image.getHeight(), image.getPixelsABGR()));
     }
 
     // 快照引用变化时通知共享渲染器重新采样皮肤
     static Skin source(Identifier id) {
-        return SKINS.get(id);
+        return id == null ? null : SKINS.get(id);
     }
 
     // 检测同一纹理对象替换底图时的来源变化
@@ -51,7 +62,7 @@ public final class DustTexture implements AutoCloseable {
         return source;
     }
 
-    // 从下载快照还原独立画布，静态贴图直接读取资源包
+    // 从快照还原独立画布，未经下载器捕获的外部或静态贴图回退读取资源包
     static NativeImage read(Identifier id, Skin skin) {
         NativeImage image;
 

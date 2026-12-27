@@ -17,7 +17,7 @@ import net.minecraft.network.Connection;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
-// Fabric 26.x 客户端入口与会话生命周期管理器，跨代理服 PLAY 重配置保持状态连续
+// Fabric 26.x 客户端入口与会话生命周期管理器，支持双模自适应与代理重入重置
 public final class DirtyShoeClient implements ClientModInitializer {
     public static final Logger LOG = LoggerFactory.getLogger("DirtyShoe"); // 客户端日志
     private static DirtyShoeEngine engine;
@@ -29,14 +29,13 @@ public final class DirtyShoeClient implements ClientModInitializer {
         return engine;
     }
 
-    // 断线前立即触发状态冲刷与落盘
-    public static void beforeDisconnect() {
-        if (engine != null) engine.session.beforeDisconnect();
-    }
+    // 判断当前是否应启用客户端单边指令树（单人内置服、双端权威或协议不匹配时让位给服务端）
+    public static boolean shouldUseClientCommands() {
+        Minecraft client = Minecraft.getInstance();
 
-    // 尝试将原版断线流程挂载到断线确认屏障以等待服务端回执
-    public static boolean deferDisconnect(Runnable close) {
-        return engine != null && engine.session.deferDisconnect(close);
+        if (client.getSingleplayerServer() != null) return false;
+        if (engine == null) return true;
+        return !engine.session.serverSynced && !engine.session.protocolMismatch;
     }
 
     // 懒加载创建客户端模拟引擎实例
@@ -104,28 +103,23 @@ public final class DirtyShoeClient implements ClientModInitializer {
         ClientLifecycleEvents.CLIENT_STOPPING.register(client -> reset("client stopping"));
         ClientPlayConnectionEvents.JOIN.register((handler, sender, client) -> {
             Connection connection = handler.getConnection();
+
             if (rules != null) rules.invalidateCache();
-            // 同一底层连接再次进入 PLAY 属于代理重配置，保留原脏污状态仅重置位移基准
             if (sessionConnection != connection) {
                 reset("new network connection");
                 sessionConnection = connection;
             } else if (engine != null) {
-                LOG.info("Preserving DirtyShoe state across PLAY re-entry on the same connection");
-                engine.teleport();
+                // 代理切换子服会在同一 Connection 重入 PLAY，须重置会话并主动敲门重新协商
+                LOG.info("Resetting DirtyShoe session across PLAY re-entry on the same connection");
+                engine.session.resetForPlayReentry();
             }
+            ensureEngine().session.sendHello();
         });
         ClientPlayConnectionEvents.DISCONNECT.register((handler, client) -> disconnected(handler.getConnection()));
         ClientConfigurationConnectionEvents.DISCONNECT.register((handler, client) -> {
             if (sessionConnection != null) disconnected(sessionConnection);
         });
         ClientTickEvents.END_CLIENT_TICK.register(client -> {
-            if (engine != null) {
-                // 单人暂停屏会冻结集成服务端，26.x 需用 setScreenAndShow(null) 退出暂停以便完成断线同步
-                if (engine.session.disconnectPending() && client.getSingleplayerServer() != null && client.isPaused()) {
-                    client.setScreenAndShow(null);
-                }
-                engine.session.tickDisconnect();
-            }
             if (sessionConnection != null) disconnected(sessionConnection);
             else if (engine != null && client.getConnection() == null) reset("no active session");
             // 代理重配置间隙可能短时残留失效玩家引用，必须先校验底层连接仍连通

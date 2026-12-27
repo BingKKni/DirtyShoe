@@ -1,5 +1,7 @@
 package io.github.bingkkni.dirtyshoe.core.protocol;
 
+import io.github.bingkkni.dirtyshoe.core.physics.Climate;
+import io.github.bingkkni.dirtyshoe.core.physics.SkinMask;
 import io.github.bingkkni.dirtyshoe.core.physics.SoilLayer;
 import java.io.ByteArrayInputStream;
 import java.io.DataInput;
@@ -8,16 +10,13 @@ import java.io.DataOutput;
 import java.io.DataOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
-import java.util.Collections;
-import java.util.LinkedHashMap;
-import java.util.Map;
 import java.util.UUID;
 
-// 线协议编解码器，帧格式为 [操作码][压缩标志][有界消息体]
+// 服务端权威线协议 v2 编解码器，帧格式为 [操作码][压缩标志][有界消息体]
 public final class DirtyShoeProtocol {
     // 协议版本、通道标识及传输压缩阈值常量
     public static final class Const {
-        public static final int PROTOCOL_VERSION = 1; // 线协议版本号
+        public static final int PROTOCOL_VERSION = 2; // 线协议版本号
         public static final String CHANNEL_NAMESPACE = "dirtyshoe"; // 网络通道命名空间
         public static final String CHANNEL_PATH = "sync"; // 网络通道路径名
         public static final String CHANNEL_ID = CHANNEL_NAMESPACE + ":" + CHANNEL_PATH; // 完整网络通道标识
@@ -32,68 +31,37 @@ public final class DirtyShoeProtocol {
     // 线协议消息操作码定义
     public static final class Opcode {
         public static final int SERVER_HELLO = 1; // 服务端握手通告
-        public static final int CLIENT_HELLO = 2; // 客户端握手与屏障确认
-        public static final int RESTORE_SELF = 3; // 服务端下发玩家权威快照
-        public static final int SYNC_SELF = 4; // 客户端上报自身与护甲状态
-        public static final int ARMOR_DATA = 5; // 服务端增量下发单件护甲脏污
-        public static final int REMOTE_VISUAL = 6; // 服务端广播附近玩家可视脏污
-        public static final int REMOTE_CLEAR = 7; // 服务端通知清除远端玩家视觉
-        public static final int COMMAND_ACTION = 8; // 客户端发起指令鉴权请求
-        public static final int COMMAND_RESULT = 9; // 服务端返回指令执行结果
+        public static final int CLIENT_HELLO = 2; // 客户端握手响应或主动敲门
+        public static final int SKIN_UPDATE = 3; // 客户端皮肤遮罩与裤腿显示更新
+        public static final int SELF_STATE = 4; // 服务端下发自身气候快照与倍率指标
+        public static final int REMOTE_VISUAL = 5; // 服务端下发自身或附近玩家可视脏污
+        public static final int REMOTE_CLEAR = 6; // 服务端通知清除离场或超距玩家视觉
 
         private Opcode() {}
     }
 
-    // 客户端指令同步动作码定义
-    public static final class Action {
-        public static final byte SET_COVERAGE = 1; // 设置污渍覆盖面积
-        public static final byte SET_CONCENTRATION = 2; // 设置污渍浓度
-        public static final byte EFFECT_WET = 3; // 设置手动潮湿效果
-        public static final byte EFFECT_DRY = 4; // 设置手动干燥效果
-        public static final byte ARMOR_CHECK = 5; // 切换护甲沾灰开关
-        public static final byte HELP = 6; // 查看指令帮助菜单
-        public static final byte CURRENT = 7; // 查看当前脏污与环境状态
-
-        private Action() {}
-    }
-
-    // 所有协议消息的封闭父接口，保证分发时编译期穷举覆盖
+    // 所有 v2 协议消息的封闭父接口，确保编译期穷举分发
     public sealed interface Message permits
-        ServerHello, ClientHello, RestoreSelf, SyncSelf, ArmorData,
-        RemoteVisual, RemoteClear, CommandAction, CommandResult {}
+        ServerHello, ClientHello, SkinUpdate, SelfState, RemoteVisual, RemoteClear {}
 
-    // 服务端握手包，通告协议版本、是否多人及管理权限状态
-    public record ServerHello(int protocolVersion, boolean multiplayer, boolean canUseAdminCommands) implements Message {}
+    // 服务端握手包，通告当前由服务端权威模拟及协议版本
+    public record ServerHello(int protocolVersion) implements Message {}
 
-    // 客户端握手包与断线屏障探测包
-    public record ClientHello(int protocolVersion) implements Message {}
+    // 客户端握手响应或敲门包，可选携带初始皮肤遮罩
+    public record ClientHello(int protocolVersion, SkinMask skinMask) implements Message {}
 
-    // 恢复客户端自身状态与已穿戴护甲脏污的权威快照包
-    public record RestoreSelf(
-        DirtyShoeCodec.PlayerPersistenceData playerData,
-        Map<String, SoilLayer> armorById,
-        boolean multiplayer,
-        boolean canUseAdminCommands
-    ) implements Message {
-        // 防御性拷贝为不可变字典，防止外部修改协议消息内容
-        public RestoreSelf {
-            armorById = Collections.unmodifiableMap(new LinkedHashMap<>(armorById));
-        }
-    }
+    // 客户端皮肤加载完成、换肤或切换左右裤腿外层显示时的轻量遮罩更新包
+    public record SkinUpdate(SkinMask skinMask) implements Message {}
 
-    // 客户端上报自身皮肤、气候与已穿戴护甲状态包
-    public record SyncSelf(
-        DirtyShoeCodec.PlayerPersistenceData playerData,
-        String bootsId,
-        SoilLayer boots,
-        String leggingsId,
-        SoilLayer leggings
+    // 服务端向已认证客户端同步其自身气候快照与当前地面/综合/配置倍率
+    public record SelfState(
+        Climate.Snapshot climate,
+        double ground,
+        double currentMultiplier,
+        double dirtRateMultiplier
     ) implements Message {}
 
-    // 服务端下发单件护甲脏污数据的增量水合包
-    public record ArmorData(String armorId, SoilLayer soil) implements Message {}
-
-    // 服务端广播附近其他玩家的可视脏污精简包
+    // 服务端向已认证客户端下发自身或视野内玩家（含纯净客户端）的可视脏污层
     public record RemoteVisual(
         UUID playerUuid,
         boolean armorCheck,
@@ -105,26 +73,14 @@ public final class DirtyShoeProtocol {
         SoilLayer leggingsVisual
     ) implements Message {}
 
-    // 通知客户端清除离场、超距、跨维度或死亡玩家的远端视觉缓存
+    // 通知客户端清除离场、超距、跨维度或死亡的远端玩家缓存
     public record RemoteClear(UUID playerUuid) implements Message {}
-
-    // 客户端发起指令鉴权与执行请求包
-    public record CommandAction(byte actionType, double doubleValue, int intValue, boolean boolValue) implements Message {}
-
-    // 服务端返回指令鉴权与执行结果包
-    public record CommandResult(
-        boolean success,
-        byte actionType,
-        double doubleValue,
-        int intValue,
-        boolean boolValue,
-        String message
-    ) implements Message {}
 
     private DirtyShoeProtocol() {}
 
     // 写入 UUID 高低位长整型
     private static void writeUuid(DataOutput out, UUID id) throws IOException {
+        if (id == null) throw new IOException("Null UUID");
         out.writeLong(id.getMostSignificantBits());
         out.writeLong(id.getLeastSignificantBits());
     }
@@ -134,38 +90,51 @@ public final class DirtyShoeProtocol {
         return new UUID(in.readLong(), in.readLong());
     }
 
-    // 写入可选护甲 ID 与脏污层，按参数区分完整精度与视觉精度
-    private static void writeArmor(DataOutput out, String id, SoilLayer soil, boolean visual) throws IOException {
+    // 写入非负有限双精度标量
+    private static void writeMetric(DataOutput out, double value) throws IOException {
+        if (!Double.isFinite(value) || value < 0.0) throw new IOException("Invalid metric value");
+        out.writeDouble(value);
+    }
+
+    // 读取并校验非负有限双精度标量
+    private static double readMetric(DataInput in) throws IOException {
+        double value = in.readDouble();
+
+        if (!Double.isFinite(value) || value < 0.0) throw new IOException("Invalid metric value");
+        return value;
+    }
+
+    // 读取定长皮肤遮罩并严格校验字节长度与字段范围
+    private static SkinMask readSkinMask(DataInput in) throws IOException {
+        byte[] bytes = new byte[SkinMask.Const.ENCODED_BYTES];
+
+        in.readFully(bytes);
+        return SkinMask.decode(bytes);
+    }
+
+    // 写入可选护甲 ID 与视觉精简脏污层
+    private static void writeArmor(DataOutput out, String id, SoilLayer soil) throws IOException {
         boolean present = id != null && soil != null;
 
         out.writeBoolean(present);
         if (present) {
             DirtyShoeCodec.writeString(out, id);
-            if (visual) DirtyShoeCodec.writeLayerVisual(out, soil);
-            else DirtyShoeCodec.writeLayerFull(out, soil);
+            DirtyShoeCodec.writeLayerVisual(out, soil);
         }
     }
 
-    // 读取可选护甲 ID 与脏污层
-    private static DirtyShoeCodec.EquippedArmorSnapshot readArmor(DataInput in, boolean visual) throws IOException {
+    // 读取可选护甲 ID 与视觉精简脏污层
+    private static DirtyShoeCodec.EquippedArmorSnapshot readArmor(DataInput in) throws IOException {
         if (!in.readBoolean()) return null;
         return new DirtyShoeCodec.EquippedArmorSnapshot(
             DirtyShoeCodec.readString(in),
-            visual ? DirtyShoeCodec.readLayerVisual(in) : DirtyShoeCodec.readLayerFull(in)
+            DirtyShoeCodec.readLayerVisual(in)
         );
     }
 
-    // 写入指令动作通用四元组字段
-    private static void writeAction(DataOutput out, byte type, double d, int i, boolean b) throws IOException {
-        out.writeByte(type);
-        out.writeDouble(d);
-        out.writeInt(i);
-        out.writeBoolean(b);
-    }
-
-    // 判断操作码是否属于受长度硬上限约束的客户端上行包
+    // 判断操作码是否属于允许客户端上行的消息类型
     private static boolean isClientToServer(int opcode) {
-        return opcode == Opcode.CLIENT_HELLO || opcode == Opcode.SYNC_SELF || opcode == Opcode.COMMAND_ACTION;
+        return opcode == Opcode.CLIENT_HELLO || opcode == Opcode.SKIN_UPDATE;
     }
 
     // 将协议消息编码为带自适应 Zlib 压缩的二进制帧
@@ -182,51 +151,38 @@ public final class DirtyShoeProtocol {
         if (message instanceof ServerHello m) {
             opcode = Opcode.SERVER_HELLO;
             out.writeInt(m.protocolVersion());
-            out.writeBoolean(m.multiplayer());
-            out.writeBoolean(m.canUseAdminCommands());
         } else if (message instanceof ClientHello m) {
             opcode = Opcode.CLIENT_HELLO;
             out.writeInt(m.protocolVersion());
-        } else if (message instanceof RestoreSelf m) {
-            opcode = Opcode.RESTORE_SELF;
-            DirtyShoeCodec.writePlayerData(out, m.playerData());
-            DirtyShoeCodec.writeArmorStore(out, m.armorById());
-            out.writeBoolean(m.multiplayer());
-            out.writeBoolean(m.canUseAdminCommands());
-        } else if (message instanceof SyncSelf m) {
-            opcode = Opcode.SYNC_SELF;
-            DirtyShoeCodec.writePlayerData(out, m.playerData());
-            writeArmor(out, m.bootsId(), m.boots(), false);
-            writeArmor(out, m.leggingsId(), m.leggings(), false);
-        } else if (message instanceof ArmorData m) {
-            opcode = Opcode.ARMOR_DATA;
-            DirtyShoeCodec.writeString(out, m.armorId());
-            DirtyShoeCodec.writeLayerFull(out, m.soil());
+            out.writeBoolean(m.skinMask() != null);
+            if (m.skinMask() != null) out.write(m.skinMask().encode());
+        } else if (message instanceof SkinUpdate m) {
+            if (m.skinMask() == null) throw new IOException("Null skin mask");
+            opcode = Opcode.SKIN_UPDATE;
+            out.write(m.skinMask().encode());
+        } else if (message instanceof SelfState m) {
+            opcode = Opcode.SELF_STATE;
+            DirtyShoeCodec.writeClimate(out, m.climate());
+            writeMetric(out, m.ground());
+            writeMetric(out, m.currentMultiplier());
+            writeMetric(out, m.dirtRateMultiplier());
         } else if (message instanceof RemoteVisual m) {
             opcode = Opcode.REMOTE_VISUAL;
             writeUuid(out, m.playerUuid());
             out.writeBoolean(m.armorCheck());
             DirtyShoeCodec.writeLayerVisual(out, m.innerVisual());
             DirtyShoeCodec.writeLayerVisual(out, m.outerVisual());
-            writeArmor(out, m.bootsId(), m.bootsVisual(), true);
-            writeArmor(out, m.leggingsId(), m.leggingsVisual(), true);
+            writeArmor(out, m.bootsId(), m.bootsVisual());
+            writeArmor(out, m.leggingsId(), m.leggingsVisual());
         } else if (message instanceof RemoteClear m) {
             opcode = Opcode.REMOTE_CLEAR;
             writeUuid(out, m.playerUuid());
-        } else if (message instanceof CommandAction m) {
-            opcode = Opcode.COMMAND_ACTION;
-            writeAction(out, m.actionType(), m.doubleValue(), m.intValue(), m.boolValue());
-        } else if (message instanceof CommandResult m) {
-            opcode = Opcode.COMMAND_RESULT;
-            out.writeBoolean(m.success());
-            writeAction(out, m.actionType(), m.doubleValue(), m.intValue(), m.boolValue());
-            DirtyShoeCodec.writeString(out, m.message());
         } else {
             throw new IOException("Unknown message");
         }
         out.flush();
         raw = bytes.toByteArray();
-        // 仅当压缩体积确实小于原始负载时才启用压缩，防止极短包反而膨胀
+        // 仅在压缩确实缩短字节数时启用压缩，避免小帧额外膨胀
         compressed = raw.length > Const.MIN_COMPRESS_BYTES ? DirtyShoeCodec.compress(raw) : raw;
         useCompression = compressed.length < raw.length;
         body = useCompression ? compressed : raw;
@@ -240,10 +196,11 @@ public final class DirtyShoeProtocol {
         return result;
     }
 
-    // 在进入解压器前拦截非上行操作码
+    // 严格放行客户端允许上行的操作码并拦截超限包（在进入解压器前执行）
     public static Message decodeClient(byte[] payload) throws IOException {
-        if (payload == null || payload.length < 2 || !isClientToServer(Byte.toUnsignedInt(payload[0]))) {
-            throw new IOException("Invalid client opcode");
+        if (payload == null || payload.length < 2 || payload.length >= Const.MAX_C2S_BYTES
+                || !isClientToServer(Byte.toUnsignedInt(payload[0]))) {
+            throw new IOException("Invalid client packet");
         }
         return decode(payload);
     }
@@ -275,45 +232,24 @@ public final class DirtyShoeProtocol {
         }
         in = new DataInputStream(bodyStream);
         result = switch (opcode) {
-            case Opcode.SERVER_HELLO -> new ServerHello(in.readInt(), in.readBoolean(), in.readBoolean());
-            case Opcode.CLIENT_HELLO -> new ClientHello(in.readInt());
-            case Opcode.RESTORE_SELF -> new RestoreSelf(
-                DirtyShoeCodec.readPlayerData(in),
-                DirtyShoeCodec.readArmorStore(in),
-                in.readBoolean(),
-                in.readBoolean()
+            case Opcode.SERVER_HELLO -> new ServerHello(in.readInt());
+            case Opcode.CLIENT_HELLO -> new ClientHello(in.readInt(), in.readBoolean() ? readSkinMask(in) : null);
+            case Opcode.SKIN_UPDATE -> new SkinUpdate(readSkinMask(in));
+            case Opcode.SELF_STATE -> new SelfState(
+                DirtyShoeCodec.readClimate(in),
+                readMetric(in),
+                readMetric(in),
+                readMetric(in)
             );
-            case Opcode.SYNC_SELF -> readSyncSelf(in);
-            case Opcode.ARMOR_DATA -> new ArmorData(DirtyShoeCodec.readString(in), DirtyShoeCodec.readLayerFull(in));
             case Opcode.REMOTE_VISUAL -> readRemoteVisual(in);
             case Opcode.REMOTE_CLEAR -> new RemoteClear(readUuid(in));
-            case Opcode.COMMAND_ACTION -> new CommandAction(in.readByte(), in.readDouble(), in.readInt(), in.readBoolean());
-            case Opcode.COMMAND_RESULT -> new CommandResult(
-                in.readBoolean(), in.readByte(), in.readDouble(), in.readInt(), in.readBoolean(),
-                DirtyShoeCodec.readString(in)
-            );
             default -> throw new IOException("Unknown opcode: " + opcode);
         };
         DirtyShoeCodec.requireEnd(in);
         return result;
     }
 
-    // 解码 SyncSelf 消息体（玩家完整数据与靴子/护腿完整数据）
-    private static SyncSelf readSyncSelf(DataInputStream in) throws IOException {
-        DirtyShoeCodec.PlayerPersistenceData player = DirtyShoeCodec.readPlayerData(in);
-        DirtyShoeCodec.EquippedArmorSnapshot boots = readArmor(in, false);
-        DirtyShoeCodec.EquippedArmorSnapshot leggings = readArmor(in, false);
-
-        return new SyncSelf(
-            player,
-            boots == null ? null : boots.signature(),
-            boots == null ? null : boots.soil(),
-            leggings == null ? null : leggings.signature(),
-            leggings == null ? null : leggings.soil()
-        );
-    }
-
-    // 解码 RemoteVisual 消息体（目标玩家 UUID 与皮肤/护甲视觉精简层）
+    // 解码 RemoteVisual 消息体（目标 UUID 与皮肤/护甲视觉精简层）
     private static RemoteVisual readRemoteVisual(DataInputStream in) throws IOException {
         boolean check;
         UUID id = readUuid(in);
@@ -325,8 +261,8 @@ public final class DirtyShoeProtocol {
         check = in.readBoolean();
         inner = DirtyShoeCodec.readLayerVisual(in);
         outer = DirtyShoeCodec.readLayerVisual(in);
-        boots = readArmor(in, true);
-        leggings = readArmor(in, true);
+        boots = readArmor(in);
+        leggings = readArmor(in);
         return new RemoteVisual(
             id, check, inner, outer,
             boots == null ? null : boots.signature(),

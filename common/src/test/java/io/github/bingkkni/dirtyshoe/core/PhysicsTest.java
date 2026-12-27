@@ -1,13 +1,17 @@
 package io.github.bingkkni.dirtyshoe.core;
 
 import io.github.bingkkni.dirtyshoe.core.physics.Climate;
+import io.github.bingkkni.dirtyshoe.core.physics.LegKinematics;
 import io.github.bingkkni.dirtyshoe.core.physics.LegPixel;
+import io.github.bingkkni.dirtyshoe.core.physics.MediumContact;
+import io.github.bingkkni.dirtyshoe.core.physics.PlayerSimulation;
+import io.github.bingkkni.dirtyshoe.core.physics.SkinMask;
 import io.github.bingkkni.dirtyshoe.core.physics.SoilLayer;
 import io.github.bingkkni.dirtyshoe.core.physics.SoilState;
 import io.github.bingkkni.dirtyshoe.core.physics.SurfaceRules;
 import io.github.bingkkni.dirtyshoe.core.protocol.DirtyShoeCodec;
-import io.github.bingkkni.dirtyshoe.core.protocol.DirtyShoeProtocol;
 import io.github.bingkkni.dirtyshoe.core.session.CommandInput;
+import java.io.IOException;
 import java.util.Arrays;
 import java.util.List;
 import org.junit.jupiter.api.Test;
@@ -15,6 +19,7 @@ import org.junit.jupiter.api.Timeout;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertSame;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 // 验证沾染、清洗、气候与地表规则
@@ -582,10 +587,9 @@ class PhysicsTest {
         assertEquals(60.0, CommandInput.parseDuration("60").orElseThrow(), 1e-8);
         assertTrue(CommandInput.parseDuration("0").isEmpty());
         assertTrue(CommandInput.parseDuration("-5").isEmpty());
-        assertTrue(CommandInput.isValidAction(DirtyShoeProtocol.Action.SET_COVERAGE, 0.5, 0));
-        assertFalse(CommandInput.isValidAction(DirtyShoeProtocol.Action.SET_COVERAGE, 1.5, 0));
-        assertFalse(CommandInput.isValidAction(DirtyShoeProtocol.Action.EFFECT_WET, -5.0, 2));
-        assertFalse(CommandInput.isValidAction(DirtyShoeProtocol.Action.EFFECT_DRY, 30.0, 256));
+        assertTrue(CommandInput.validRatio(0.5));
+        assertFalse(CommandInput.validRatio(1.5));
+        assertFalse(CommandInput.validRatio(Double.NaN));
         assertEquals("IV", CommandInput.formatLevel(4));
         assertEquals("11", CommandInput.formatLevel(11));
         assertTrue(CommandInput.isProgrammerArt(List.of("vanilla", "minecraft:programmer_art")));
@@ -746,5 +750,151 @@ class PhysicsTest {
         assertTrue(SoilState.validBudget(state.stainBudget(SoilState.Const.CHANNEL_LOW)));
         assertTrue(SoilState.validBudget(state.dustBudget()));
         assertTrue(SoilState.validBudget(state.stainBudget(SoilState.Const.CHANNEL_HIGH)));
+    }
+
+    // 验证纯数学双腿投影的站立、潜行、摆腿、体型缩放与炼药锅内腔采样
+    @Test
+    void legKinematicsProjectsPosesAndSamplesWaterCauldron() {
+        int soleIndex = 0;
+        double[] stand = new double[LegPixel.Const.COUNT * 3];
+        double[] crouch = new double[LegPixel.Const.COUNT * 3];
+        double[] swing = new double[LegPixel.Const.COUNT * 3];
+        double[] scaled = new double[LegPixel.Const.COUNT * 3];
+        double[] swim = new double[LegPixel.Const.COUNT * 3];
+        MediumContact inside;
+        MediumContact rim;
+
+        for (int i = 0; i < LegPixel.Const.COUNT; i++) {
+            if (LegPixel.ALL.get(i).sole()) {
+                soleIndex = i * 3;
+                break;
+            }
+        }
+        LegKinematics.project(new LegKinematics.Pose(0.5, 64.0, 0.5, 0.0f, 0.0f, 0.0f, false, false, 1.0f), stand);
+        LegKinematics.project(new LegKinematics.Pose(0.5, 64.0, 0.5, 0.0f, 0.0f, 0.0f, true, false, 1.0f), crouch);
+        LegKinematics.project(new LegKinematics.Pose(0.5, 64.0, 0.5, 0.0f, 0.0f, 1.0f, false, false, 1.0f), swing);
+        LegKinematics.project(new LegKinematics.Pose(0.5, 64.0, 0.5, 0.0f, 0.0f, 0.0f, false, false, 2.0f), scaled);
+        LegKinematics.project(new LegKinematics.Pose(0.5, 64.0, 0.5, 0.0f, 0.0f, 0.0f, false, true, 1.0f), swim);
+        // 站立脚底贴近脚下高度，右腿位于玩家右侧负 X 方向，潜行与摆腿显着改变脚底前后位置
+        assertTrue(stand[soleIndex] < 0.5);
+        assertTrue(crouch[soleIndex + 2] < stand[soleIndex + 2]);
+        assertTrue(Math.abs(swing[soleIndex + 2] - stand[soleIndex + 2]) > 0.2);
+        assertTrue(Math.abs(scaled[soleIndex] - 0.5) > Math.abs(stand[soleIndex] - 0.5) * 1.9);
+        assertTrue(swim[soleIndex + 2] < 0.5);
+
+        // 装水炼药锅内腔判为清水接触，站在锅沿外不误判
+        inside = LegKinematics.sample(
+            new LegKinematics.Pose(0.5, 64.3, 0.5, 0.0f, 0.0f, 0.0f, false, false, 1.0f),
+            false,
+            false,
+            true,
+            (bx, by, bz, out) -> {
+                if (bx == 0 && by == 64 && bz == 0) {
+                    out.fluid = LegKinematics.Medium.WATER;
+                    out.fluidBottom = 64.0 + LegKinematics.Const.CAULDRON_BOTTOM;
+                    out.fluidTop = LegKinematics.cauldronTop(64, 3);
+                    out.fluidInset = LegKinematics.Const.CAULDRON_INSET;
+                }
+            }
+        );
+        rim = LegKinematics.sample(
+            new LegKinematics.Pose(-0.2, 64.3, -0.2, 0.0f, 0.0f, 0.0f, false, false, 1.0f),
+            false,
+            false,
+            true,
+            (bx, by, bz, out) -> {
+                if (bx == 0 && by == 64 && bz == 0) {
+                    out.fluid = LegKinematics.Medium.WATER;
+                    out.fluidBottom = 64.0 + LegKinematics.Const.CAULDRON_BOTTOM;
+                    out.fluidTop = LegKinematics.cauldronTop(64, 3);
+                    out.fluidInset = LegKinematics.Const.CAULDRON_INSET;
+                }
+            }
+        );
+        assertTrue(inside.hasWater);
+        assertFalse(inside.hasDirty);
+        assertFalse(rim.hasWater);
+    }
+
+    // 验证皮肤遮罩往返编解码、倍率档位还原、非法字节拒绝与标准护甲遮罩
+    @Test
+    void skinMaskRoundTripsValidatesAndAppliesStandardArmorMasks() throws Exception {
+        SoilState source = new SoilState(1L);
+        SoilState target = new SoilState(2L);
+        SkinMask mask;
+        SkinMask decoded;
+        byte[] bytes;
+        byte[] badFlags;
+        byte[] badTier;
+        SoilLayer boots = new SoilLayer();
+        SoilLayer leggings = new SoilLayer();
+
+        source.leftOuter = false;
+        source.rightOuter = true;
+        source.inner.original[0] = 0xff101010;
+        source.inner.original[1] = SoilLayer.Const.DEFAULT_ORIGINAL_ARGB;
+        source.inner.original[2] = 0xffffffff;
+        source.outer.original[0] = 0;
+        source.outer.original[1] = 0xff101010;
+        source.outer.original[2] = 0xffffffff;
+        mask = SkinMask.capture(source);
+        bytes = mask.encode();
+        assertEquals(SkinMask.Const.ENCODED_BYTES, bytes.length);
+        decoded = SkinMask.decode(bytes);
+        assertEquals(mask, decoded);
+        decoded.applyTo(target);
+        assertFalse(target.leftOuter);
+        assertTrue(target.rightOuter);
+        assertTrue(target.inner.sampled);
+        assertTrue(target.outer.sampled);
+        assertEquals(SoilLayer.Const.DARK_MULTIPLIER, SoilLayer.colorMultiplier(target.inner.original[0]));
+        assertEquals(SoilLayer.Const.NORMAL_MULTIPLIER, SoilLayer.colorMultiplier(target.inner.original[1]));
+        assertEquals(SoilLayer.Const.BRIGHT_MULTIPLIER, SoilLayer.colorMultiplier(target.inner.original[2]));
+        assertFalse(target.outer.exists(0));
+        assertEquals(SoilLayer.Const.DARK_MULTIPLIER, SoilLayer.colorMultiplier(target.outer.original[1]));
+        assertEquals(SoilLayer.Const.BRIGHT_MULTIPLIER, SoilLayer.colorMultiplier(target.outer.original[2]));
+        assertThrows(IOException.class, () -> SkinMask.decode(new byte[10]));
+        badFlags = bytes.clone();
+        badFlags[0] = (byte) 0x80;
+        assertThrows(IOException.class, () -> SkinMask.decode(badFlags));
+        badTier = bytes.clone();
+        badTier[1] = (byte) 0x0c;
+        assertThrows(IOException.class, () -> SkinMask.decode(badTier));
+
+        SkinMask.applyStandardArmorMask(boots, true);
+        SkinMask.applyStandardArmorMask(leggings, false);
+        assertTrue(boots.sampled);
+        assertTrue(leggings.sampled);
+        for (int i = 0; i < LegPixel.Const.COUNT; i++) {
+            LegPixel p = LegPixel.ALL.get(i);
+            assertEquals(p.sole() || p.height() <= SkinMask.Const.BOOTS_MAX_HEIGHT, boots.exists(i));
+            assertEquals(!p.sole() && p.height() >= SkinMask.Const.LEGGINGS_MIN_HEIGHT, leggings.exists(i));
+        }
+    }
+
+    // 验证统一物理步进器的行走沾灰、全局倍率、跳跃抖落与清水炼药锅清洗
+    @Test
+    void playerSimulationHandlesWalkingJumpCauldronAndDirtRate() {
+        SoilState soil = new SoilState(12L);
+        Climate climate = new Climate();
+        PlayerSimulation sim = new PlayerSimulation(soil, climate, 34L);
+        MediumContact cauldron = new MediumContact();
+
+        sim.step(new PlayerSimulation.StepInput(0.0, 64.0, 0.0, true, false, false, false, false, true, true, true, 1.0, 0.0, 1.0, 0.0, MediumContact.Const.EMPTY));
+        sim.step(new PlayerSimulation.StepInput(3.0, 64.0, 0.0, true, false, false, false, false, true, true, true, 1.0, 0.0, 1.0, 0.0, MediumContact.Const.EMPTY));
+        assertTrue(soil.inner.isEmpty());
+        for (int i = 1; i <= 100; i++) {
+            sim.step(new PlayerSimulation.StepInput(3.0 + i * 0.25, 64.0, 0.0, true, false, true, false, false, true, true, true, 1.5, 0.0, 1.0, 2.0, MediumContact.Const.EMPTY));
+        }
+        assertFalse(soil.inner.isEmpty());
+        assertEquals(0.35, PlayerSimulation.dimensionFactor("minecraft:the_nether"));
+        assertEquals(0.4, PlayerSimulation.dimensionFactor("minecraft:the_end"));
+        assertEquals(1.0, PlayerSimulation.dimensionFactor("minecraft:overworld"));
+        cauldron.hasWater = true;
+        Arrays.fill(cauldron.water, true);
+        sim.step(new PlayerSimulation.StepInput(16.0, 64.0, 0.0, true, false, false, false, false, true, true, true, 1.0, 0.0, 1.0, 1.0, cauldron));
+        assertTrue(sim.inWater);
+        sim.step(new PlayerSimulation.StepInput(16.0, 64.0, 0.0, true, false, false, false, false, true, true, true, 1.0, 0.0, 1.0, 1.0, MediumContact.Const.EMPTY));
+        assertTrue(climate.wet > 0.0);
     }
 }

@@ -34,6 +34,15 @@ public final class GameAccess {
         return eq != null && eq.assetId().isPresent() && (eq.slot() == EquipmentSlot.FEET || eq.slot() == EquipmentSlot.LEGS);
     }
 
+    // 校验物品堆是否为具备模型资源且声明槽位严格匹配目标穿戴槽的护甲
+    public static boolean eligibleForSlot(ItemStack stack, EquipmentSlot slot) {
+        Equippable eq;
+
+        if ((slot != EquipmentSlot.FEET && slot != EquipmentSlot.LEGS) || stack == null || stack.isEmpty()) return false;
+        eq = stack.get(DataComponents.EQUIPPABLE);
+        return eq != null && eq.assetId().isPresent() && eq.slot() == slot;
+    }
+
     // 缺失或类型错误的护甲标识视为未分配
     public static String armorId(CompoundTag tag, String key) {
         return tag.getStringOr(key, "");

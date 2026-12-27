@@ -5,7 +5,7 @@ import net.minecraft.network.Connection;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
-// 1.21 共享客户端运行时生命周期管理器，统一维护模拟引擎、网络连接会话与断线重置
+// 1.21 共享客户端运行时生命周期管理器，统一处理代理切子服重置与双模指令让位
 public final class ClientRuntime {
     public static final Logger LOG = LoggerFactory.getLogger("DirtyShoe");
     private static ClientPlatform platform;
@@ -31,17 +31,15 @@ public final class ClientRuntime {
         return engine;
     }
 
-    // 断线前立刻同步冲刷未发出的状态数据
-    public static void beforeDisconnect() {
-        if (engine != null) engine.session.beforeDisconnect();
+    // 判断当前是否应启用客户端单边指令（单人内置服、权威同步与版本降级时让位给服务端原生指令树）
+    public static boolean shouldUseClientCommands() {
+        Minecraft mc = Minecraft.getInstance();
+
+        if (mc.getSingleplayerServer() != null) return false;
+        return engine == null || (!engine.session.serverSynced && !engine.session.protocolMismatch);
     }
 
-    // 尝试将原版断线流程挂载到断线确认屏障以等待服务端回执
-    public static boolean deferDisconnect(Runnable close) {
-        return engine != null && engine.session.deferDisconnect(close);
-    }
-
-    // 死亡重生后在渲染主线程清空皮肤脏污与气候状态，保留穿戴外护甲记录
+    // 死亡重生后在渲染主线程清空本地皮肤脏污与气候状态并重置位移参考点
     public static void onRespawnAfterDeath() {
         Minecraft client = Minecraft.getInstance();
 
@@ -91,19 +89,22 @@ public final class ClientRuntime {
         ensureEngine().session.receive(data);
     }
 
-    // 进入 PLAY 阶段时按底层 Connection 身份判断：新连接则重置，代理服同连接重入则保留状态
+    // 进入 PLAY 阶段时完整重置状态并主动敲门，修复代理服同连接切子服串号问题
     public static void onJoin(Connection connection) {
         if (rules != null) rules.invalidateCache();
         if (sessionConnection != connection) {
             reset("new network connection");
             sessionConnection = connection;
+            ensureEngine().session.onPlayEnter();
         } else if (engine != null) {
-            LOG.info("Preserving DirtyShoe state across PLAY re-entry on the same connection");
-            engine.teleport();
+            LOG.info("Resetting DirtyShoe session across PLAY re-entry on the same connection");
+            engine.resetForServerSwitch();
+        } else {
+            ensureEngine().session.onPlayEnter();
         }
     }
 
-    // 仅当底层网络连接真正断开时才清理会话，避免代理服重配置期间退出 PLAY 阶段被误清
+    // 仅当底层网络连接真正断开时才清理会话，避免代理服重配置间隙误释放
     public static void onDisconnect(Connection connection) {
         if (connection == sessionConnection && !connection.isConnected()) {
             reset("network disconnected");
@@ -116,13 +117,8 @@ public final class ClientRuntime {
         if (sessionConnection != null) onDisconnect(sessionConnection);
     }
 
-    // 每客户端 tick 推进断线屏障、检测连接存活并驱动物理引擎步进
+    // 每客户端 tick 检测连接存活并驱动引擎更新
     public static void onClientTick(Minecraft client) {
-        if (engine != null) {
-            // 单人暂停界面下关闭暂停屏，让集成服务端恢复 tick 以处理最终同步
-            if (engine.session.disconnectPending() && client.getSingleplayerServer() != null) client.setScreen(null);
-            engine.session.tickDisconnect();
-        }
         if (sessionConnection != null) onDisconnect(sessionConnection);
         else if (engine != null && client.getConnection() == null) reset("no active session");
         // 代理重配置间隙可能短时残留旧玩家引用，必须确认连接仍处于活跃状态

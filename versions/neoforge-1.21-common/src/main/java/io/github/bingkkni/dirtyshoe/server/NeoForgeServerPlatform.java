@@ -3,6 +3,7 @@ package io.github.bingkkni.dirtyshoe.server;
 import io.github.bingkkni.dirtyshoe.GameAccess;
 import io.github.bingkkni.dirtyshoe.core.protocol.DirtyPermission;
 import io.github.bingkkni.dirtyshoe.network.DirtyShoePayload;
+import java.nio.file.Path;
 import java.util.EnumMap;
 import java.util.Map;
 import net.minecraft.server.level.ServerLevel;
@@ -10,6 +11,7 @@ import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.world.level.Level;
 import net.neoforged.bus.api.EventPriority;
 import net.neoforged.bus.api.IEventBus;
+import net.neoforged.fml.loading.FMLPaths;
 import net.neoforged.neoforge.common.util.FakePlayer;
 import net.neoforged.neoforge.event.RegisterCommandsEvent;
 import net.neoforged.neoforge.event.entity.living.LivingDeathEvent;
@@ -87,6 +89,22 @@ public final class NeoForgeServerPlatform implements ServerPlatform {
                 if (adapter != null) adapter.onDimensionChanged(player);
             }
         });
+        bus.addListener(PlayerEvent.StartTracking.class, event -> {
+            DirtyShoeServer adapter;
+
+            if (event.getEntity() instanceof ServerPlayer player && event.getTarget() instanceof ServerPlayer target) {
+                adapter = DirtyShoeServer.get(player.level().getServer());
+                if (adapter != null) adapter.core.onStartTracking(player.getUUID(), target.getUUID());
+            }
+        });
+        bus.addListener(PlayerEvent.StopTracking.class, event -> {
+            DirtyShoeServer adapter;
+
+            if (event.getEntity() instanceof ServerPlayer player && event.getTarget() instanceof ServerPlayer target) {
+                adapter = DirtyShoeServer.get(player.level().getServer());
+                if (adapter != null) adapter.core.onStopTracking(player.getUUID(), target.getUUID());
+            }
+        });
         // 以 LOWEST 优先级监听死亡事件，确保免死图腾或其他模组取消死亡时不会误清玩家脏污
         bus.addListener(EventPriority.LOWEST, LivingDeathEvent.class, event -> {
             if (!event.isCanceled() && event.getEntity() instanceof ServerPlayer player) {
@@ -100,6 +118,12 @@ public final class NeoForgeServerPlatform implements ServerPlatform {
             DirtyShoeServer adapter = DirtyShoeServer.get(event.getServer());
             if (adapter != null) adapter.tick();
         });
+    }
+
+    // 返回 NeoForge FML 提供的配置目录路径
+    @Override
+    public Path configDir() {
+        return FMLPaths.CONFIGDIR.get();
     }
 
     // 通过 NeoForge FakePlayer 基类与底层连接完整性过滤假人实体

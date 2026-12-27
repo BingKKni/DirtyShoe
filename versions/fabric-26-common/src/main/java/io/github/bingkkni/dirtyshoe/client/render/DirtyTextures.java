@@ -181,7 +181,7 @@ public final class DirtyTextures implements AutoCloseable {
         }
     }
 
-    // 读取护甲装备模型多层贴图与染色信息，采样生成护甲遮罩与有效原色
+    // 读取护甲装备模型多层贴图与染色信息，校验 2:1 比例并按 Alpha 混合生成护甲遮罩与有效原色
     private void prepareEquipment(
         PlayerRenderEntry entry,
         ItemStack stack,
@@ -193,7 +193,19 @@ public final class DirtyTextures implements AutoCloseable {
         int dye;
         int color;
         int sampled;
+        int srcA;
+        int srcR;
+        int srcG;
+        int srcB;
+        int dst;
+        int dstA;
+        int outA;
+        int outR;
+        int outG;
+        int outB;
+        float alpha;
         boolean anyLoaded = false;
+        boolean nonStandard = false;
         String slotKey;
         String signature;
         EquipmentClientInfo.LayerType type;
@@ -205,7 +217,6 @@ public final class DirtyTextures implements AutoCloseable {
         slotKey = slot.getName();
         signature = piece.id() + "/" + assetId + "/" + dye + "/" + System.identityHashCode(piece.soil());
         if (piece.soil().sampled && signature.equals(entry.preparedEquipment.get(slotKey))) return;
-        entry.preparedEquipment.put(slotKey, signature);
         type = slot == EquipmentSlot.LEGS ? EquipmentClientInfo.LayerType.HUMANOID_LEGGINGS : EquipmentClientInfo.LayerType.HUMANOID;
         for (var layer : info.getLayers(type)) {
             if (layer.usePlayerTexture()) continue;
@@ -215,6 +226,11 @@ public final class DirtyTextures implements AutoCloseable {
             if (color == 0) continue;
             image = image(layer.getTextureLocation(type));
             if (image == null) continue;
+            // 非标准 2:1 护甲贴图跳过覆盖层绘制，防止异形模组护甲 UV 错位
+            if (image.getWidth() < 64 || image.getWidth() != image.getHeight() * 2) {
+                nonStandard = true;
+                continue;
+            }
             if (!anyLoaded) {
                 Arrays.fill(piece.soil().original, 0);
                 anyLoaded = true;
@@ -223,18 +239,38 @@ public final class DirtyTextures implements AutoCloseable {
                 pixel = LegPixel.ALL.get(i);
                 // 将护甲纹理坐标映射到腿部像素
                 sampled = TexturePixels.sample(image, pixel.armorU(), 16 + pixel.v(), 64, 32);
-                if (ARGB.alpha(sampled) < SoilLayer.Const.MIN_ALPHA) continue;
-                // 按染色通道比例调制护甲原像素颜色
-                piece.soil().original[i] = ARGB.color(
-                    ARGB.alpha(sampled),
-                    ARGB.red(sampled) * ARGB.red(color) / 255,
-                    ARGB.green(sampled) * ARGB.green(color) / 255,
-                    ARGB.blue(sampled) * ARGB.blue(color) / 255
-                );
+                srcA = ARGB.alpha(sampled);
+                if (srcA < SoilLayer.Const.MIN_ALPHA) continue;
+                // 按染色通道比例调制当前层像素颜色
+                srcR = ARGB.red(sampled) * ARGB.red(color) / 255;
+                srcG = ARGB.green(sampled) * ARGB.green(color) / 255;
+                srcB = ARGB.blue(sampled) * ARGB.blue(color) / 255;
+                dst = piece.soil().original[i];
+                dstA = ARGB.alpha(dst);
+                if (dstA < SoilLayer.Const.MIN_ALPHA || srcA >= 255) {
+                    piece.soil().original[i] = ARGB.color(Math.max(dstA, srcA), srcR, srcG, srcB);
+                } else {
+                    // 按源层透明度比例混合重叠护甲颜色并保留最大不透明度
+                    alpha = srcA / 255.0f;
+                    outA = Math.max(dstA, srcA);
+                    outR = Math.round(ARGB.red(dst) * (1.0f - alpha) + srcR * alpha);
+                    outG = Math.round(ARGB.green(dst) * (1.0f - alpha) + srcG * alpha);
+                    outB = Math.round(ARGB.blue(dst) * (1.0f - alpha) + srcB * alpha);
+                    piece.soil().original[i] = ARGB.color(outA, outR, outG, outB);
+                }
             }
         }
-        piece.soil().sampled = anyLoaded;
-        if (anyLoaded) piece.soil().version++;
+        if (anyLoaded) {
+            piece.soil().sampled = true;
+            piece.soil().version++;
+            entry.preparedEquipment.put(slotKey, signature);
+        } else if (nonStandard) {
+            // 全层均为非标准比例时清空有效遮罩，使渲染阶段安全跳过该护甲覆盖层
+            Arrays.fill(piece.soil().original, 0);
+            piece.soil().sampled = true;
+            piece.soil().version++;
+            entry.preparedEquipment.put(slotKey, signature);
+        }
     }
 
     // 缓存护甲原图与未命中结果，资源重载时统一失效
@@ -400,7 +436,6 @@ public final class DirtyTextures implements AutoCloseable {
         prepareEquipment(entry, stack, piece, eq.slot(), eq.assetId().get().identifier(), assetInfo);
         soil = piece.soil();
         if (!soil.hasVisibleSoil()) return;
-        humanoid.setupAnim(state);
         for (int leg = 0; leg < 2; leg++) {
             key = eq.slot().getName() + "/" + leg;
             g = entry.generated.get(key);

@@ -4,9 +4,6 @@
   "compatibilityLevel": "JAVA_25",
   "client": [
     "ModelPartAccess",
-    "ClientDisconnectMixin",
-    "LevelDisconnectMixin",
-    "EquipmentFlushMixin",
     "AvatarRendererAccess",
     "AvatarRendererMixin",
     "EquipmentLayerMixin",

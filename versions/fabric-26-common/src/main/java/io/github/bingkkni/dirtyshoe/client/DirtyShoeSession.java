@@ -2,31 +2,24 @@ package io.github.bingkkni.dirtyshoe.client;
 
 import io.github.bingkkni.dirtyshoe.DirtyShoeClient;
 import io.github.bingkkni.dirtyshoe.core.physics.RemotePlayerState;
-import io.github.bingkkni.dirtyshoe.core.physics.SurfaceRules;
+import io.github.bingkkni.dirtyshoe.core.physics.SkinMask;
 import io.github.bingkkni.dirtyshoe.core.protocol.DirtyShoeCodec;
 import io.github.bingkkni.dirtyshoe.core.protocol.DirtyShoeProtocol;
-import io.github.bingkkni.dirtyshoe.core.server.DirtyShoeServerCore;
-import io.github.bingkkni.dirtyshoe.core.session.CommandInput;
-import io.github.bingkkni.dirtyshoe.core.session.DisconnectBarrier;
+import io.github.bingkkni.dirtyshoe.core.session.DirtyMessages;
 import io.github.bingkkni.dirtyshoe.core.storage.AtomicFiles;
 import io.github.bingkkni.dirtyshoe.core.storage.ClientLocalStorage;
 import io.github.bingkkni.dirtyshoe.network.DirtyShoePayload;
 import java.io.IOException;
-import java.util.Objects;
 import java.util.UUID;
 import net.fabricmc.fabric.api.client.networking.v1.ClientPlayNetworking;
 import net.fabricmc.loader.api.FabricLoader;
 import net.minecraft.client.Minecraft;
-import net.minecraft.network.chat.Component;
-import net.minecraft.server.MinecraftServer;
-import net.minecraft.world.entity.EquipmentSlot;
 
-// Fabric 26.x 客户端会话层：生命周期绑定网络连接，协调双端协议同步、本地缓存、指令执行与断线屏障
+// Fabric 26.x 客户端双模会话层：双端模式下仅作为权威表现层，单边模式下管理本地缓存与指令
 public final class DirtyShoeSession {
-    // 本地载入等待、定期上报与本地自动保存周期常量
+    // 本地载入延迟与自动保存周期常量
     public static final class Const {
         public static final int LOCAL_LOAD_DELAY_TICKS = 20; // 等待服务端握手超时后切换本地模式的延迟 tick 数
-        public static final int SYNC_INTERVAL_TICKS = 10; // 双端模式下定期检查变更并上报的间隔 tick 数
         public static final int LOCAL_AUTOSAVE_TICKS = 600; // 单边模式下异步落盘本地缓存的间隔 tick 数
 
         private Const() {}
@@ -37,43 +30,42 @@ public final class DirtyShoeSession {
         FabricLoader.getInstance().getGameDir(),
         DirtyShoeClient.LOG::warn
     );
-    private final DisconnectBarrier disconnectBarrier = new DisconnectBarrier();
     public boolean serverSynced;
-    private boolean restored;
+    public boolean protocolMismatch;
     private boolean localLoaded;
     private boolean dead;
+    private boolean helloSent;
     private int ticks;
     private String address;
     private UUID uuid;
+    private SkinMask lastSentMask;
     private DirtyShoeCodec.ClientServerPersistenceData lastLocal;
-    private final ClientUpload upload = new ClientUpload();
-    private String lastBoots;
-    private String lastLegs;
 
     // 绑定客户端物理引擎实例
     public DirtyShoeSession(DirtyShoeEngine engine) {
         this.engine = engine;
     }
 
-    // 远端多人断线时将关闭流程暂挂到断线确认屏障，单人集成服由 beforeDisconnect 直接投递
-    public boolean deferDisconnect(Runnable close) {
-        if (Minecraft.getInstance().getSingleplayerServer() != null) return false;
-        if (!serverSynced || !restored || dead || !connected()) return false;
-        return disconnectBarrier.defer(
-            close,
-            () -> flush(true),
-            () -> send(new DirtyShoeProtocol.ClientHello(DirtyShoeProtocol.Const.PROTOCOL_VERSION))
-        );
-    }
-
-    // 判断当前是否存在挂起的断线确认屏障
-    public boolean disconnectPending() {
-        return disconnectBarrier.pending();
-    }
-
-    // 每客户端 tick 轮询断线屏障并调度放行
-    public void tickDisconnect() {
-        disconnectBarrier.tick(connected(), Minecraft.getInstance()::execute);
+    // 同连接重入 PLAY（如代理切换子服）时重置全部会话标志与视觉/装备缓存
+    public void resetForPlayReentry() {
+        serverSynced = false;
+        protocolMismatch = false;
+        localLoaded = false;
+        dead = false;
+        helloSent = false;
+        ticks = 0;
+        address = null;
+        uuid = null;
+        lastSentMask = null;
+        lastLocal = null;
+        engine.soil.clearSkinOnly();
+        engine.climate.clear();
+        engine.soil.boots = null;
+        engine.soil.leggings = null;
+        engine.remoteVisuals.clear();
+        engine.equipment.clear();
+        engine.textures.close();
+        engine.teleport();
     }
 
     // 检查底层网络连接是否仍保持连通
@@ -83,57 +75,86 @@ public final class DirtyShoeSession {
         return mc.getConnection() != null && mc.getConnection().getConnection().isConnected();
     }
 
-    // 检查当前加载器的发送通道，未就绪时保留待重试状态
-    private boolean sendBytes(byte[] bytes) {
-        if (!ClientPlayNetworking.canSend(DirtyShoePayload.TYPE)) return false;
-        ClientPlayNetworking.send(new DirtyShoePayload(bytes));
-        return true;
-    }
+    // 编码并发送客户端上行协议消息，通道未就绪时返回 false 以便后续重试
+    public boolean send(DirtyShoeProtocol.Message message) {
+        byte[] bytes;
 
-    // 编码并发送握手或指令请求
-    public void send(DirtyShoeProtocol.Message message) {
-        if (!connected()) return;
+        if (!connected() || !ClientPlayNetworking.canSend(DirtyShoePayload.TYPE)) return false;
         try {
-            sendBytes(DirtyShoeProtocol.encode(message));
+            bytes = DirtyShoeProtocol.encode(message);
+            ClientPlayNetworking.send(new DirtyShoePayload(bytes));
+            return true;
         } catch (IOException | RuntimeException ex) {
-            DirtyShoeClient.LOG.warn("Cannot send DirtyShoe state", ex);
+            DirtyShoeClient.LOG.warn("Cannot send DirtyShoe message", ex);
+            return false;
         }
     }
 
-    // 解码并穷举分发服务端发来的全部 DirtyShoe 协议消息
+    // 采集已就绪皮肤的轻量遮罩，皮肤尚未采样完成时返回 null
+    private SkinMask currentSkinMask() {
+        if (!engine.soil.inner.sampled || !engine.soil.outer.sampled) return null;
+        return SkinMask.capture(engine.soil);
+    }
+
+    // 主动向服务端发送 ClientHello 敲门包并附带可选初始皮肤遮罩
+    public void sendHello() {
+        SkinMask mask;
+
+        if (protocolMismatch || !connected()) return;
+        mask = currentSkinMask();
+        if (send(new DirtyShoeProtocol.ClientHello(DirtyShoeProtocol.Const.PROTOCOL_VERSION, mask))) {
+            helloSent = true;
+            if (mask != null) lastSentMask = mask;
+        }
+    }
+
+    // 在权威模式下检测皮肤采样、换肤或裤腿开关变化并轻量上报 SkinUpdate
+    public void sendSkinIfChanged() {
+        SkinMask mask;
+
+        if (!serverSynced || protocolMismatch || dead || !connected()) return;
+        mask = currentSkinMask();
+        if (mask == null || mask.equals(lastSentMask)) return;
+        if (send(new DirtyShoeProtocol.SkinUpdate(mask))) lastSentMask = mask;
+    }
+
+    // 解码并穷举分发服务端下发的全部 v2 协议消息
     public void receive(byte[] data) {
         try {
             switch (DirtyShoeProtocol.decode(data)) {
                 case DirtyShoeProtocol.ServerHello hello -> handleServerHello(hello);
-                case DirtyShoeProtocol.RestoreSelf restore -> handleRestoreSelf(restore);
-                case DirtyShoeProtocol.ArmorData armor -> handleArmorData(armor);
+                case DirtyShoeProtocol.SelfState self -> handleSelfState(self);
                 case DirtyShoeProtocol.RemoteVisual visual -> handleRemoteVisual(visual);
                 case DirtyShoeProtocol.RemoteClear clear -> handleRemoteClear(clear);
-                case DirtyShoeProtocol.CommandResult result -> handleCommandResult(result);
                 case DirtyShoeProtocol.ClientHello ignored -> {}
-                case DirtyShoeProtocol.SyncSelf ignored -> {}
-                case DirtyShoeProtocol.CommandAction ignored -> {}
+                case DirtyShoeProtocol.SkinUpdate ignored -> {}
             }
         } catch (IOException | RuntimeException ex) {
             DirtyShoeClient.LOG.warn("Invalid DirtyShoe server message", ex);
         }
     }
 
-    // 处理服务端握手通告：校验协议版本、切入双端同步模式并回复客户端握手包
+    // 处理服务端握手通告：版本不匹配时软降级不踢下线，版本一致时进入权威表现层模式
     private void handleServerHello(DirtyShoeProtocol.ServerHello hello) {
         if (hello.protocolVersion() != DirtyShoeProtocol.Const.PROTOCOL_VERSION) {
-            Minecraft.getInstance().getConnection().getConnection().disconnect(
-                Component.literal(DirtyShoeServerCore.Const.REQUIRED_MOD_REASON)
-            );
+            if (!protocolMismatch) {
+                protocolMismatch = true;
+                serverSynced = false;
+                localLoaded = false;
+                lastLocal = null;
+                lastSentMask = null;
+                engine.remoteVisuals.clear();
+                engine.equipment.clear();
+                DirtyCommands.tellRaw(DirtyMessages.protocolMismatch(DirtyCommands.translator()));
+            }
             return;
         }
         if (!serverSynced) {
-            // 首次确认服务端支持模组时清空单边残留状态，等待服务端下发权威快照
             serverSynced = true;
-            restored = false;
+            protocolMismatch = false;
             localLoaded = false;
             lastLocal = null;
-            upload.reset();
+            lastSentMask = null;
             engine.soil.clearSkinOnly();
             engine.climate.clear();
             engine.soil.boots = null;
@@ -142,32 +163,34 @@ public final class DirtyShoeSession {
             engine.remoteVisuals.clear();
             engine.teleport();
         }
-        send(new DirtyShoeProtocol.ClientHello(DirtyShoeProtocol.Const.PROTOCOL_VERSION));
+        sendHello();
     }
 
-    // 应用服务端权威玩家快照与已穿戴护甲水合数据，并确认断线屏障
-    private void handleRestoreSelf(DirtyShoeProtocol.RestoreSelf restore) {
-        if (!serverSynced) return;
-        restore.playerData().applyTo(engine.soil, engine.climate);
-        for (var entry : restore.armorById().entrySet()) {
-            engine.equipment.hydrate(entry.getKey(), entry.getValue());
-        }
-        restored = true;
-        upload.reset();
-        engine.teleport();
-        disconnectBarrier.acknowledge();
+    // 应用服务端下发的自身气候快照与当前地面及综合倍率指标
+    private void handleSelfState(DirtyShoeProtocol.SelfState state) {
+        if (!serverSynced || protocolMismatch) return;
+        engine.climate.restore(state.climate());
+        engine.ground = state.ground();
+        engine.currentMultiplier = state.currentMultiplier();
     }
 
-    // 增量水合服务端下发的单件护甲脏污数据
-    private void handleArmorData(DirtyShoeProtocol.ArmorData armor) {
-        if (serverSynced) engine.equipment.hydrate(armor.armorId(), armor.soil());
-    }
-
-    // 创建或就地更新指定远端玩家的视觉脏污缓存
+    // 应用服务端下发的自身或视野内其他玩家的可视脏污层与护甲视觉
     private void handleRemoteVisual(DirtyShoeProtocol.RemoteVisual visual) {
+        Minecraft mc = Minecraft.getInstance();
         RemotePlayerState existing;
 
-        if (!serverSynced) return;
+        if (!serverSynced || protocolMismatch) return;
+        if (mc.player != null && mc.player.getUUID().equals(visual.playerUuid())) {
+            engine.soil.armorCheck = visual.armorCheck();
+            engine.soil.inner.copyVisualIfChanged(visual.innerVisual());
+            engine.soil.outer.copyVisualIfChanged(visual.outerVisual());
+            if (visual.bootsId() != null) engine.equipment.applyRemoteArmor(visual.bootsId(), visual.bootsVisual());
+            if (visual.leggingsId() != null) engine.equipment.applyRemoteArmor(visual.leggingsId(), visual.leggingsVisual());
+            engine.equipment.tick(mc);
+            engine.textures.prepare(engine.soil, engine.equipment, false);
+            engine.textures.rebuildLocalSkin(engine.soil);
+            return;
+        }
         existing = engine.remoteVisuals.get(visual.playerUuid());
         if (existing != null) existing.update(visual);
         else engine.remoteVisuals.put(visual.playerUuid(), new RemotePlayerState(visual));
@@ -175,42 +198,31 @@ public final class DirtyShoeSession {
 
     // 移除指定远端玩家的视觉数据与动态贴图缓存
     private void handleRemoteClear(DirtyShoeProtocol.RemoteClear clear) {
-        if (!serverSynced) return;
+        if (!serverSynced || protocolMismatch) return;
         engine.remoteVisuals.remove(clear.playerUuid());
         engine.textures.removePlayer(clear.playerUuid());
     }
 
-    // 处理服务端返回的指令鉴权结果：放行则在本地应用并同步回传，拒绝则给出本地化提示
-    private void handleCommandResult(DirtyShoeProtocol.CommandResult result) {
-        if (!serverSynced) return;
-        if (result.success()) {
-            if (!CommandInput.isValidAction(result.actionType(), result.doubleValue(), result.intValue())) return;
-            if (apply(result.actionType(), result.doubleValue(), result.intValue(), result.boolValue())) {
-                flush(false);
-            }
-        } else {
-            DirtyCommands.tell(
-                DirtyShoeServerCore.Const.DENIED.equals(result.message())
-                    ? DirtyCommands.tr("dirtyshoe.command.denied")
-                    : result.message()
-            );
-        }
-    }
-
-    // 模拟步进前调用：握手超时后载入本地缓存并处理死亡清污，返回本 tick 是否允许模拟
+    // 模拟步进前调用：补发敲门包、超时后载入本地缓存并处理死亡清污，返回本 tick 是否允许本地模拟
     public boolean beforeTick(Minecraft mc) {
         boolean dying;
         DirtyShoeCodec.ClientServerPersistenceData saved;
 
         ticks++;
-        if (uuid == null) {
+        if (uuid == null && mc.player != null) {
             uuid = mc.player.getUUID();
             address = mc.getCurrentServer() != null
                 ? mc.getCurrentServer().ip
-                : AtomicFiles.formatSocketAddress(mc.getConnection().getConnection().getRemoteAddress());
+                : mc.getConnection() != null
+                    ? AtomicFiles.formatSocketAddress(mc.getConnection().getConnection().getRemoteAddress())
+                    : "unknown";
+        }
+        if (!helloSent && !serverSynced && !protocolMismatch && mc.getSingleplayerServer() == null) {
+            sendHello();
         }
         // 连接远端服务器等待超时未收到握手时，判定为无本模组服务端并载入客户端本地缓存
-        if (!serverSynced && !localLoaded && ticks >= Const.LOCAL_LOAD_DELAY_TICKS && mc.getSingleplayerServer() == null) {
+        if (!serverSynced && !protocolMismatch && !localLoaded
+                && ticks >= Const.LOCAL_LOAD_DELAY_TICKS && mc.getSingleplayerServer() == null) {
             saved = storage.load(address, uuid);
             if (saved != null) {
                 saved.player().applyTo(engine.soil, engine.climate);
@@ -219,51 +231,21 @@ public final class DirtyShoeSession {
             localLoaded = true;
             engine.teleport();
         }
-        dying = mc.player.isDeadOrDying();
+        dying = mc.player != null && mc.player.isDeadOrDying();
         if (dying && !dead) {
             engine.soil.clearSkinOnly();
             engine.climate.clear();
             engine.teleport();
         }
         dead = dying;
-        // 在自然物理改变权威层前回显，复用原同步消息确认装备版本
-        if (engine.equipment.echoPending && !dead && restored) flush(true);
-        return !disconnectBarrier.pending() && !dying && (serverSynced ? restored : localLoaded);
+        return !dying && !serverSynced && !protocolMismatch && localLoaded;
     }
 
-    // 模拟步进后调用：双端模式检测换装或定周期上报，单边模式定期异步保存本地缓存
+    // 模拟步进后调用：仅在单边模式下定期异步保存本地缓存
     public void afterTick(Minecraft mc) {
-        boolean changed;
-        String bid;
-        String lid;
-        EquipmentTracker.Piece boots;
-        EquipmentTracker.Piece legs;
-
-        if (serverSynced && restored) {
-            boots = engine.equipment.equipped(mc.player.getItemBySlot(EquipmentSlot.FEET));
-            legs = engine.equipment.equipped(mc.player.getItemBySlot(EquipmentSlot.LEGS));
-            bid = boots == null ? null : boots.id();
-            lid = legs == null ? null : legs.id();
-            changed = !Objects.equals(bid, lastBoots) || !Objects.equals(lid, lastLegs);
-            // 换装立即上报，其他变化按同步间隔合并
-            if (changed || ticks % Const.SYNC_INTERVAL_TICKS == 0) flush(changed);
-            lastBoots = bid;
-            lastLegs = lid;
-        } else if (localLoaded && ticks % Const.LOCAL_AUTOSAVE_TICKS == 0) {
+        if (!serverSynced && !protocolMismatch && localLoaded && ticks % Const.LOCAL_AUTOSAVE_TICKS == 0) {
             captureLocal();
             saveLocalAsync();
-        }
-    }
-
-    // 通过去重指纹检查状态变化，仅在变动或强制模式下将最新状态上报服务端
-    public void flush(boolean force) {
-        Minecraft mc = Minecraft.getInstance();
-
-        if (!serverSynced || !restored || dead || mc.player == null || !connected()) return;
-        try {
-            upload.flush(mc, engine, force, this::sendBytes);
-        } catch (IOException | RuntimeException ex) {
-            DirtyShoeClient.LOG.warn("Cannot upload DirtyShoe state", ex);
         }
     }
 
@@ -280,110 +262,63 @@ public final class DirtyShoeSession {
 
     // 异步保存本地缓存，避免周期性写盘阻塞渲染线程
     private void saveLocalAsync() {
-        if (!serverSynced && localLoaded && uuid != null && address != null && lastLocal != null) {
+        if (!serverSynced && !protocolMismatch && localLoaded && uuid != null && address != null && lastLocal != null) {
             storage.saveAsync(address, uuid, lastLocal);
         }
     }
 
-    // 同步保存本地缓存，确保断线前落盘完成
+    // 同步保存本地缓存，确保单边模式断线前落盘完成
     private void saveLocalSync() {
-        if (!serverSynced && localLoaded && uuid != null && address != null && lastLocal != null) {
+        if (!serverSynced && !protocolMismatch && localLoaded && uuid != null && address != null && lastLocal != null) {
             storage.save(address, uuid, lastLocal);
         }
     }
 
-    // 断线或退世界前执行最终冲刷：单人集成服直接派发到服务端线程，多人则强制发包，单边则同步落盘
+    // 断线或关闭引擎前仅在单边模式下同步落盘本地缓存
     public void beforeDisconnect() {
-        Minecraft mc = Minecraft.getInstance();
-        MinecraftServer server = mc.getSingleplayerServer();
-
-        if (serverSynced) {
-            if (server != null && restored && !dead && mc.player != null) {
-                try {
-                    upload.submitFinal(mc, engine, server);
-                } catch (IOException | RuntimeException ex) {
-                    DirtyShoeClient.LOG.warn("Cannot flush singleplayer DirtyShoe state", ex);
-                }
-            } else {
-                flush(true);
-            }
-        } else if (localLoaded) {
+        if (!serverSynced && !protocolMismatch && localLoaded) {
             captureLocal();
             saveLocalSync();
         }
     }
 
-    // 处理指令请求：双端模式发往服务端鉴权，单边模式直接在本地执行
-    public void command(byte type, double value, int level, boolean enabled) {
-        if (serverSynced) {
-            if (!restored) {
-                DirtyCommands.tell(DirtyCommands.tr("dirtyshoe.command.wait_sync"));
-                return;
-            }
-            send(new DirtyShoeProtocol.CommandAction(type, value, level, enabled));
-        } else {
-            apply(type, value, level, enabled);
-        }
-    }
+    // 执行单边本地指令并通过无前缀 DirtyMessages 输出反馈
+    public void command(int type, double value, int level, boolean enabled) {
+        DirtyMessages.Translator tr = DirtyCommands.translator();
+        boolean wet;
 
-    // 在本地引擎应用已通过鉴权的指令动作，返回是否修改了需上报的状态
-    private boolean apply(byte type, double value, int level, boolean enabled) {
-        String name;
-
-        return switch (type) {
-            case DirtyShoeProtocol.Action.HELP -> {
-                DirtyCommands.printMenu();
-                yield false;
-            }
-            case DirtyShoeProtocol.Action.CURRENT -> {
-                DirtyCommands.printCurrent(engine);
-                yield false;
-            }
-            case DirtyShoeProtocol.Action.SET_COVERAGE -> {
+        if (serverSynced || protocolMismatch) return;
+        switch (type) {
+            case DirtyCommands.LocalAction.HELP -> DirtyCommands.printMenu();
+            case DirtyCommands.LocalAction.CURRENT -> DirtyCommands.printCurrent(engine);
+            case DirtyCommands.LocalAction.SET_COVERAGE -> {
                 engine.soil.setCoverage(value);
-                engine.equipment.markEquippedModified();
-                DirtyCommands.tell(DirtyCommands.tr("dirtyshoe.command.set_coverage", SurfaceRules.pct(value)));
-                yield true;
+                DirtyCommands.tellRaw(DirtyMessages.setCoverage(tr, value));
             }
-            case DirtyShoeProtocol.Action.SET_CONCENTRATION -> {
+            case DirtyCommands.LocalAction.SET_CONCENTRATION -> {
                 if (!engine.soil.setConcentration(value)) {
-                    DirtyCommands.tell(DirtyCommands.tr("dirtyshoe.command.no_stain"));
-                    yield false;
+                    DirtyCommands.tellRaw(DirtyMessages.noStain(tr));
+                    return;
                 }
-                engine.equipment.markEquippedModified();
-                DirtyCommands.tell(DirtyCommands.tr("dirtyshoe.command.set_concentration", SurfaceRules.pct(value)));
-                yield true;
+                DirtyCommands.tellRaw(DirtyMessages.setConcentration(tr, value));
             }
-            case DirtyShoeProtocol.Action.EFFECT_WET, DirtyShoeProtocol.Action.EFFECT_DRY -> {
-                (type == DirtyShoeProtocol.Action.EFFECT_WET ? engine.climate.wetCommand : engine.climate.dryCommand).set(level, value);
+            case DirtyCommands.LocalAction.EFFECT_WET, DirtyCommands.LocalAction.EFFECT_DRY -> {
+                wet = type == DirtyCommands.LocalAction.EFFECT_WET;
+                (wet ? engine.climate.wetCommand : engine.climate.dryCommand).set(level, value);
                 engine.climate.refresh();
-                name = DirtyCommands.tr(type == DirtyShoeProtocol.Action.EFFECT_WET ? "effect.dirtyshoe.wet" : "effect.dirtyshoe.dry");
-                if (level == 0) {
-                    DirtyCommands.tell(DirtyCommands.tr("dirtyshoe.command.effect_cleared", name));
-                } else {
-                    DirtyCommands.tell(DirtyCommands.tr(
-                        "dirtyshoe.command.effect_set",
-                        name,
-                        level,
-                        value < 0.0
-                            ? DirtyCommands.tr("dirtyshoe.duration.permanent")
-                            : DirtyCommands.tr("dirtyshoe.duration.seconds", (long) Math.round(value))
-                    ));
-                }
-                yield true;
+                DirtyCommands.tellRaw(DirtyMessages.effectResult(tr, wet, level, value));
             }
-            case DirtyShoeProtocol.Action.ARMOR_CHECK -> {
+            case DirtyCommands.LocalAction.ARMOR_CHECK -> {
                 engine.setArmorCheck(enabled);
                 // 异步保存配置文件，写盘失败时切回客户端主线程提示用户
                 engine.rules.saveArmorCheckAsync(enabled).thenAccept(saved -> {
                     if (!saved) {
-                        Minecraft.getInstance().execute(() -> DirtyCommands.tell(DirtyCommands.tr("dirtyshoe.command.save_failed")));
+                        Minecraft.getInstance().execute(() -> DirtyCommands.tellRaw(DirtyMessages.saveFailed(tr)));
                     }
                 });
-                DirtyCommands.tell(DirtyCommands.tr(enabled ? "dirtyshoe.command.armor_enabled" : "dirtyshoe.command.armor_disabled"));
-                yield true;
+                DirtyCommands.tellRaw(DirtyMessages.armorChanged(tr, enabled));
             }
-            default -> false;
-        };
+            default -> {}
+        }
     }
 }

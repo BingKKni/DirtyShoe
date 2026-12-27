@@ -7,10 +7,14 @@ import it.unimi.dsi.fastutil.objects.Reference2DoubleOpenHashMap;
 import java.nio.file.Path;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
+import net.minecraft.core.BlockPos;
 import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.core.registries.Registries;
+import net.minecraft.tags.BlockTags;
 import net.minecraft.tags.TagKey;
+import net.minecraft.world.level.Level;
 import net.minecraft.world.level.block.Block;
+import net.minecraft.world.level.block.Blocks;
 import net.minecraft.world.level.block.state.BlockState;
 
 // 1.21 地表沾灰倍率解析器，按自定义配置、方块标签与内置材质名称依次查找并缓存结果
@@ -48,6 +52,16 @@ public final class GroundRules {
         return config.armorCheck;
     }
 
+    // 获取配置中的虚拟状态图标显示开关
+    public boolean showHudEffects() {
+        return config.showHudEffects;
+    }
+
+    // 获取配置中的全局脏污速率倍率
+    public double dirtRateMultiplier() {
+        return config.dirtRateMultiplier;
+    }
+
     // 获取配置中视为浑水的生物群系 ID 集合
     public Set<String> dirtyWaterBiomes() {
         return config.dirtyWaterBiomes;
@@ -58,9 +72,36 @@ public final class GroundRules {
         return config.saveArmorCheckAsync(configDir, enabled, ClientRuntime.LOG::warn);
     }
 
+    // 重读配置文件并清空方块倍率缓存（供资源重载时调用）
+    public void reload() {
+        config.reload(configDir, ClientRuntime.LOG::warn);
+        factorCache.clear();
+    }
+
     // 清空方块倍率缓存（资源重载或重进服务器标签更新后调用）
     public void invalidateCache() {
         factorCache.clear();
+    }
+
+    // 优先检测脚底薄层方块，避免 getOnPos() 穿透地毯与薄雪
+    public double groundFactor(Level level, BlockPos feetPos, BlockPos onPos) {
+        BlockState feetState = level.getBlockState(feetPos);
+
+        return factor(isThinSurface(feetState) ? feetState : level.getBlockState(onPos));
+    }
+
+    // 判断脚底所在格是否为薄层表面方块
+    private static boolean isThinSurface(BlockState state) {
+        int colon;
+        String id;
+        String name;
+
+        if (state.isAir() || !state.getFluidState().isEmpty()) return false;
+        if (state.is(BlockTags.WOOL_CARPETS) || state.is(Blocks.MOSS_CARPET) || state.is(Blocks.SNOW)) return true;
+        id = BuiltInRegistries.BLOCK.getKey(state.getBlock()).toString();
+        colon = id.indexOf(':');
+        name = colon >= 0 ? id.substring(colon + 1) : id;
+        return name.equals("carpet") || name.endsWith("_carpet") || name.equals("leaf_litter") || name.equals("sculk_vein");
     }
 
     // 查询指定方块状态的沾灰倍率，命中引用哈希缓存时直接返回

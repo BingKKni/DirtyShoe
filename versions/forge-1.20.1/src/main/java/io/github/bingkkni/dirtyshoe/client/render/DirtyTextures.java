@@ -102,6 +102,12 @@ public final class DirtyTextures implements AutoCloseable {
     private final Map<UUID, PlayerRenderEntry> players = new HashMap<>();
     private final Map<ResourceLocation, RenderType> armorTypes = new HashMap<>();
     private int evictTicks;
+    private long skinGeneration;
+
+    // 返回本地玩家皮肤遮罩重采样的递增版本号，供权威模式按需上报 SkinUpdate
+    public long skinGeneration() {
+        return skinGeneration;
+    }
 
     // 供 AbstractClientPlayerMixin 查询当前是否处于读取原始皮肤路径的重入保护期
     public static boolean isReadingOriginalSkin() {
@@ -193,6 +199,9 @@ public final class DirtyTextures implements AutoCloseable {
                 }
                 state.inner.sampled = state.outer.sampled = true;
                 entry.sampledSoil = state;
+                if (DirtyShoeClient.engine() != null && state == DirtyShoeClient.engine().soil) {
+                    skinGeneration++;
+                }
             }
         }
     }

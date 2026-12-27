@@ -47,9 +47,25 @@ public final class GroundRules {
         return new GroundRules(dir, DirtyShoeConfig.load(dir, DirtyShoeClient.LOG::warn));
     }
 
+    // 就地重读配置文件并清空方块倍率缓存
+    public void reload() {
+        config.reload(configDir, DirtyShoeClient.LOG::warn);
+        factorCache.clear();
+    }
+
     // 获取配置中的护甲沾灰默认开关
     public boolean armorCheck() {
         return config.armorCheck;
+    }
+
+    // 获取配置中的虚拟状态效果显示开关
+    public boolean showHudEffects() {
+        return config.showHudEffects;
+    }
+
+    // 获取配置中的全局脏污沉积倍率
+    public double dirtRateMultiplier() {
+        return config.dirtRateMultiplier;
     }
 
     // 获取配置中视为浑水的生物群系集合

@@ -2,6 +2,7 @@ package io.github.bingkkni.dirtyshoe;
 
 import io.github.bingkkni.dirtyshoe.client.EquipmentTracker;
 import io.github.bingkkni.dirtyshoe.core.physics.SoilLayer;
+import io.github.bingkkni.dirtyshoe.core.protocol.DirtyShoeProtocol;
 import io.github.bingkkni.dirtyshoe.network.DirtyShoePayload;
 import io.github.bingkkni.dirtyshoe.server.DirtyShoeServer;
 import io.netty.buffer.Unpooled;
@@ -28,18 +29,22 @@ import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
-import static org.junit.jupiter.api.Assertions.assertSame;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
-// 验证游戏注册表、网络载荷和护甲身份的一致性
+// 验证 1.21 与 26.x 共有的注册表、裸字节网络载荷、护甲身份与服务端字节码隔离
 class FabricAdapterTest {
     // 服务端字节码检查清单
     private static final class Const {
-        private static final String[] SERVER_CLASSES = { // 需要隔离的公共入口与服务端类
+        private static final String[] SERVER_CLASSES = { // 必须存在的公共入口与服务端类
             "/io/github/bingkkni/dirtyshoe/DirtyShoeMod.class",
             "/io/github/bingkkni/dirtyshoe/server/DirtyShoeServer.class",
             "/io/github/bingkkni/dirtyshoe/network/DirtyShoePayload.class",
             "/io/github/bingkkni/dirtyshoe/network/DirtyShoePayload$1.class"
+        };
+        private static final String[] OPTIONAL_SERVER_CLASSES = { // 按实现拆分可选存在的嵌套类
+            "/io/github/bingkkni/dirtyshoe/network/DirtyShoePayload$2.class",
+            "/io/github/bingkkni/dirtyshoe/server/DirtyShoeServer$MotionState.class"
         };
         private static final String[] FORBIDDEN_REFS = { // 服务端禁止引用的客户端符号
             "net/minecraft/client/",
@@ -150,15 +155,20 @@ class FabricAdapterTest {
         }
     }
 
-    // 注册表缓冲区往返须保留载荷并完整消费输入
+    // 注册表缓冲区往返须保持裸字节无长度前缀并完整消费输入
     @Test
-    void payloadCodecIsLosslessOnRegistryBuffer() {
+    void payloadCodecIsLosslessRawBytesOnRegistryBuffer() {
         RegistryFriendlyByteBuf buf = new RegistryFriendlyByteBuf(Unpooled.buffer(), registries);
         byte[] bytes = {4, 1, 0, -1, 23};
+        byte[] wire;
         DirtyShoePayload decoded;
 
         try {
             DirtyShoePayload.CODEC.encode(buf, new DirtyShoePayload(bytes));
+            assertEquals(bytes.length, buf.readableBytes());
+            wire = new byte[buf.readableBytes()];
+            buf.getBytes(buf.readerIndex(), wire);
+            assertArrayEquals(bytes, wire);
             decoded = DirtyShoePayload.CODEC.decode(buf);
             assertArrayEquals(bytes, decoded.data());
             assertEquals("dirtyshoe:sync", decoded.type().id().toString());
@@ -168,33 +178,74 @@ class FabricAdapterTest {
         }
     }
 
-    // 已上传的脏装备在洗净后仍需上传空层
+    // 上行编解码器须按裸字节往返并拦截过短或触达上限的负载
     @Test
-    void uploadAllowsClearingPieceThatWasPreviouslyUploadedDirty() {
-        EquipmentTracker tracker = new EquipmentTracker();
-        EquipmentTracker.Piece piece = new EquipmentTracker.Piece("boot-clean-start", new SoilLayer());
+    void c2sCodecEnforcesLengthLimitAndRawBytes() {
+        byte[] valid = {DirtyShoeProtocol.Opcode.CLIENT_HELLO, 0, 0, 0, 0, 2, 0};
+        byte[] tooShort = {DirtyShoeProtocol.Opcode.CLIENT_HELLO};
+        byte[] oversized = new byte[DirtyShoeProtocol.Const.MAX_C2S_BYTES];
+        RegistryFriendlyByteBuf buf = new RegistryFriendlyByteBuf(Unpooled.buffer(), registries);
+        DirtyShoePayload decoded;
 
+        try {
+            DirtyShoePayload.C2S_CODEC.encode(buf, new DirtyShoePayload(valid));
+            assertEquals(valid.length, buf.readableBytes());
+            decoded = DirtyShoePayload.C2S_CODEC.decode(buf);
+            assertArrayEquals(valid, decoded.data());
+            assertEquals(0, buf.readableBytes());
+
+            buf.clear();
+            buf.writeBytes(tooShort);
+            assertThrows(RuntimeException.class, () -> DirtyShoePayload.C2S_CODEC.decode(buf));
+            assertThrows(RuntimeException.class, () -> DirtyShoePayload.C2S_CODEC.encode(buf, new DirtyShoePayload(tooShort)));
+
+            buf.clear();
+            buf.writeBytes(oversized);
+            assertThrows(RuntimeException.class, () -> DirtyShoePayload.C2S_CODEC.decode(buf));
+            assertThrows(RuntimeException.class, () -> DirtyShoePayload.C2S_CODEC.encode(buf, new DirtyShoePayload(oversized)));
+        } finally {
+            buf.release();
+        }
+    }
+
+    // 权威模式下护甲视觉缓存应正常切换模式并接受脏污写入与清空
+    @Test
+    void applyRemoteArmorSupportsServerModeUpdatesAndClearing() {
+        EquipmentTracker tracker = new EquipmentTracker();
+        SoilLayer dirty = new SoilLayer();
+
+        assertFalse(tracker.isServerMode());
         tracker.serverMode();
-        assertNull(tracker.upload(piece));
-        piece.soil().hit(0, SoilLayer.Const.DEFAULT_TINT_RGB, true);
-        assertSame(piece.soil(), tracker.upload(piece));
-        piece.soil().clear();
-        assertSame(piece.soil(), tracker.upload(piece));
+        assertTrue(tracker.isServerMode());
+        dirty.hit(0, SoilLayer.Const.DEFAULT_TINT_RGB, true);
+        tracker.applyRemoteArmor(null, dirty);
+        tracker.applyRemoteArmor(" ", dirty);
+        tracker.applyRemoteArmor("boot-remote-test", dirty);
+        tracker.applyRemoteArmor("boot-remote-test", null);
+        tracker.clear();
+        assertFalse(tracker.isServerMode());
+    }
+
+    // 从测试类路径扫描单类字节码确认无客户端引用
+    private void assertNoClientRefs(String path, boolean required) throws Exception {
+        String bytes;
+
+        try (var in = getClass().getResourceAsStream(path)) {
+            if (in == null) {
+                if (required) assertNotNull(null, "Missing class resource " + path);
+                return;
+            }
+            bytes = new String(in.readAllBytes(), StandardCharsets.ISO_8859_1);
+            for (String forbidden : Const.FORBIDDEN_REFS) {
+                assertFalse(bytes.contains(forbidden), path + " references " + forbidden);
+            }
+        }
     }
 
     // 从测试类路径检查服务端字节码隔离
     @Test
     void commonEntrypointAndServerBytecodeHaveNoClientDependencies() throws Exception {
-        String bytes;
-
-        for (String path : Const.SERVER_CLASSES) {
-            try (var in = getClass().getResourceAsStream(path)) {
-                assertNotNull(in, "Missing class resource " + path);
-                bytes = new String(in.readAllBytes(), StandardCharsets.ISO_8859_1);
-                for (String forbidden : Const.FORBIDDEN_REFS) {
-                    assertFalse(bytes.contains(forbidden), path + " references " + forbidden);
-                }
-            }
-        }
+        for (String path : Const.SERVER_CLASSES) assertNoClientRefs(path, true);
+        for (String path : Const.OPTIONAL_SERVER_CLASSES) assertNoClientRefs(path, false);
     }
 }

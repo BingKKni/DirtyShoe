@@ -1,11 +1,10 @@
 package io.github.bingkkni.dirtyshoe.core.session;
 
 import io.github.bingkkni.dirtyshoe.core.physics.Climate;
-import io.github.bingkkni.dirtyshoe.core.protocol.DirtyShoeProtocol;
 import java.util.List;
 import java.util.OptionalDouble;
 
-// 指令参数校验与效果显示格式化工具，供客户端解析与服务端二次校验共用
+// 指令参数校验与效果显示格式化工具，供客户端单边模式与服务端原生指令共用
 public final class CommandInput {
     // 指令参数边界、补全候选项与罗马数字映射常量
     public static final class Const {
@@ -60,19 +59,9 @@ public final class CommandInput {
         }
     }
 
-    // 校验网络收到的指令参数合法性，杜绝伪造包传入越界比例或非法等级
-    public static boolean isValidAction(byte actionType, double doubleValue, int intValue) {
-        if (!Double.isFinite(doubleValue)) return false;
-        return switch (actionType) {
-            case DirtyShoeProtocol.Action.SET_COVERAGE, DirtyShoeProtocol.Action.SET_CONCENTRATION ->
-                doubleValue >= 0.0 && doubleValue <= 1.0;
-            case DirtyShoeProtocol.Action.EFFECT_WET, DirtyShoeProtocol.Action.EFFECT_DRY ->
-                intValue >= Const.MIN_LEVEL && intValue <= Const.MAX_LEVEL
-                    && (intValue == 0 && doubleValue == 0.0 || Climate.Manual.validDuration(doubleValue));
-            case DirtyShoeProtocol.Action.ARMOR_CHECK, DirtyShoeProtocol.Action.HELP, DirtyShoeProtocol.Action.CURRENT ->
-                true;
-            default -> false;
-        };
+    // 校验归一化后的覆盖率或浓度比例是否位于合法范围
+    public static boolean validRatio(double ratio) {
+        return Double.isFinite(ratio) && ratio >= 0.0 && ratio <= 1.0;
     }
 
     // 将效果等级格式化为罗马数字（范围内）或阿拉伯数字

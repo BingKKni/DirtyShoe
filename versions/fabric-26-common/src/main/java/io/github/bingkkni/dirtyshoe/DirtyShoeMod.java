@@ -9,6 +9,7 @@ import net.fabricmc.fabric.api.entity.event.v1.ServerLivingEntityEvents;
 import net.fabricmc.fabric.api.entity.event.v1.ServerPlayerEvents;
 import net.fabricmc.fabric.api.event.lifecycle.v1.ServerLifecycleEvents;
 import net.fabricmc.fabric.api.event.lifecycle.v1.ServerTickEvents;
+import net.fabricmc.fabric.api.networking.v1.EntityTrackingEvents;
 import net.fabricmc.fabric.api.networking.v1.PayloadTypeRegistry;
 import net.fabricmc.fabric.api.networking.v1.ServerPlayConnectionEvents;
 import net.fabricmc.fabric.api.networking.v1.ServerPlayNetworking;
@@ -16,11 +17,11 @@ import net.minecraft.server.level.ServerPlayer;
 
 // Fabric 26.x 公共与服务端入口，禁止引用任何客户端类以保证专用服务端安全加载
 public final class DirtyShoeMod implements ModInitializer {
-    // 注册 26.x 双向网络通道及全部服务端生命周期、玩家连接、死亡重生与 tick 回调
+    // 注册 26.x 双向网络通道及全部服务端生命周期、视野跟踪、玩家连接、死亡重生与 tick 回调
     @Override
     public void onInitialize() {
-        PayloadTypeRegistry.clientboundPlay().register(DirtyShoePayload.TYPE, DirtyShoePayload.CODEC);
-        PayloadTypeRegistry.serverboundPlay().register(DirtyShoePayload.TYPE, DirtyShoePayload.CODEC);
+        PayloadTypeRegistry.clientboundPlay().register(DirtyShoePayload.TYPE, DirtyShoePayload.S2C_CODEC);
+        PayloadTypeRegistry.serverboundPlay().register(DirtyShoePayload.TYPE, DirtyShoePayload.C2S_CODEC);
         ServerPlayNetworking.registerGlobalReceiver(DirtyShoePayload.TYPE, (payload, context) -> {
             DirtyShoeServer adapter = DirtyShoeServer.get(context.server());
             if (adapter != null) adapter.onPayload(context.player(), payload.data());
@@ -40,6 +41,22 @@ public final class DirtyShoeMod implements ModInitializer {
         ServerPlayConnectionEvents.DISCONNECT.register((handler, server) -> {
             DirtyShoeServer adapter = DirtyShoeServer.get(server);
             if (adapter != null) adapter.leave(handler.player);
+        });
+        EntityTrackingEvents.START_TRACKING.register((entity, player) -> {
+            DirtyShoeServer adapter;
+
+            if (entity instanceof ServerPlayer target) {
+                adapter = DirtyShoeServer.get(player.level().getServer());
+                if (adapter != null) adapter.core.onStartTracking(player.getUUID(), target.getUUID());
+            }
+        });
+        EntityTrackingEvents.STOP_TRACKING.register((entity, player) -> {
+            DirtyShoeServer adapter;
+
+            if (entity instanceof ServerPlayer target) {
+                adapter = DirtyShoeServer.get(player.level().getServer());
+                if (adapter != null) adapter.core.onStopTracking(player.getUUID(), target.getUUID());
+            }
         });
         ServerTickEvents.END_SERVER_TICK.register(server -> {
             DirtyShoeServer adapter = DirtyShoeServer.get(server);

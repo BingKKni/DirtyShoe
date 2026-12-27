@@ -2,29 +2,32 @@ package io.github.bingkkni.dirtyshoe.client;
 
 import io.github.bingkkni.dirtyshoe.core.physics.SoilLayer;
 import org.junit.jupiter.api.Test;
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotSame;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
-// 覆盖客户端装备淘汰和权威空层覆盖的边界
+// 验证客户端装备缓存在服务端权威模式下的 LRU 淘汰与视觉刷新行为
 class EquipmentCacheTest {
-    // 未上传条目不被淘汰，权威空层到达后释放本地保护
+    // 切换至服务端模式后清空临时状态，超上限时按访问顺序淘汰非穿戴条目
     @Test
-    void pendingPieceSurvivesUntilAuthoritativeClear() {
+    void serverModeResetsAndEvictsOldestInactiveEntries() {
         EquipmentTracker tracker = new EquipmentTracker();
-        EquipmentTracker.Piece original;
-        SoilLayer clean = new SoilLayer();
+        EquipmentTracker.Piece first;
+        SoilLayer soil = new SoilLayer();
 
+        assertFalse(tracker.isServerMode());
         tracker.serverMode();
-        original = tracker.piece("pending");
-        original.soil().hit(0, 0, true);
-        tracker.upload(original);
-        for (int i = 0; i < 512; i++) tracker.hydrate("piece/" + i, clean);
-        assertSame(original, tracker.piece("pending"));
-        tracker.hydrate("pending", clean);
-        assertTrue(original.soil().isEmpty());
-        assertSame(original.soil(), tracker.upload(original));
-        for (int i = 0; i < 512; i++) tracker.hydrate("next/" + i, clean);
-        assertNotSame(original, tracker.piece("pending"));
+        assertTrue(tracker.isServerMode());
+        soil.hit(0, 0x112233, false);
+        tracker.applyRemoteArmor("first", soil);
+        first = tracker.piece("first");
+        assertEquals(0x112233, first.soil().tint[0]);
+        for (int i = 0; i < 300; i++) tracker.applyRemoteArmor("piece/" + i, new SoilLayer());
+        assertNotSame(first, tracker.piece("first"));
+        tracker.clear();
+        assertFalse(tracker.isServerMode());
+        assertSame(tracker.piece("a"), tracker.piece("a"));
     }
 }

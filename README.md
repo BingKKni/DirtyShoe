@@ -13,19 +13,17 @@
 - **Natural Foot & Leg Dirt** — Walking and running around the world gradually builds up dust from the soles of your feet upward, giving your character a well-traveled look.
 - **Terrain & Environment Matter** — Walking on dirt, sand, or rough ground gets you dirty faster, while smooth surfaces or glass stay relatively clean. Damp environments make dirt stick more easily, whereas dry environments like the Nether slow down accumulation significantly.
 - **Armor Protection & Memory** — When wearing armor, your boots and leggings catch dirt first before it reaches your skin. Even if dirty armor is taken off and stored in a chest, its dirt progress is preserved and restored when you equip it again.
-- **Easy Washing** — Moving through clean water, snow, powder snow, or even lava gradually rinses the stains away. There are no extra utility blocks like "washing machines" that would add unnecessary complexity—just watch out for murky swamp water, which will stain you instead!
+- **Easy Washing** — Moving through clean water, snow, powder snow, or even lava—as well as walking or jumping inside a water cauldron—gradually rinses the stains away. There are no extra utility blocks like "washing machines" that would add unnecessary complexity—just watch out for murky swamp water, which will stain you instead!
 - **Wet & Dry Effects** — When you are in a wet or dry environment, corresponding status effect icons appear to indicate your current environmental condition.
-- **Client-Only or Dual-Sided Sync** — Works in singleplayer, multiplayer, plugin servers, modded servers, and hybrid mod+plugin servers. For players to see each other's dirt progress in multiplayer, every player and the server (if applicable) must have the mod installed.
+- **Server-Authoritative & Client-Adaptive Dual Mode** — Works in singleplayer, vanilla/plugin servers, modded servers, and hybrid mod+plugin servers. Modded clients automatically switch between local simulation and server-driven rendering, and vanilla clients without the mod can join modded servers directly.
 
 ## Supported Play Modes
 
-- **Singleplayer**: In singleplayer, skin dirt and dust accumulation data are saved in your world files and restored upon restart.
+- **Singleplayer**: Physics and environment calculations run on the integrated server, and skin and armor dirt data are saved in your world files and restored upon restart.
 
-- **Multiplayer**: When playing with friends, make sure they also have the mod installed; otherwise, all visual effects will only be visible to you and the data will not be saved.
+- **Joining an Unmodded Plugin / Vanilla Server**: The client automatically enables local simulation and saves progress locally per server; all visual effects are visible only to you.
 
-- **Plugin Servers / Joining an Unmodded Host or Server**: All visual effects produced by the mod are visible only to you, and data will not be saved.
-
-- **Joining a Modded Host or Server**: Dirt accumulation data is synchronized across all players. In this environment, only the host or server operators can execute commands that modify skin states.
+- **Joining a Modded Server / Host World**: Physics and environment calculations are authoritatively managed by the server and saved in the server world files. **Unmodded vanilla clients can also join directly** (they can run the server's `/dirtyshoe` commands, and their dirt progress is tracked by the server and visible in real time to modded players on the server). Clients with the mod installed automatically disable local simulation and focus on rendering dirt visuals and Wet/Dry status icons for everyone. Cross-version syncing is supported via ViaVersion / ViaBackwards / ViaFabricPlus / ViaForge.
 
 In addition, we also support hybrid mod + plugin servers including Arclight / CatServer / Mohist / Magma / Youer / Cardboard / SpongeForge / SpongeNeo. You can install the mod on these hybrid servers to play with friends. If you encounter any issues (such as dirt progress not syncing or the server failing to start after installing the mod), please open an issue to report it.
 

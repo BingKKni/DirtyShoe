@@ -77,9 +77,12 @@ public final class DirtyTextures implements AutoCloseable {
         }
     }
 
+    // 缓存同一件护甲在当前槽位的采样签名与是否符合标准比例
+    private record PreparedArmor(String signature, boolean standard) {}
+
     // 单个玩家对应的原皮肤缓存、护甲采样签名与已生成动态贴图集合
     private static final class PlayerRenderEntry extends SkinCache<Generated> {
-        final Map<String, String> preparedEquipment = new HashMap<>();
+        final Map<String, PreparedArmor> preparedEquipment = new HashMap<>();
     }
 
     private static volatile EquipmentAssetManager equipmentAssets;
@@ -127,7 +130,7 @@ public final class DirtyTextures implements AutoCloseable {
         prepareSkin(entry, mc.player.getSkin().body().texturePath(), state, rebuild);
         for (EquipmentSlot slot : Const.ARMOR_SLOTS) {
             stack = mc.player.getItemBySlot(slot);
-            piece = tracker.equipped(stack);
+            piece = tracker.serverPiece(stack);
             if (slot == EquipmentSlot.FEET) state.boots = piece == null ? null : piece.soil();
             else state.leggings = piece == null ? null : piece.soil();
             if (piece != null) prepareEquipment(entry, stack, piece, slot);
@@ -214,14 +217,17 @@ public final class DirtyTextures implements AutoCloseable {
         return dst;
     }
 
-    // 读取护甲装备模型多层贴图与染色信息，采样生成每格像素的有效遮罩与原色
-    private void prepareEquipment(PlayerRenderEntry entry, ItemStack stack, EquipmentTracker.Piece piece, EquipmentSlot slot) {
+    // 读取护甲装备模型多层贴图与染色信息，校验标准 2:1 比例并按透明度混合多层底色
+    private boolean prepareEquipment(PlayerRenderEntry entry, ItemStack stack, EquipmentTracker.Piece piece, EquipmentSlot slot) {
         int dye;
         int color;
         int sampled;
+        int alpha;
         int r;
         int g;
         int b;
+        int tinted;
+        int base;
         boolean cleared = false;
         String signature;
         Identifier id;
@@ -230,16 +236,20 @@ public final class DirtyTextures implements AutoCloseable {
         EquipmentAssetManager manager;
         EquipmentClientInfo info;
         EquipmentClientInfo.LayerType type;
+        PreparedArmor cached;
         NativeImage image;
         LegPixel pixel;
+        SoilLayer soil = piece.soil();
 
-        if (eq == null || eq.assetId().isEmpty()) return;
+        if (eq == null || eq.assetId().isEmpty()) return false;
         assetKey = eq.assetId().get();
         id = assetKey.identifier();
         dye = DyedItemColor.getOrDefault(stack, 0);
-        signature = piece.id() + "/" + BuiltInRegistries.ITEM.getKey(stack.getItem()) + "/" + id + "/" + dye + "/" + slot + "/" + System.identityHashCode(piece.soil());
-        if (piece.soil().sampled && signature.equals(entry.preparedEquipment.get(slot.getName()))) return;
-        entry.preparedEquipment.put(slot.getName(), signature);
+        signature = piece.id() + "/" + BuiltInRegistries.ITEM.getKey(stack.getItem()) + "/" + id + "/" + dye + "/" + slot + "/" + System.identityHashCode(soil);
+        cached = entry.preparedEquipment.get(slot.getName());
+        if (cached != null && cached.signature().equals(signature) && (!cached.standard() || soil.sampled)) {
+            return cached.standard();
+        }
         manager = equipmentAssets;
         info = manager != null ? manager.get(assetKey) : assets.computeIfAbsent(id, key -> {
             try (var reader = Minecraft.getInstance().getResourceManager().openAsReader(key.withPrefix("equipment/").withSuffix(".json"))) {
@@ -254,28 +264,45 @@ public final class DirtyTextures implements AutoCloseable {
             if (layer.usePlayerTexture()) continue;
             image = image(platform.resolveArmorTexture(stack, type, layer, layer.getTextureLocation(type)));
             if (image == null) continue;
+            // 异形护甲不使用标准腿部 UV，跳过覆盖层以免贴错位置
+            if (image.getWidth() < 64 || image.getWidth() != image.getHeight() * 2) {
+                soil.sampled = false;
+                Arrays.fill(soil.original, SoilLayer.Const.DEFAULT_ORIGINAL_ARGB);
+                entry.preparedEquipment.put(slot.getName(), new PreparedArmor(signature, false));
+                soil.version++;
+                return false;
+            }
             color = layer.dyeable().isPresent()
                 ? (dye != 0 ? dye : layer.dyeable().get().colorWhenUndyed().map(ARGB::opaque).orElse(0))
                 : 0xffffffff;
             if (color == 0) continue;
             if (!cleared) {
-                Arrays.fill(piece.soil().original, 0);
+                Arrays.fill(soil.original, 0);
                 cleared = true;
             }
             for (int i = 0; i < LegPixel.Const.COUNT; i++) {
                 pixel = LegPixel.ALL.get(i);
                 // 将护甲纹理坐标映射到腿部像素
                 sampled = TexturePixels.sample(image, pixel.armorU(), 16 + pixel.v(), 64, 32);
-                if ((sampled >>> 24) < SoilLayer.Const.MIN_ALPHA) continue;
+                alpha = sampled >>> 24;
+                if (alpha < SoilLayer.Const.MIN_ALPHA) continue;
                 // 将护甲纹理原色与皮革染色通道按比例相乘合成最终底色
                 r = ((sampled >> 16) & 255) * ((color >> 16) & 255) / 255;
                 g = ((sampled >> 8) & 255) * ((color >> 8) & 255) / 255;
                 b = (sampled & 255) * (color & 255) / 255;
-                piece.soil().original[i] = (sampled & 0xff000000) | (r << 16) | (g << 8) | b;
+                tinted = (alpha << 24) | (r << 16) | (g << 8) | b;
+                base = soil.original[i];
+                // 多层重叠处按透明度混合，并保留最强遮罩
+                soil.original[i] = base == 0 || alpha == 255
+                    ? tinted
+                    : (Math.max(base >>> 24, alpha) << 24) | SoilLayer.mix(base, tinted, alpha / 255.0f);
             }
         }
-        piece.soil().sampled = cleared;
-        if (cleared) piece.soil().version++;
+        soil.sampled = cleared;
+        if (!cleared) Arrays.fill(soil.original, SoilLayer.Const.DEFAULT_ORIGINAL_ARGB);
+        entry.preparedEquipment.put(slot.getName(), new PreparedArmor(signature, cleared));
+        soil.version++;
+        return cleared;
     }
 
     // 从资源管理器加载并缓存静态护甲贴图（缺失时缓存 null 避免反复读盘）
@@ -427,7 +454,7 @@ public final class DirtyTextures implements AutoCloseable {
         if (!EquipmentTracker.eligible(equippedStack)) return;
         if (player == mc.player) {
             if (!engine.soil.armorCheck) return;
-            piece = engine.equipment.equipped(equippedStack);
+            piece = engine.equipment.serverPiece(equippedStack);
         } else {
             remote = engine.remoteVisuals.get(player.getUUID());
             if (remote == null || !remote.soil.armorCheck) return;
@@ -438,10 +465,9 @@ public final class DirtyTextures implements AutoCloseable {
         }
         if (piece == null || piece.soil().isEmpty()) return;
         entry = players.computeIfAbsent(player.getUUID(), k -> new PlayerRenderEntry());
-        prepareEquipment(entry, stack, piece, eq.slot());
+        if (!prepareEquipment(entry, stack, piece, eq.slot())) return;
         soil = piece.soil();
         if (!soil.hasVisibleSoil()) return;
-        humanoid.setupAnim(state);
         for (int leg = 0; leg < 2; leg++) {
             key = eq.slot().getName() + "/" + leg;
             g = entry.generated.get(key);

@@ -127,6 +127,17 @@ public final class EquipmentTracker extends EquipmentCache {
         return equipped.get(stack);
     }
 
+    // 权威模式下直接按物品护甲 ID 查找缓存脏污层，避免换引用帧闪烁
+    public Piece serverPiece(ItemStack stack) {
+        String id;
+
+        if (synced) {
+            id = eligible(stack) ? serverId(stack) : "";
+            return id.isEmpty() ? null : piece(id);
+        }
+        return equipped.get(stack);
+    }
+
     // 判断物品堆是否为带有装备渲染资源的靴子或护腿
     public static boolean eligible(ItemStack stack) {
         return GameAccess.eligible(stack);

@@ -1,7 +1,8 @@
 package io.github.bingkkni.dirtyshoe.client;
 
 import com.mojang.blaze3d.vertex.PoseStack;
-import io.github.bingkkni.dirtyshoe.core.physics.LegPixel;
+import io.github.bingkkni.dirtyshoe.core.physics.LegKinematics;
+import io.github.bingkkni.dirtyshoe.core.physics.MediumContact;
 import io.github.bingkkni.dirtyshoe.mixin.AvatarRendererAccess;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.model.player.PlayerModel;
@@ -13,7 +14,7 @@ import net.minecraft.resources.Identifier;
 import net.minecraft.tags.TagKey;
 import net.minecraft.world.level.biome.Biome;
 
-// Fabric 26.x 腿部像素级流体与积雪接触采样器，按玩家当前模型姿态精确判定各像素浸没状态
+// Fabric 26.x 腿部像素级流体与积雪接触采样器，复用共享 ContactGrid 返回通用接触掩码
 public final class FluidContact {
     // 仅查询浑水时才初始化依赖游戏注册表的群系标签
     public static final class Const {
@@ -23,21 +24,11 @@ public final class FluidContact {
         private Const() {}
     }
 
-    public final boolean[] water = new boolean[LegPixel.Const.COUNT];
-    public final boolean[] lava = new boolean[LegPixel.Const.COUNT];
-    public final boolean[] dirty = new boolean[LegPixel.Const.COUNT];
-    public final boolean[] snow = new boolean[LegPixel.Const.COUNT];
-    public final boolean[] powderSnow = new boolean[LegPixel.Const.COUNT];
-    public int waterColor = ContactPhysics.Const.DEFAULT_WATER_COLOR;
-    public boolean hasWater;
-    public boolean hasLava;
-    public boolean hasDirty;
-    public boolean hasSnow;
-    public boolean hasPowderSnow;
+    private FluidContact() {}
 
-    // 按玩家当前骨骼变换矩阵采样双腿全部逻辑像素与水、浑水、岩浆、雪层和细雪的接触掩码
+    // 按玩家当前骨骼变换矩阵采样双腿像素与水、浑水、岩浆、炼药锅、积雪及细雪的接触掩码
     @SuppressWarnings({"rawtypes", "unchecked"})
-    public static FluidContact sample(Minecraft mc, GroundRules rules, boolean moving) {
+    public static MediumContact sample(Minecraft mc, GroundRules rules, boolean moving) {
         double splash;
         boolean checkFluid;
         boolean checkSnow;
@@ -46,11 +37,11 @@ public final class FluidContact {
         PlayerModel model;
         PoseStack pose;
 
-        if (p == null || mc.level == null) return ContactPhysics.Const.EMPTY;
-        checkFluid = p.isInWater() || p.isInLava();
+        if (p == null || mc.level == null) return MediumContact.Const.EMPTY;
+        checkFluid = p.isInWater() || p.isInLava() || ContactGrid.hasWaterCauldronNearby(mc.level, p.getBoundingBox());
         checkSnow = !p.isSpectator() && (p.isInPowderSnow || ContactGrid.hasSnowNearby(mc.level, p.getBoundingBox()));
-        if (!checkFluid && !checkSnow) return ContactPhysics.Const.EMPTY;
-        if (!(mc.getEntityRenderDispatcher().getRenderer(p) instanceof AvatarRenderer avatar)) return ContactPhysics.Const.EMPTY;
+        if (!checkFluid && !checkSnow) return MediumContact.Const.EMPTY;
+        if (!(mc.getEntityRenderDispatcher().getRenderer(p) instanceof AvatarRenderer avatar)) return MediumContact.Const.EMPTY;
         // 复现原版渲染器的姿态提取与骨骼变换链，使采样位置与实际渲染腿部姿态保持一致
         state = (AvatarRenderState) avatar.createRenderState();
         avatar.extractRenderState(p, state, 1.0f);
@@ -62,11 +53,13 @@ public final class FluidContact {
         ((AvatarRendererAccess) avatar).dirtyshoe$rotations(state, pose, state.bodyRot, state.scale);
         pose.scale(-1.0f, -1.0f, 1.0f);
         ((AvatarRendererAccess) avatar).dirtyshoe$scale(state, pose);
-        pose.translate(0.0, -1.501, 0.0);
+        pose.translate(0.0, -LegKinematics.Const.MODEL_ORIGIN_Y, 0.0);
         model.root().translateAndRotate(pose);
-        // 移动时提高水花飞溅判定高度并随模型缩放调整
-        splash = (moving ? 2.0 : 1.0) / 16.0 * 0.9375 * state.scale;
-        return ContactGrid.sample(mc, rules, pose, model.rightLeg, model.leftLeg, splash, checkSnow, checkFluid);
+        splash = LegKinematics.splashHeight(moving, state.scale);
+        return ContactGrid.sample(
+            mc, pose, model.rightLeg, model.leftLeg, splash, checkSnow, checkFluid,
+            biome -> dirtyBiome(biome, rules)
+        );
     }
 
     // 使用本版本群系标签和配置判断浑水

@@ -2,8 +2,11 @@ package io.github.bingkkni.dirtyshoe.client;
 
 import io.github.bingkkni.dirtyshoe.client.render.DirtyTextures;
 import io.github.bingkkni.dirtyshoe.core.physics.Climate;
+import io.github.bingkkni.dirtyshoe.core.physics.MediumContact;
+import io.github.bingkkni.dirtyshoe.core.physics.PlayerSimulation;
 import io.github.bingkkni.dirtyshoe.core.physics.RemotePlayerState;
 import io.github.bingkkni.dirtyshoe.core.physics.SoilState;
+import io.github.bingkkni.dirtyshoe.server.DirtyShoeServer;
 import java.util.HashMap;
 import java.util.Map;
 import java.util.UUID;
@@ -11,21 +14,15 @@ import net.minecraft.client.Minecraft;
 import net.minecraft.core.BlockPos;
 import net.minecraft.util.Mth;
 import net.minecraft.world.entity.player.PlayerModelPart;
-import net.minecraft.world.level.Level;
 import net.minecraft.world.phys.Vec3;
 
-// Fabric 26.x 客户端主物理驱动引擎，按游戏 tick 串联装备追踪、位移结算、流体/积雪清洗与贴图刷新
+// Fabric 26.x 客户端双模引擎：权威模式下仅驱动表现层，单边模式下委托 PlayerSimulation 模拟物理
 public final class DirtyShoeEngine implements AutoCloseable {
-    // 单 tick 步长、位移判定阈值与环境倍率常量
+    // 降雨强弱与移动判定阈值常量
     public static final class Const {
-        public static final double TICK_SECONDS = 0.05; // 单个游戏 tick 对应的模拟秒数
-        public static final double MOVE_EPSILON = 0.0001; // 判定移动状态的最小位移阈值
-        public static final double TELEPORT_DIST_SQ = 16.0; // 单 tick 位移平方超过此值即视为传送丢弃
-        public static final double END_DIMENSION_FACTOR = 0.4; // 末地维度环境湿度倍率
-        public static final double NETHER_DIMENSION_FACTOR = 0.35; // 下界维度环境湿度倍率
-        public static final double SPRINT_FACTOR = 1.05; // 疾跑时的额外扬尘倍率
-        public static final double CLEAN_WATER_WALK_FACTOR = 0.5; // 清水浅涉时地面沾灰折减倍率
-        public static final double DRY_JUMP_FACTOR = 0.95; // 干燥跳跃落地时的沾灰折减倍率
+        public static final double RAIN_LEVEL = 0.75; // 普通降雨潮湿强度
+        public static final double THUNDER_LEVEL = 1.0; // 雷暴降雨潮湿强度
+        public static final double MOVE_EPSILON_SQ = PlayerSimulation.Const.MOVE_EPSILON * PlayerSimulation.Const.MOVE_EPSILON; // 判定移动状态的最小位移平方阈值
 
         private Const() {}
     }
@@ -37,13 +34,10 @@ public final class DirtyShoeEngine implements AutoCloseable {
     public final Map<UUID, RemotePlayerState> remoteVisuals = new HashMap<>();
     public final DirtyShoeSession session = new DirtyShoeSession(this);
     public final GroundRules rules;
+    private final PlayerSimulation simulation = new PlayerSimulation(soil, climate, System.nanoTime() ^ 0x517cc1b727220a95L);
     private final BlockPos.MutableBlockPos rainPos = new BlockPos.MutableBlockPos();
-    private final ContactPhysics contacts = new ContactPhysics(soil, climate);
-    private Vec3 previous;
+    private Vec3 lastPos;
     private Object previousDimension;
-    private boolean jumping;
-    private boolean jumpDry;
-    private double jumpDistance;
     private int tick;
     public double ground = 1.0;
     public double dimension = 1.0;
@@ -51,7 +45,7 @@ public final class DirtyShoeEngine implements AutoCloseable {
     public double currentMultiplier = 1.0;
     public boolean inWater;
     public boolean inLava;
-    public FluidContact contact = ContactPhysics.Const.EMPTY;
+    public MediumContact contact = MediumContact.Const.EMPTY;
     public volatile boolean refreshTextures;
 
     // 构造客户端模拟引擎并同步配置中的护甲沾灰开关
@@ -63,127 +57,98 @@ public final class DirtyShoeEngine implements AutoCloseable {
 
     // 切换护甲沾灰开关并重置所有进行中的清洗会话
     public void setArmorCheck(boolean enabled) {
-        if (soil.armorCheck == enabled) return;
-        soil.armorCheck = enabled;
-        resetWashSessions();
+        simulation.setArmorCheck(enabled);
     }
 
     // 发生传送、重生或切维度时清空位移参考点、跳跃状态与清洗会话
     public void teleport() {
-        previous = null;
-        jumping = false;
-        jumpDistance = 0.0;
-        resetWashSessions();
-    }
-
-    // 清空水/岩浆、积雪与细雪的全部清洗会话
-    private void resetWashSessions() {
-        contacts.resetWashSessions();
+        lastPos = null;
+        simulation.teleport();
     }
 
     // 玩家起跳时记录本次滞空起点并判断是否处于干燥环境
     public void jump() {
-        jumping = true;
-        jumpDistance = 0.0;
-        jumpDry = !climate.moist(inWater, rain) && !inLava;
+        if (!session.serverSynced && !session.protocolMismatch) simulation.jump();
     }
 
-    // 每客户端 tick 执行完整物理沾灰、气候更新、清洗、浑水浸染与贴图节流重建
+    // 每客户端 tick 按双模状态执行表现层刷新或单边本地物理步进
     public void tick(Minecraft mc) {
-        double horizontal;
-        double distance;
-        double snowWet;
-        double multiplier;
+        double groundFactor;
+        double rainLevel;
+        double dimensionFactor;
+        boolean allowLocal;
         boolean moving;
         boolean exposed;
         boolean canMove;
+        boolean leftOuter;
+        boolean rightOuter;
         var player = mc.player;
         Vec3 now;
-        Vec3 delta;
+        MediumContact currentContact;
 
         if (refreshTextures) {
-            // 资源重载回调只置位，在客户端线程清空材质与方块缓存
+            // 资源重载回调仅置位标记，在客户端主线程重读配置并重建材质缓存
             refreshTextures = false;
-            rules.invalidateCache();
+            rules.reload();
+            if (!session.serverSynced) soil.armorCheck = rules.armorCheck();
             textures.close();
         }
         if (player == null || mc.level == null || mc.isPaused()) return;
         if (previousDimension != mc.level.dimension()) {
-            if (previousDimension != null && !session.serverSynced) equipment.pluginMemory.onDimensionChanged();
+            if (previousDimension != null && !session.serverSynced && !session.protocolMismatch) {
+                equipment.pluginMemory.onDimensionChanged();
+            }
             previousDimension = mc.level.dimension();
             teleport();
         }
         equipment.tick(mc);
-        if (!session.beforeTick(mc)) {
+        allowLocal = session.beforeTick(mc);
+        leftOuter = player.isModelPartShown(PlayerModelPart.LEFT_PANTS_LEG);
+        rightOuter = player.isModelPartShown(PlayerModelPart.RIGHT_PANTS_LEG);
+        if (session.serverSynced) {
+            // 权威模式下仅采样皮肤遮罩、上报开关变化并按节流刷新本地动态皮肤
+            textures.prepare(soil, equipment, false);
+            soil.leftOuter = leftOuter;
+            soil.rightOuter = rightOuter;
+            session.sendSkinIfChanged();
+            if ((++tick & 1) == 0 || !textures.hasLocalSkin()) textures.rebuildLocalSkin(soil);
+            return;
+        }
+        if (!allowLocal) {
             session.afterTick(mc);
             return;
         }
         textures.prepare(soil, equipment, false);
-        soil.leftOuter = player.isModelPartShown(PlayerModelPart.LEFT_PANTS_LEG);
-        soil.rightOuter = player.isModelPartShown(PlayerModelPart.RIGHT_PANTS_LEG);
-        // 计算本 tick 相对上一 tick 的三维位移，超阈值的瞬移直接清零
         now = player.position();
-        delta = previous == null ? Vec3.ZERO : now.subtract(previous);
-        previous = now;
-        if (delta.lengthSqr() > Const.TELEPORT_DIST_SQ) {
-            resetWashSessions();
-            delta = Vec3.ZERO;
-            jumping = false;
-            jumpDistance = 0.0;
-        }
-        // 提取水平步距与三维总步距用于行走沾灰与水雪清洗结算
-        horizontal = delta.horizontalDistance();
-        distance = delta.length();
-        moving = distance > Const.MOVE_EPSILON;
-        contact = FluidContact.sample(mc, rules, moving);
-        inWater = contact.hasWater;
-        inLava = contact.hasLava;
+        moving = lastPos != null && now.distanceToSqr(lastPos) > Const.MOVE_EPSILON_SQ;
+        lastPos = now;
+        currentContact = FluidContact.sample(mc, rules, moving);
         rainPos.set(Mth.floor(player.getX()), Mth.floor(player.getBoundingBox().maxY), Mth.floor(player.getZ()));
         exposed = mc.level.isRainingAt(rainPos);
-        rain = exposed ? (mc.level.isThundering() ? 1.0 : 0.75) : 0.0;
-        dimension = mc.level.dimension().equals(Level.END)
-            ? Const.END_DIMENSION_FACTOR
-            : mc.level.dimension().equals(Level.NETHER) ? Const.NETHER_DIMENSION_FACTOR : 1.0;
-        // 综合踩雪与细雪提供的潮湿基础值并推进气候状态机
-        snowWet = Math.max(contact.hasSnow ? 0.5 : 0.0, contact.hasPowderSnow ? 0.3 : 0.0);
-        climate.tick(Const.TICK_SECONDS, inWater, inLava, contact.hasDirty, rain, dimension, moving, snowWet);
-        ground = rules.factor(mc.level.getBlockState(player.getOnPos()));
+        rainLevel = exposed ? (mc.level.isThundering() ? Const.THUNDER_LEVEL : Const.RAIN_LEVEL) : 0.0;
+        dimensionFactor = PlayerSimulation.dimensionFactor(mc.level.dimension().identifier().toString());
+        groundFactor = rules.factor(DirtyShoeServer.resolveGroundState(mc.level, player));
         canMove = !player.isPassenger() && !player.getAbilities().flying && !player.isFallFlying()
             && !player.isSpectator() && !player.isSleeping();
-        // 综合气候倍率、清水折减与疾跑扬尘得到本 tick 沾灰总倍率
-        multiplier = climate.ordinaryMultiplier(ground)
-            * (inWater && !contact.hasDirty ? Const.CLEAN_WATER_WALK_FACTOR : 1.0)
-            * (player.isSprinting() ? Const.SPRINT_FACTOR : 1.0);
-        currentMultiplier = multiplier;
-        if (canMove) {
-            if (jumping) {
-                // 将滞空期间水平位移累积到落地结算
-                jumpDistance += horizontal;
-                jumpDry &= !climate.moist(inWater, rain) && !inLava;
-                if (player.onGround()) {
-                    // 落地瞬间结算整段滞空水平距离；干燥跳跃额外触发浮尘抖落
-                    soil.walk(jumpDistance, multiplier * (jumpDry ? Const.DRY_JUMP_FACTOR : 1.0));
-                    if (jumpDry) soil.shake();
-                    jumping = false;
-                    jumpDistance = 0.0;
-                } else if (inWater) {
-                    jumping = false;
-                    jumpDistance = 0.0;
-                }
-            } else if (player.onGround() && !player.isSwimming()) {
-                soil.walk(horizontal, multiplier);
-            }
-        } else {
-            jumping = false;
-            jumpDistance = 0.0;
-        }
-        contacts.tick(contact, player.isSpectator(), player.isSwimming(), canMove, horizontal, distance);
+        simulation.step(new PlayerSimulation.StepInput(
+            now.x, now.y, now.z,
+            player.onGround(), false, player.isSprinting(), player.isSwimming(),
+            player.isSpectator(), canMove, leftOuter, rightOuter,
+            groundFactor, rainLevel, dimensionFactor, rules.dirtRateMultiplier(), currentContact
+        ));
+        contact = simulation.contact;
+        inWater = simulation.inWater;
+        inLava = simulation.inLava;
+        rain = simulation.rain;
+        dimension = simulation.dimension;
+        ground = simulation.ground;
+        currentMultiplier = simulation.currentMultiplier;
         // 隔 tick 节流重建本地动态皮肤贴图以平衡实时性与显存上传开销
         if ((++tick & 1) == 0 || !textures.hasLocalSkin()) textures.rebuildLocalSkin(soil);
         session.afterTick(mc);
     }
 
-    // 关闭引擎：先冲刷断线同步，再释放全部显存贴图与远端/护甲缓存
+    // 关闭引擎：先保存单边缓存，再释放全部显存贴图与远端/护甲缓存
     @Override
     public void close() {
         session.beforeDisconnect();

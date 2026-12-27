@@ -2,7 +2,9 @@ package io.github.bingkkni.dirtyshoe.server;
 
 import io.github.bingkkni.dirtyshoe.core.protocol.DirtyPermission;
 import io.github.bingkkni.dirtyshoe.network.DirtyShoePayload;
+import java.nio.file.Path;
 import net.fabricmc.fabric.api.networking.v1.ServerPlayNetworking;
+import net.fabricmc.loader.api.FabricLoader;
 import net.minecraft.server.level.ServerPlayer;
 
 // Fabric 1.21 服务端平台桥接实现
@@ -10,6 +12,12 @@ public final class FabricServerPlatform implements ServerPlatform {
     public static final FabricServerPlatform INSTANCE = new FabricServerPlatform(); // 单例平台适配器
 
     private FabricServerPlatform() {}
+
+    // 返回 Fabric 加载器提供的配置目录路径
+    @Override
+    public Path configDir() {
+        return FabricLoader.getInstance().getConfigDir();
+    }
 
     // Fabric 核心无统一 FakePlayer 基类，交由 DirtyShoeServer 通用连接和类名校验兜底
     @Override

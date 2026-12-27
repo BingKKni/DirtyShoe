@@ -14,7 +14,7 @@ import net.minecraft.world.level.block.Block;
 import net.minecraft.world.level.block.state.BlockState;
 import net.minecraftforge.fml.loading.FMLPaths;
 
-// Forge 1.20.1 地表沾灰倍率解析器，同时兼容 forge 与 c 命名空间方块标签并缓存结果
+// Forge 1.20.1 地表沾灰倍率解析器，兼容 forge 与 c 命名空间方块标签并支持配置文件热重载
 public final class GroundRules {
     // 地面材质分类方块标签常量
     public static final class Const {
@@ -48,9 +48,25 @@ public final class GroundRules {
         return new GroundRules(dir, DirtyShoeConfig.load(dir, DirtyShoeClient.LOG::warn));
     }
 
+    // 重新读取配置文件并清空方块倍率缓存
+    public void reload() {
+        config.reload(configDir, DirtyShoeClient.LOG::warn);
+        factorCache.clear();
+    }
+
     // 获取配置中的护甲沾灰默认开关
     public boolean armorCheck() {
         return config.armorCheck;
+    }
+
+    // 获取配置中的 HUD 与背包状态图标展示开关
+    public boolean showHudEffects() {
+        return config.showHudEffects;
+    }
+
+    // 获取配置中的全局脏污积累倍率
+    public double dirtRateMultiplier() {
+        return config.dirtRateMultiplier;
     }
 
     // 获取配置中视为浑水的生物群系 ID 集合

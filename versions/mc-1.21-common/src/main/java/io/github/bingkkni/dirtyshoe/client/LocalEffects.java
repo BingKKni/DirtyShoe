@@ -65,7 +65,7 @@ public final class LocalEffects {
         Climate climate;
         List<MobEffectInstance> result;
 
-        if (mc.player == null || mc.player.isSpectator() || engine == null) return original;
+        if (mc.player == null || mc.player.isSpectator() || engine == null || !engine.rules.showHudEffects()) return original;
         climate = engine.climate;
         // 取自动气候等级与手动指令等级的较大值作为展示等级
         wetLevel = Math.max(Climate.level(climate.automaticWet), climate.wetCommand.level);

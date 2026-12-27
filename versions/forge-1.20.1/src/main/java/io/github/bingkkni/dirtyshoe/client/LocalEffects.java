@@ -13,7 +13,7 @@ import net.minecraft.world.effect.MobEffectCategory;
 import net.minecraft.world.effect.MobEffectInstance;
 import net.minecraft.world.effect.MobEffects;
 
-// Forge 1.20.1 纯客户端展示用潮湿/干燥虚拟状态效果，不注册到游戏注册表也不侵入玩家同步药水表
+// Forge 1.20.1 纯客户端展示用潮湿/干燥虚拟状态效果，支持配置开关并隔离第三方 HUD 异常
 public final class LocalEffects {
     // 效果图标图集路径与颜色常量
     public static final class Const {
@@ -50,7 +50,7 @@ public final class LocalEffects {
         }
     }
 
-    // 包装虚拟效果实例：构造时借用原版非空效果占位，避免 1.20.1 构造期或序列化查表触发未注册空指针，读取时返回真正的虚拟效果
+    // 包装虚拟效果实例：构造期借用原版注册效果占位防空指针，读取时返回真实虚拟效果
     private static final class VisualEffectInstance extends MobEffectInstance {
         private final MobEffect visual;
 
@@ -78,26 +78,35 @@ public final class LocalEffects {
         classicEffectStyle = null;
     }
 
-    // 在原版活跃效果集合后追加当前生效的潮湿与干燥虚拟效果（旁观模式下隐藏）
+    // 在原版活跃效果集合后追加潮湿与干燥虚拟效果（遵循配置开关、旁观隐藏及外部异常防护）
     public static Collection<MobEffectInstance> collect(Collection<MobEffectInstance> original, boolean hud) {
         int wetLevel;
         int dryLevel;
-        DirtyShoeEngine engine = DirtyShoeClient.engine();
-        Minecraft mc = Minecraft.getInstance();
+        DirtyShoeEngine engine;
+        Minecraft mc;
         Climate climate;
         List<MobEffectInstance> result;
 
-        if (engine == null || mc.player == null || mc.player.isSpectator()) return original;
-        climate = engine.climate;
-        // 取自动气候等级与手动指令等级的较大值作为展示等级
-        wetLevel = Math.max(Climate.level(climate.automaticWet), climate.wetCommand.level);
-        dryLevel = Math.max(Climate.level(climate.automaticDry), climate.dryCommand.level);
-        if (wetLevel == 0 && dryLevel == 0) return original;
-        result = new ArrayList<>(original.size() + 2);
-        result.addAll(original);
-        if (wetLevel > 0) add(result, climate, true, wetLevel, hud);
-        if (dryLevel > 0) add(result, climate, false, dryLevel, hud);
-        return result;
+        try {
+            engine = DirtyShoeClient.engine();
+            mc = Minecraft.getInstance();
+            if (original == null || engine == null || !engine.rules.showHudEffects()
+                    || mc.player == null || mc.player.isSpectator()) {
+                return original;
+            }
+            climate = engine.climate;
+            // 取自动气候等级与手动指令等级的较大值作为展示等级
+            wetLevel = Math.max(Climate.level(climate.automaticWet), climate.wetCommand.level);
+            dryLevel = Math.max(Climate.level(climate.automaticDry), climate.dryCommand.level);
+            if (wetLevel == 0 && dryLevel == 0) return original;
+            result = new ArrayList<>(original.size() + 2);
+            result.addAll(original);
+            if (wetLevel > 0) add(result, climate, true, wetLevel, hud);
+            if (dryLevel > 0) add(result, climate, false, dryLevel, hud);
+            return result;
+        } catch (Exception ex) {
+            return original;
+        }
     }
 
     // 构造单个虚拟状态效果实例；HUD 模式隐藏倒计时闪烁，背包面板显示实际剩余时长
@@ -133,7 +142,7 @@ public final class LocalEffects {
 
     // 拼接效果名称与等级文本，非本模组效果返回 null
     public static Component name(MobEffectInstance effect) {
-        if (effect.getEffect() != WET && effect.getEffect() != DRY) return null;
+        if (effect == null || (effect.getEffect() != WET && effect.getEffect() != DRY)) return null;
         return effect.getEffect().getDisplayName().copy().append(" " + CommandInput.formatLevel(effect.getAmplifier() + 1));
     }
 }
