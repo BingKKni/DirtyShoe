@@ -19,11 +19,14 @@ if (sourceSets.main.java.srcDirs.contains(rootProject.file('versions/mc-abgr-com
 
 dependencies {
     testImplementation 'org.junit.jupiter:junit-jupiter:5.13.4'
+    if (project.name.startsWith('fabric-')) testImplementation 'org.mockito:mockito-core:5.15.2'
     testRuntimeOnly 'org.junit.platform:junit-platform-launcher:1.13.4'
 }
 
 test {
     useJUnitPlatform()
+    // 模拟工具需显式允许解析目标虚拟机字节码
+    if (project.name.startsWith('fabric-')) systemProperty 'net.bytebuddy.experimental', 'true'
     // 原生库解压缓存放在构建目录，不向源码树写入平台二进制文件
     workingDir = layout.buildDirectory.get().asFile
 }

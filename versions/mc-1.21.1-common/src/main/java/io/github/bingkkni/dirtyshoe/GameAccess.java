@@ -1,5 +1,6 @@
 package io.github.bingkkni.dirtyshoe;
 
+import net.minecraft.commands.CommandSourceStack;
 import net.minecraft.commands.Commands;
 import net.minecraft.nbt.CompoundTag;
 import net.minecraft.resources.ResourceKey;
@@ -49,6 +50,16 @@ public final class GameAccess {
     // 1.21.1 潜行时腿部仍采用旧版旋转支点
     public static boolean legacyCrouchPivot() {
         return true;
+    }
+
+    // 临时选择器来源只在本模组已授权的目标解析中使用
+    public static CommandSourceStack selectorSource(CommandSourceStack source) {
+        return source.withPermission(2);
+    }
+
+    // 查询非玩家来源的原版管理权限
+    public static boolean isGameMaster(CommandSourceStack source) {
+        return source.hasPermission(2);
     }
 
     // 判断是否拥有游戏管理员命令权限

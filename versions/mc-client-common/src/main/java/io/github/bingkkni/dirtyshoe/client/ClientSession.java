@@ -60,7 +60,8 @@ public abstract class ClientSession extends ClientSessionState {
     // 清除旧模式的动态贴图、护甲绑定、远端玩家与环境指标
     @Override
     protected void resetDisplay() {
-        engine.soil.armorCheck = engine.rules.armorCheck();
+        if (!serverSynced) engine.applyLocalArmorCheck(engine.rules.armorCheck());
+        engine.showHudEffects = engine.rules.showHudEffects();
         engine.particles.clear();
         if (serverSynced) engine.equipment.serverMode();
         else engine.equipment.clear();
@@ -85,6 +86,7 @@ public abstract class ClientSession extends ClientSessionState {
                 engine.ground = state.ground();
                 engine.currentMultiplier = state.currentMultiplier();
                 engine.dirtRateMultiplier = state.dirtRateMultiplier();
+                engine.showHudEffects = state.showHudEffects();
             } else if (message instanceof DirtyShoeProtocol.RemoteVisual visual) {
                 handleRemoteVisual(visual);
             } else if (message instanceof DirtyShoeProtocol.RemoteClear clear) {
@@ -99,7 +101,7 @@ public abstract class ClientSession extends ClientSessionState {
         var player = Minecraft.getInstance().player;
 
         if (player != null && player.getUUID().equals(visual.playerUuid())) {
-            engine.soil.armorCheck = visual.armorCheck();
+            engine.setArmorCheck(visual.armorCheck());
             engine.soil.inner.copyVisualIfChanged(visual.innerVisual());
             engine.soil.outer.copyVisualIfChanged(visual.outerVisual());
             engine.equipment.applySelfArmor(engine.soil, visual);
@@ -112,7 +114,7 @@ public abstract class ClientSession extends ClientSessionState {
     public final boolean beforeTick(Minecraft mc) {
         if (needsLocalLoad(mc.getSingleplayerServer() != null)) {
             loadLocal(mc.getCurrentServer() != null ? mc.getCurrentServer().ip
-                : AtomicFiles.formatSocketAddress(mc.getConnection().getConnection().getRemoteAddress()), mc.player.getUUID());
+                : AtomicFiles.formatSocketAddress(mc.getConnection().getConnection().getRemoteAddress()), mc.player.getUUID(), engine.rules.armorCheck());
             engine.teleport();
         }
         return simulateLocal(mc.player.isDeadOrDying(), engine::teleport);
@@ -151,7 +153,7 @@ public abstract class ClientSession extends ClientSessionState {
                 DirtyCommands.rawLine(DirtyMessages.effectResult(DirtyCommands.CLIENT_TR, wet, level, value));
             }
             case DirtyCommands.Action.ARMOR_CHECK -> {
-                engine.setArmorCheck(enabled);
+                engine.applyLocalArmorCheck(enabled);
                 engine.rules.saveArmorCheckAsync(enabled).thenAccept(saved -> {
                     if (!saved) {
                         Minecraft.getInstance().execute(() ->

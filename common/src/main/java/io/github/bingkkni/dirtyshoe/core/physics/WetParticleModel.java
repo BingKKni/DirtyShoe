@@ -5,10 +5,10 @@ public final class WetParticleModel {
     // 水花等级与步进参数
     public static final class Const {
         public static final int MAX_LEVEL = 5; // 水花等级上限
-        public static final int PER_LEVEL = 2; // 每级增加的目标份数
+        public static final int PER_LEVEL = 1; // 每级增加的目标份数
         public static final double DISTANCE = 0.2; // 增档步距
         public static final double DECAY = 0.2; // 松键降档周期
-        public static final double PERIOD = 0.2; // 每份水花补发周期
+        public static final double PERIOD = 0.3; // 每份水花补发周期
         private static final double EPSILON = 1e-9; // 浮点边界容差
 
         private Const() {}

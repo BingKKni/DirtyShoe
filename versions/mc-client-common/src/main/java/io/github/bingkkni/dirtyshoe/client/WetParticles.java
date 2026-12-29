@@ -22,10 +22,13 @@ final class WetParticles {
     static final class Const {
         static final int ABSENCE_GRACE_TICKS = 100; // 等待远端实体生成或重新进入视野的宽限期
         private static final double LEG_OFFSET = 0.12; // 腿心相对身体中轴的偏移
-        private static final double SPREAD = 0.16; // 脚部水平散布半径
-        private static final double HEIGHT = 0.58; // 腿部垂直散布范围
-        private static final double SPEED = 0.035; // 水花初速度范围
-        private static final double LIFT = 0.02; // 脚底离地偏移
+        private static final double SPREAD = 0.045; // 脚部水平散布半径
+        private static final double HEIGHT = 0.4; // 腿部垂直散布范围
+        private static final double SPEED = 0.012; // 水花初速度范围
+        private static final double LIFT = 0.06; // 脚底离地偏移
+
+        private static final double FORWARD = 0.75; // 运动方向位置预补偿
+        private static final double FOLLOW = 0.85; // 水平位移速度跟随比例
 
         private Const() {}
     }
@@ -33,6 +36,8 @@ final class WetParticles {
     // 单个实体的连续位置和发射进度
     private static final class Motion {
         final WetParticleModel model = new WetParticleModel();
+        double velocityX;
+        double velocityZ;
         Vec3 previous;
         boolean visible;
     }
@@ -115,7 +120,15 @@ final class WetParticles {
         motion.visible = true;
         // 只累积连续的三维位移，排除瞬移
         distance = motion.previous == null ? 0.0 : position.distanceTo(motion.previous);
-        if (distance * distance > PlayerSimulation.Const.TELEPORT_DIST_SQ) distance = 0.0;
+        // 用连续逐帧位移跟随玩家，瞬移不产生粒子补偿
+        if (motion.previous == null || distance * distance > PlayerSimulation.Const.TELEPORT_DIST_SQ) {
+            distance = 0.0;
+            motion.velocityX = motion.velocityZ = 0.0;
+        } else {
+            // 以相邻采样的水平位移估计粒子跟随速度
+            motion.velocityX = position.x - motion.previous.x;
+            motion.velocityZ = position.z - motion.previous.z;
+        }
         flying = player.isFallFlying() || player.getAbilities().flying
             || (!local && !player.onGround() && !player.isPassenger() && !player.onClimbable()
                 && motion.previous != null && Math.abs(position.y - motion.previous.y) < PlayerSimulation.Const.MOVE_EPSILON);
@@ -124,29 +137,46 @@ final class WetParticles {
         count = motion.model.step(PlayerSimulation.Const.TICK_SECONDS, distance, level,
             player.isSpectator() || player.isInWater(), player.isSwimming(), flying,
             local ? input : distance > PlayerSimulation.Const.MOVE_EPSILON);
-        if (count > 0) splash(player, count);
+        if (count > 0) splash(player, count, motion.velocityX, motion.velocityZ);
     }
 
-    // 沿身体朝向分开双腿，在脚底至膝盖之间随机发射原版小水花
-    private static void splash(AbstractClientPlayer player, int count) {
+    // 与游戏实体解耦的水花相对位置与初速度
+    record Splash(double x, double y, double z, double vx, double vy, double vz) {}
+
+    // 将腿部采样点映射至世界朝向，并补偿玩家水平移动
+    static Splash sample(double yaw, double scale, double moveX, double moveZ, double side,
+                         double scatterX, double scatterZ, double height, double jitterX, double jitterZ) {
+        double x;
+        double y;
+        double z;
+        double vx;
+        double vz;
+
+        // 腿心周围收紧散布，并沿实际移动向量前移出生位置
+        x = scale * (side * Math.cos(yaw) * Const.LEG_OFFSET + scatterX * Const.SPREAD) + moveX * Const.FORWARD;
+        y = scale * (Const.LIFT + height * Const.HEIGHT);
+        z = scale * (side * Math.sin(yaw) * Const.LEG_OFFSET + scatterZ * Const.SPREAD) + moveZ * Const.FORWARD;
+        // 原版水花仅在竖直初速度为零时采纳水平速度
+        vx = moveX * Const.FOLLOW + jitterX * Const.SPEED;
+        vz = moveZ * Const.FOLLOW + jitterZ * Const.SPEED;
+        return new Splash(x, y, z, vx, 0.0, vz);
+    }
+
+    // 从脚踝至小腿生成紧贴双腿且跟随移动的原版水花
+    private static void splash(AbstractClientPlayer player, int count, double moveX, double moveZ) {
         double scale = DirtyShoeEngine.particleScale(player);
         double yaw = Math.toRadians(player.yBodyRot);
-        double offsetX;
-        double offsetZ;
-        double side;
+        Splash splash;
         RandomSource random = player.getRandom();
 
-        // 将腿心偏移旋转到世界坐标
-        offsetX = Math.cos(yaw) * Const.LEG_OFFSET;
-        offsetZ = Math.sin(yaw) * Const.LEG_OFFSET;
         for (int i = 0; i < count; i++) {
-            side = random.nextBoolean() ? 1.0 : -1.0;
-            // 位置按体型缩放，初速度使用轻微水平散布和向上分量
+            splash = sample(yaw, scale, moveX, moveZ, random.nextBoolean() ? 1.0 : -1.0,
+                random.triangle(0, 1), random.triangle(0, 1), random.nextDouble(),
+                random.triangle(0, 1), random.triangle(0, 1));
+            // 将腿部相对位置映射到玩家所在的世界坐标
             player.level().addParticle(ParticleTypes.SPLASH,
-                player.getX() + scale * (side * offsetX + random.triangle(0, Const.SPREAD)),
-                player.getY() + scale * (Const.LIFT + random.nextDouble() * Const.HEIGHT),
-                player.getZ() + scale * (side * offsetZ + random.triangle(0, Const.SPREAD)),
-                random.triangle(0, Const.SPEED), random.nextDouble() * Const.SPEED, random.triangle(0, Const.SPEED));
+                player.getX() + splash.x(), player.getY() + splash.y(), player.getZ() + splash.z(),
+                splash.vx(), splash.vy(), splash.vz());
         }
     }
 }

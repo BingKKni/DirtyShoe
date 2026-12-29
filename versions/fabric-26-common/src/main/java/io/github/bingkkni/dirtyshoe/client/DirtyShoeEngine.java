@@ -42,6 +42,7 @@ public final class DirtyShoeEngine implements AutoCloseable {
     public double rain;
     public double currentMultiplier = 1.0;
     public double dirtRateMultiplier;
+    public boolean showHudEffects;
     public boolean inWater;
     public boolean inLava;
     public MediumContact contact = MediumContact.Const.EMPTY;
@@ -53,11 +54,18 @@ public final class DirtyShoeEngine implements AutoCloseable {
         this.rules.invalidateCache();
         this.soil.armorCheck = rules.armorCheck();
         this.dirtRateMultiplier = rules.dirtRateMultiplier();
+        this.showHudEffects = rules.showHudEffects();
     }
 
     // 切换护甲沾灰开关并重置所有进行中的清洗会话
     public void setArmorCheck(boolean enabled) {
         simulation.setArmorCheck(enabled);
+    }
+
+    // 本地配置接管护甲开关并清除旧存档覆盖值
+    public void applyLocalArmorCheck(boolean enabled) {
+        session.markLocalArmorOverrideCleared();
+        simulation.applyLocalArmorCheck(enabled);
     }
 
     // 发生传送、重生或切维度时清空位移参考点、跳跃状态与清洗会话
@@ -95,7 +103,8 @@ public final class DirtyShoeEngine implements AutoCloseable {
             refreshTextures = false;
             rules.reload();
             if (!session.isServerHandled()) {
-                simulation.setArmorCheck(rules.armorCheck());
+                applyLocalArmorCheck(rules.armorCheck());
+                showHudEffects = rules.showHudEffects();
                 dirtRateMultiplier = rules.dirtRateMultiplier();
             }
             textures.close();

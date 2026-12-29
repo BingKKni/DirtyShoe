@@ -21,6 +21,7 @@ import java.util.WeakHashMap;
 import net.fabricmc.fabric.api.networking.v1.ServerPlayNetworking;
 import net.fabricmc.fabric.api.util.TriState;
 import net.fabricmc.loader.api.FabricLoader;
+import net.minecraft.commands.CommandSourceStack;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.Holder;
 import net.minecraft.core.component.DataComponents;
@@ -391,18 +392,32 @@ public final class DirtyShoeServer extends ServerAdapter {
             && !p.getClass().getSimpleName().toLowerCase(Locale.ROOT).contains("fake");
     }
 
+    // 选择器按本模组权限解析，其他执行行为仍使用原始来源
+    @Override
+    CommandSourceStack selectorSource(CommandSourceStack source) {
+        return source.withPermission(source.permissions().union(permission -> permission.equals(Permissions.COMMANDS_ENTITY_SELECTORS)));
+    }
+
+    // 允许具有原版管理权限的非玩家来源执行目标设置
+    @Override
+    boolean canManageSource(CommandSourceStack source) {
+        return source.permissions().hasPermission(Permissions.COMMANDS_GAMEMASTER);
+    }
+
     // 判断传入实体是否为单人房主或具备管理员权限
     @Override
     boolean isAdmin(ServerPlayer p) {
         return server.isSingleplayerOwner(p.nameAndId()) || p.permissions().hasPermission(Permissions.COMMANDS_GAMEMASTER);
     }
 
-    // 按 Fabric Permission API v1、通用外部权限桥接与默认策略的顺序裁决指令权限
+    // 按通用外部权限桥接、Fabric Permission API v1 与默认策略的顺序裁决指令权限
     @Override
     boolean checkPermission(ServerPlayer p, DirtyPermission perm) {
         Boolean ext;
         Identifier id;
 
+        ext = PermissionBridge.queryExternal(p.getUUID(), p, perm);
+        if (ext != null) return ext;
         if (CHECK_PERMISSION_V1 != null) {
             try {
                 id = PERMISSION_IDS.get(perm);
@@ -416,8 +431,7 @@ public final class DirtyShoeServer extends ServerAdapter {
                 }
             } catch (Throwable ignored) {}
         }
-        ext = PermissionBridge.queryExternal(p.getUUID(), p, perm);
-        return ext != null ? ext : perm.defaultAllowInMultiplayer;
+        return isAdmin(p) || perm.defaultAllowInMultiplayer;
     }
 
     // 检查能否向指定真人玩家发送 DirtyShoe 网络包

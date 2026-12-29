@@ -18,6 +18,9 @@ permissions:
       dirtyshoe.set: true
       dirtyshoe.effect: true
       dirtyshoe.reload: true
+      dirtyshoe.armorcheck.others: true
+      dirtyshoe.set.others: true
+      dirtyshoe.effect.others: true
   dirtyshoe.help:
     default: true
   dirtyshoe.current:
@@ -29,4 +32,10 @@ permissions:
   dirtyshoe.effect:
     default: op
   dirtyshoe.reload:
+    default: op
+  dirtyshoe.armorcheck.others:
+    default: op
+  dirtyshoe.set.others:
+    default: op
+  dirtyshoe.effect.others:
     default: op

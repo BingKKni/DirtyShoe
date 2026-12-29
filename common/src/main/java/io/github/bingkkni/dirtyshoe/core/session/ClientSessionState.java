@@ -51,6 +51,7 @@ public abstract class ClientSessionState {
     public boolean protocolMismatch;
     private boolean helloPending = true;
     private boolean dead;
+    private boolean resetArmorOverrideOnLoad;
     private String address;
     private UUID uuid;
     private SkinMask lastSentMask;
@@ -83,6 +84,11 @@ public abstract class ClientSessionState {
     // 仅在当前玩家本地进度载入完成后允许查询和修改
     public final boolean isLocalLoaded() {
         return uuid != null;
+    }
+
+    // 本地配置提前接管时，延迟加载不得恢复旧存档中的护甲覆写
+    public final void markLocalArmorOverrideCleared() {
+        if (!isServerHandled() && !isLocalLoaded()) resetArmorOverrideOnLoad = true;
     }
 
     // 在执行时检查模式，防止握手等待期间的修改被存档覆盖
@@ -151,10 +157,12 @@ public abstract class ClientSessionState {
     // 接管或暂停前先保存迟到握手期间积累的单边进度，再清理旧显示
     private void resetForServer() {
         saveLocalIfActive();
+        resetArmorOverrideOnLoad = false;
         address = null;
         uuid = null;
         lastSentMask = null;
         soil.clearSkinOnly();
+        soil.armorOverride = SoilState.ArmorOverride.FOLLOW;
         soil.boots = null;
         soil.leggings = null;
         soil.inner.sampled = soil.outer.sampled = false;
@@ -175,14 +183,20 @@ public abstract class ClientSessionState {
     }
 
     // 装备追踪完成后按服务器与玩家身份载入本地记录
-    protected final void loadLocal(String serverAddress, UUID playerId) {
-        DirtyShoeCodec.ClientServerPersistenceData saved = storage.load(serverAddress, playerId);
+    protected final void loadLocal(String serverAddress, UUID playerId, boolean localArmorCheck) {
+        DirtyShoeCodec.ClientServerPersistenceData saved = storage.load(serverAddress, playerId, localArmorCheck);
 
         address = serverAddress;
         uuid = playerId;
-        if (saved == null) return;
-        saved.player().applyTo(soil, climate);
-        armor.restoreEquipped(saved.boots(), saved.leggings());
+        if (saved != null) {
+            saved.player().applyTo(soil, climate);
+            armor.restoreEquipped(saved.boots(), saved.leggings());
+        }
+        if (saved == null || resetArmorOverrideOnLoad) {
+            soil.armorOverride = SoilState.ArmorOverride.FOLLOW;
+            soil.armorCheck = localArmorCheck;
+        }
+        resetArmorOverrideOnLoad = false;
     }
 
     // 仅已载入本地进度且存活的玩家执行本地物理，死亡只清空皮肤和气候

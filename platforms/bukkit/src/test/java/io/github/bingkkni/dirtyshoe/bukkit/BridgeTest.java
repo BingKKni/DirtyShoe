@@ -8,17 +8,22 @@ import io.github.bingkkni.dirtyshoe.core.server.DirtyShoeServerCore;
 import io.github.bingkkni.dirtyshoe.core.server.ServerI18n;
 import io.github.bingkkni.dirtyshoe.core.storage.WorldDirtyStorage;
 import java.io.IOException;
+import java.lang.reflect.Field;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
 import java.util.UUID;
 import java.util.logging.Logger;
 import org.bukkit.Bukkit;
 import org.bukkit.NamespacedKey;
+import org.bukkit.command.BlockCommandSender;
 import org.bukkit.command.ConsoleCommandSender;
 import org.bukkit.entity.Player;
+import org.bukkit.entity.minecart.CommandMinecart;
+import org.bukkit.event.player.PlayerCommandSendEvent;
 import org.bukkit.persistence.PersistentDataContainer;
 import org.bukkit.persistence.PersistentDataType;
 import org.bukkit.plugin.Plugin;
@@ -27,18 +32,20 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
-
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertTrue;
-import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.CALLS_REAL_METHODS;
+import static org.mockito.Mockito.clearInvocations;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.mockStatic;
+import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.spy;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
@@ -64,6 +71,135 @@ class BridgeTest {
         when(player.getUniqueId()).thenReturn(id);
         when(player.isOnline()).thenReturn(true);
         when(player.getLocale()).thenReturn("zh_cn");
+    }
+
+    // 原版选择器与精确名字均交由平台解析，授权必须在整组修改前完成
+    @Test
+    void selectorsExactNamesAndAdministrativeSources() throws Exception {
+        UUID otherId = UUID.randomUUID();
+        Player other = mock(Player.class);
+        BlockCommandSender block = mock(BlockCommandSender.class);
+        CommandMinecart minecart = mock(CommandMinecart.class);
+        ConsoleCommandSender console = mock(ConsoleCommandSender.class);
+        BukkitBridge bridge;
+        Commands commands;
+
+        when(player.getName()).thenReturn("Steve");
+        when(other.getName()).thenReturn("Alex");
+        when(other.getUniqueId()).thenReturn(otherId);
+        when(other.isOnline()).thenReturn(true);
+        when(other.getLocale()).thenReturn("en_us");
+        when(block.isOp()).thenReturn(true);
+        when(minecart.isOp()).thenReturn(true);
+        try (var bukkit = mockStatic(Bukkit.class)) {
+            bukkit.when(Bukkit::getBukkitVersion).thenReturn("1.20.1");
+            bukkit.when(() -> Bukkit.getPlayer(id)).thenReturn(player);
+            bukkit.when(() -> Bukkit.getPlayer(otherId)).thenReturn(other);
+            bukkit.when(Bukkit::getOnlinePlayers).thenReturn(List.of(player, other));
+            bukkit.when(() -> Bukkit.getPlayerExact("Alex")).thenReturn(other);
+            bukkit.when(() -> Bukkit.selectEntities(player, "@s")).thenReturn(List.of(player));
+            bukkit.when(() -> Bukkit.selectEntities(player, "@a[distance=..3]")).thenReturn(List.of(player, other));
+            bukkit.when(() -> Bukkit.selectEntities(console, "@r")).thenReturn(List.of(other));
+            bukkit.when(() -> Bukkit.selectEntities(block, "@p")).thenReturn(List.of(other));
+            bukkit.when(() -> Bukkit.selectEntities(minecart, "@a")).thenReturn(List.of(player, other));
+            bukkit.when(() -> Bukkit.selectEntities(player, "@bad")).thenThrow(new IllegalArgumentException());
+            bridge = bridge();
+            doReturn(new String[2]).when(bridge).getEquippedArmorIds(otherId);
+            doReturn(null).when(bridge).samplePlayer(otherId);
+            doReturn("world").when(bridge).getDimensionKey(otherId);
+            doReturn(new double[3]).when(bridge).getPlayerPos(otherId);
+            doReturn(List.of(id, otherId)).when(bridge).getOnlinePlayers();
+            bridge.core.onPlayerJoin(otherId);
+            commands = new Commands(bridge);
+            when(player.hasPermission(DirtyPermission.SET.node)).thenReturn(true);
+            commands.onCommand(player, null, "", "set coverage @s 50%".split(" "));
+            assertTrue(bridge.core.playerData(id).inner().coverage(index -> true) > 0.4);
+            commands.onCommand(player, null, "", "set coverage @a[distance=..3] 100%".split(" "));
+            assertEquals(0, bridge.core.playerData(otherId).inner().coverage(index -> true));
+            assertTrue(bridge.core.playerData(id).inner().coverage(index -> true) < 0.6);
+            assertFalse(commands.onTabComplete(player, null, "", new String[]{"set", "coverage", ""}).contains("@a"));
+            when(player.hasPermission(DirtyPermission.SET_OTHERS.node)).thenReturn(true);
+            commands.onCommand(player, null, "", "set coverage @a[distance=..3] 100%".split(" "));
+            assertEquals(1, bridge.core.playerData(otherId).inner().coverage(index -> true));
+            commands.onCommand(player, null, "", "set coverage Alex 50%".split(" "));
+            assertTrue(bridge.core.playerData(otherId).inner().coverage(index -> true) < 0.6);
+            commands.onCommand(player, null, "", "set coverage Al 100%".split(" "));
+            bukkit.verify(() -> Bukkit.getPlayer("Al"), never());
+            verify(player).sendMessage(ServerI18n.tr("zh_cn", "dirtyshoe.command.no_targets"));
+            commands.onCommand(player, null, "", "set coverage @bad 100%".split(" "));
+            verify(player).sendMessage(ServerI18n.tr("zh_cn", "dirtyshoe.command.invalid_syntax"));
+            commands.onCommand(console, null, "", "set armorcheck @r default".split(" "));
+            assertEquals(SoilState.ArmorOverride.FOLLOW, bridge.core.playerData(otherId).armorOverride());
+            commands.onCommand(block, null, "", "set armorcheck @p disable".split(" "));
+            assertFalse(bridge.core.playerData(otherId).armorCheck());
+            when(block.isPermissionSet(DirtyPermission.ARMOR_CHECK_OTHERS.node)).thenReturn(true);
+            when(block.hasPermission(DirtyPermission.ARMOR_CHECK_OTHERS.node)).thenReturn(false);
+            commands.onCommand(block, null, "", "set armorcheck @p enable".split(" "));
+            assertFalse(bridge.core.playerData(otherId).armorCheck());
+            when(block.isPermissionSet(DirtyPermission.ARMOR_CHECK_OTHERS.node)).thenReturn(false);
+            when(block.isPermissionSet(DirtyPermission.Const.WILDCARD_NODE)).thenReturn(true);
+            when(block.hasPermission(DirtyPermission.Const.WILDCARD_NODE)).thenReturn(false);
+            commands.onCommand(block, null, "", "set armorcheck @p enable".split(" "));
+            assertFalse(bridge.core.playerData(otherId).armorCheck());
+            bukkit.when(() -> Bukkit.getPlayerExact("enable")).thenReturn(other);
+            bukkit.when(() -> Bukkit.getPlayerExact("wet")).thenReturn(other);
+            commands.onCommand(console, null, "", "set armorcheck enable enable".split(" "));
+            assertTrue(bridge.core.playerData(otherId).armorCheck());
+            commands.onCommand(console, null, "", "set effect wet wet 30".split(" "));
+            assertEquals(30, bridge.core.playerData(otherId).climate().wetManualRemaining());
+            assertTrue(commands.onTabComplete(console, null, "", new String[]{"set", "armorcheck", "enable", "dis"}).contains("disable"));
+            assertTrue(commands.onTabComplete(console, null, "", new String[]{"set", "effect", "wet", "w"}).contains("wet"));
+            assertTrue(commands.onTabComplete(console, null, "", new String[]{"set", "effect", "wet", "wet", "3"}).contains("30"));
+            commands.onCommand(minecart, null, "", "set effect @a wet infinity 2 true".split(" "));
+            assertEquals(2, bridge.core.playerData(otherId).climate().wetManualLevel());
+            assertEquals(2, bridge.core.playerData(id).climate().wetManualLevel());
+            assertTrue(commands.onTabComplete(console, null, "", new String[]{"set", "armorcheck", "@r", ""}).contains("default"));
+            assertFalse(commands.onTabComplete(console, null, "", new String[]{"set", "armorcheck", ""}).contains("enable"));
+        }
+    }
+
+    // 精确拒绝优先于管理员与通配符，变更后立刻刷新客户端根命令
+    @Test
+    void explicitDenialHidesRootAndRefreshesCommands() throws Exception {
+        BukkitBridge bridge;
+        DirtyShoePlugin listener = mock(DirtyShoePlugin.class, CALLS_REAL_METHODS);
+        Field coreField = DirtyShoePlugin.class.getDeclaredField("core");
+        PlayerCommandSendEvent event;
+
+        when(player.isOp()).thenReturn(true);
+        for (DirtyPermission permission : DirtyPermission.values()) {
+            when(player.isPermissionSet(permission.node)).thenReturn(true);
+            when(player.hasPermission(permission.node)).thenReturn(false);
+        }
+        when(player.isPermissionSet(DirtyPermission.Const.WILDCARD_NODE)).thenReturn(true);
+        when(player.hasPermission(DirtyPermission.Const.WILDCARD_NODE)).thenReturn(true);
+        try (var bukkit = mockStatic(Bukkit.class)) {
+            bukkit.when(Bukkit::getBukkitVersion).thenReturn("1.20.1");
+            bukkit.when(() -> Bukkit.getPlayer(id)).thenReturn(player);
+            bridge = bridge();
+            assertFalse(bridge.hasPermission(id, DirtyPermission.HELP));
+            coreField.setAccessible(true);
+            coreField.set(listener, bridge.core);
+            event = new PlayerCommandSendEvent(player, new HashSet<>(List.of("DIRTYSHOE", "DirtyShoe:DirtyShoe", "dirtyshoe:other", "other:dirtyshoe")));
+            listener.commandVisibility(event);
+            assertEquals(Set.of("dirtyshoe:other", "other:dirtyshoe"), event.getCommands());
+            clearInvocations(player);
+            bridge.core.tick();
+            verify(player, never()).updateCommands();
+            when(player.hasPermission(DirtyPermission.HELP.node)).thenReturn(true);
+            bridge.core.tick();
+            verify(player).updateCommands();
+            event = new PlayerCommandSendEvent(player, new HashSet<>(List.of("dirtyshoe", "dirtyshoe:dirtyshoe")));
+            listener.commandVisibility(event);
+            assertEquals(2, event.getCommands().size());
+            clearInvocations(player);
+            assertTrue(bridge.core.commandReload(null));
+            verify(player).updateCommands();
+            when(player.isPermissionSet(DirtyPermission.HELP.node)).thenReturn(false);
+            assertTrue(bridge.hasPermission(id, DirtyPermission.HELP));
+            when(player.hasPermission(DirtyPermission.Const.WILDCARD_NODE)).thenReturn(false);
+            assertFalse(bridge.hasPermission(id, DirtyPermission.HELP));
+        }
     }
 
     // 覆盖各代潜行模型分界
@@ -230,7 +366,7 @@ class BridgeTest {
             assertTrue(bridge.reloadConfig());
             assertEquals("denied", bridge.core.translator(id).tr(key));
             new Commands(bridge).onCommand(console, null, "", new String[]{"reload"});
-            verify(console).sendMessage(ServerI18n.tr("en_us", "dirtyshoe.command.reloaded"));
+            verify(console).sendMessage(bridge.core.translator(null).tr("dirtyshoe.command.reloaded"));
             previous = bridge.getI18n();
             Files.writeString(messages, key + ": 5");
             assertFalse(bridge.reloadConfig());

@@ -81,6 +81,7 @@ abstract class LeaseStorage implements DirtyStorage, AutoCloseable {
         final Set<String> rejected = ConcurrentHashMap.newKeySet();
         final Set<String> pieces = ConcurrentHashMap.newKeySet();
         final UUID player;
+        final String token = UUID.randomUUID().toString();
         volatile boolean leaving;
         volatile long until;
         long version;
@@ -133,7 +134,7 @@ abstract class LeaseStorage implements DirtyStorage, AutoCloseable {
     LeaseStorage(Settings.Database db, BiConsumer<String, Throwable> warning) {
         this.db = db;
         this.warning = warning;
-        owner = UUID.randomUUID().toString();
+        owner = db.owner() != null && !db.owner().isBlank() ? db.owner() : UUID.randomUUID().toString();
         // 错开各服首次清理时间
         nextCleanup = System.currentTimeMillis() + ThreadLocalRandom.current().nextLong(TimeUnit.MINUTES.toMillis(10));
         workers = new ThreadPoolExecutor(db.maximum(), db.maximum(), 0, TimeUnit.MILLISECONDS,
@@ -173,16 +174,21 @@ abstract class LeaseStorage implements DirtyStorage, AutoCloseable {
     abstract void open() throws Exception;
 
     // 竞争失败返回空值，数据库错误直接抛出
-    abstract Row acquire(UUID id, long now, long until) throws Exception;
+    abstract Row acquire(UUID id, long now, long until, Lease lease) throws Exception;
 
     // 空数据只释放，非空数据检查版本后提交
     abstract boolean write(UUID id, long version, byte[] data, boolean release, long now) throws Exception;
 
     // 批量延长仍有效的本服租约
-    abstract int renew(Collection<UUID> ids, long now, long until) throws Exception;
+    abstract Set<UUID> renew(Map<UUID, Lease> batch, long now, long until) throws Exception;
 
-    // 未命中时一次查询核实整批持有者
-    abstract Set<UUID> confirmed(Collection<UUID> ids, long until) throws Exception;
+    // 直接调用时也捕获原始租约代际
+    final int renew(Collection<UUID> ids, long now, long until) throws Exception {
+        Map<UUID, Lease> batch = new HashMap<>();
+
+        for (UUID id : ids) batch.put(id, leases.get(id));
+        return renew(batch, now, until).size();
+    }
 
     // 精确读取单件护甲
     abstract ArmorRow readArmor(String id) throws Exception;
@@ -255,17 +261,16 @@ abstract class LeaseStorage implements DirtyStorage, AutoCloseable {
             long now = System.currentTimeMillis();
             // 租约从发起查询时开始计算，避免本地过度估计有效期
             long until = now + db.lease();
-            Row row = acquire(id, now, until);
-            Lease lease;
+            Lease lease = new Lease(id);
+            Row row = acquire(id, now, until, lease);
             SoilState state;
 
             if (row == null) return null;
             if (!safe(until)) throw new IOException("Expired acquisition " + id);
-            lease = new Lease(id);
             lease.version = row.version();
             lease.until = until;
             leases.put(id, lease);
-            if (row.data() != null) return new PlayerLoad(DirtyShoeCodec.decodePlayerData(row.data()), lease);
+            if (row.data() != null) return new PlayerLoad(DirtyShoeCodec.decodePlayerData(row.data()).resolveArmorCheck(armor), lease);
             state = new SoilState(0L);
             state.armorCheck = armor;
             return new PlayerLoad(PlayerPersistenceData.capture(state, new Climate()), lease);
@@ -438,12 +443,14 @@ abstract class LeaseStorage implements DirtyStorage, AutoCloseable {
         // 截止时间按本批发起时间计算
         long until = start + db.lease();
         Set<UUID> ok;
+        Map<UUID, Lease> active = new HashMap<>();
         Lease lease;
 
         keys = keys.stream().filter(id -> valid(batch.get(id)) && !batch.get(id).leaving).toList();
         if (keys.isEmpty()) return;
         try {
-            ok = renew(keys, start, until) == keys.size() ? Set.copyOf(keys) : confirmed(keys, until);
+            for (UUID id : keys) active.put(id, batch.get(id));
+            ok = renew(active, start, until);
         } catch (Exception ex) {
             warning.accept("Lease renewal failed " + keys, ex);
             ok = Set.of();

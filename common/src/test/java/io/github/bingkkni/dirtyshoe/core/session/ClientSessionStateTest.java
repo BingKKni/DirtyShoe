@@ -4,7 +4,12 @@ import io.github.bingkkni.dirtyshoe.core.physics.Climate;
 import io.github.bingkkni.dirtyshoe.core.physics.SoilLayer;
 import io.github.bingkkni.dirtyshoe.core.physics.SoilState;
 import io.github.bingkkni.dirtyshoe.core.protocol.DirtyShoeProtocol;
+import io.github.bingkkni.dirtyshoe.core.protocol.DirtyShoeCodec;
+import io.github.bingkkni.dirtyshoe.core.storage.AtomicFiles;
 import io.github.bingkkni.dirtyshoe.core.storage.ClientLocalStorage;
+import java.io.ByteArrayOutputStream;
+import java.io.DataOutputStream;
+import java.io.IOException;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.List;
@@ -81,6 +86,46 @@ final class ClientSessionStateTest {
     private final Climate climate = new Climate();
     private final PluginArmorMemory armor = new PluginArmorMemory();
 
+    // 独立生成旧版关闭护甲的本地存档，提前本地接管后不恢复禁用覆写
+    @Test
+    void localArmorResetBeforeLegacyLoadUsesCurrentConfiguration() throws IOException {
+        ByteArrayOutputStream raw = new ByteArrayOutputStream();
+        ClientLocalStorage storage = new ClientLocalStorage(temp, (message, failure) -> { throw new AssertionError(failure); });
+        Session session = new Session(temp, soil, climate, armor);
+
+        try (var out = new DataOutputStream(raw)) {
+            out.writeInt(DirtyShoeCodec.Const.MAGIC);
+            out.writeByte(DirtyShoeCodec.Const.FORMAT_VERSION);
+            out.writeByte(DirtyShoeCodec.FileKind.CLIENT_SERVER);
+            DirtyShoeCodec.writeLayerFull(out, new SoilLayer());
+            DirtyShoeCodec.writeLayerFull(out, new SoilLayer());
+            for (double value : new double[]{Climate.Const.INITIAL_WATER_AGE, 0, 0, 0, 0, 1}) out.writeDouble(value);
+            out.writeInt(0);
+            for (int index = 0; index < 4; index++) out.writeDouble(0);
+            out.writeInt(0);
+            out.writeDouble(0);
+            out.writeInt(0);
+            out.writeDouble(0);
+            out.writeBoolean(false);
+            out.writeLong(0);
+            for (int index = 0; index < 3; index++) out.writeDouble(0);
+            out.writeBoolean(false);
+            out.writeBoolean(false);
+        }
+        AtomicFiles.writeAtomic(storage.path(Const.ADDRESS, playerId), DirtyShoeCodec.compress(raw.toByteArray()));
+        assertEquals(SoilState.ArmorOverride.DISABLE, storage.load(Const.ADDRESS, playerId, true).player().armorOverride());
+        session.markLocalArmorOverrideCleared();
+        for (int tick = 1; tick < ClientSessionState.Const.LOCAL_LOAD_DELAY_TICKS; tick++) assertFalse(session.needsLocalLoad(false));
+        assertTrue(session.needsLocalLoad(false));
+        session.loadLocal(Const.ADDRESS, playerId, true);
+        assertEquals(SoilState.ArmorOverride.FOLLOW, soil.armorOverride);
+        assertTrue(soil.armorCheck);
+        session = new Session(temp, soil, climate, armor);
+        session.loadLocal(Const.ADDRESS, playerId, true);
+        assertEquals(SoilState.ArmorOverride.DISABLE, soil.armorOverride);
+        assertFalse(soil.armorCheck);
+    }
+
     // 推进到单边模式并载入当前已穿戴装备
     private Session local() {
         Session session = new Session(temp, soil, climate, armor);
@@ -88,9 +133,32 @@ final class ClientSessionStateTest {
         for (int i = 1; i < ClientSessionState.Const.LOCAL_LOAD_DELAY_TICKS; i++) assertFalse(session.needsLocalLoad(false));
         assertTrue(session.needsLocalLoad(false));
         moveBoots("feet", PluginArmorMemory.SlotKind.EQUIPPED_FEET, false);
-        session.loadLocal(Const.ADDRESS, playerId);
+        session.loadLocal(Const.ADDRESS, playerId, true);
         assertTrue(session.simulateLocal(false, () -> {}));
         return session;
+    }
+
+    // 跟随本地配置的存档忽略旧生效值，显式覆写仍然保留
+    @Test
+    void localArmorFollowUsesCurrentConfiguration() {
+        Session session = local();
+
+        soil.armorCheck = false;
+        soil.armorOverride = SoilState.ArmorOverride.FOLLOW;
+        session.saveLocalIfActive();
+        new Session(temp, soil, climate, armor).loadLocal(Const.ADDRESS, playerId, true);
+        assertTrue(soil.armorCheck);
+        soil.armorOverride = SoilState.ArmorOverride.DISABLE;
+        session.saveLocalIfActive();
+        soil.armorCheck = true;
+        new Session(temp, soil, climate, armor).loadLocal(Const.ADDRESS, playerId, true);
+        assertFalse(soil.armorCheck);
+        soil.armorOverride = SoilState.ArmorOverride.FOLLOW;
+        soil.armorCheck = true;
+        session.saveLocalIfActive();
+        soil.armorCheck = true;
+        new Session(temp, soil, climate, armor).loadLocal(Const.ADDRESS, playerId, true);
+        assertTrue(soil.armorCheck);
     }
 
     // 模拟同件靴子在穿戴槽与打开的容器间移动
@@ -116,7 +184,7 @@ final class ClientSessionStateTest {
         assertTrue(session.needsLocalLoad(false));
         assertFalse(session.runLocalCommand(() -> { throw new AssertionError(); }));
         assertEquals(0, climate.wetCommand.level);
-        session.loadLocal(Const.ADDRESS, playerId);
+        session.loadLocal(Const.ADDRESS, playerId, true);
         assertEquals(2, climate.wetCommand.level);
         assertTrue(session.runLocalCommand(change));
         assertEquals(3, climate.wetCommand.level);

@@ -157,7 +157,24 @@ final class BukkitBridge implements DirtyShoeServerCore.ServerBridge {
     public boolean hasPermission(UUID id, DirtyPermission permission) {
         Player player = Bukkit.getPlayer(id);
 
-        return real(player) && (player.hasPermission(permission.node) || player.hasPermission(DirtyPermission.Const.WILDCARD_NODE));
+        if (!real(player)) return false;
+        if (player.isPermissionSet(permission.node)) return player.hasPermission(permission.node);
+        if (player.isPermissionSet(DirtyPermission.Const.WILDCARD_NODE)) return player.hasPermission(DirtyPermission.Const.WILDCARD_NODE);
+        return player.hasPermission(permission.node);
+    }
+
+    // 返回反馈中使用的在线玩家游戏名
+    public String getPlayerName(UUID id) {
+        Player player = Bukkit.getPlayer(id);
+
+        return player == null ? id.toString() : player.getName();
+    }
+
+    // 权限可见性改变时刷新客户端命令树
+    public void syncCommands(UUID id) {
+        Player player = Bukkit.getPlayer(id);
+
+        if (real(player)) player.updateCommands();
     }
 
     // 过滤离线玩家和常见假人

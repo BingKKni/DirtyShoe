@@ -1,18 +1,68 @@
 package io.github.bingkkni.dirtyshoe.server;
 
+import io.github.bingkkni.dirtyshoe.core.protocol.DirtyPermission;
+import com.mojang.brigadier.arguments.ArgumentType;
 import com.mojang.brigadier.arguments.BoolArgumentType;
 import com.mojang.brigadier.arguments.IntegerArgumentType;
 import com.mojang.brigadier.arguments.StringArgumentType;
 import com.mojang.brigadier.builder.LiteralArgumentBuilder;
 import com.mojang.brigadier.builder.RequiredArgumentBuilder;
+import com.mojang.brigadier.context.CommandContext;
+import com.mojang.brigadier.exceptions.CommandSyntaxException;
 import com.mojang.brigadier.suggestion.SuggestionProvider;
+import java.util.Collection;
 import java.util.List;
 import java.util.function.Predicate;
 import net.minecraft.commands.CommandSourceStack;
+import net.minecraft.commands.arguments.EntityArgument;
+import net.minecraft.commands.arguments.selector.EntitySelector;
+import net.minecraft.server.level.ServerPlayer;
 
 // 使用同一棵 Brigadier 指令树解析和补全的版本适配
 final class CommandPlatform {
+    // 本模组独占的原版参数常量
+    private static final class Const {
+        private static final ArgumentType<EntitySelector> TARGETS = EntityArgument.players(); // 本模组目标节点独占的原版参数实例
+
+        private Const() {}
+    }
+
     private CommandPlatform() {}
+
+    // 仅识别本模组注册的原版参数，避免改变其他指令的选择器授权
+    static boolean ownsTargetsArgument(Object argument) {
+        return argument == Const.TARGETS;
+    }
+
+    // 提取命令树实际解析的参数，现代包装器不参与身份判断
+    static Object unwrapTargetsArgument(ArgumentType<?> argument) {
+        return argument;
+    }
+
+    // 使用原版玩家选择器参数并保留原版玩家名补全
+    static RequiredArgumentBuilder<CommandSourceStack, ?> players(String name, DirtyPermission othersPermission) {
+        return RequiredArgumentBuilder.<CommandSourceStack, EntitySelector>argument(name, Const.TARGETS).suggests((context, builder) -> {
+            for (String choice : DirtyShoeServerCommands.targetSuggestions(context.getSource().getServer(),
+                    context.getSource().getPlayer(), othersPermission)) {
+                if (choice.startsWith(builder.getRemaining())) builder.suggest(choice);
+            }
+            return builder.buildFuture();
+        });
+    }
+
+    // 由原版选择器解析目标玩家集合
+    static Collection<ServerPlayer> getPlayers(CommandContext<CommandSourceStack> context, String name) throws CommandSyntaxException {
+        DirtyShoeServer adapter = DirtyShoeServer.get(context.getSource().getServer());
+
+        // 临时来源仅用于选择器求值，执行者与最终授权始终使用原始来源
+        return EntityArgument.getPlayers(context.copyFor(adapter.selectorSource(context.getSource())), name);
+    }
+
+    // 为参数节点保留可转换的动态权限谓词
+    static <T> RequiredArgumentBuilder<CommandSourceStack, T> restrict(RequiredArgumentBuilder<CommandSourceStack, T> builder,
+                                                                      Predicate<CommandSourceStack> check) {
+        return builder.requires(check);
+    }
 
     // 使用原版布尔参数校验隐藏标志并提供补全
     static RequiredArgumentBuilder<CommandSourceStack, Boolean> hideParticles() {

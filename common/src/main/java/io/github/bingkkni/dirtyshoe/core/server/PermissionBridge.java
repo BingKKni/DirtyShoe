@@ -162,11 +162,6 @@ public final class PermissionBridge {
             if (Boolean.TRUE.equals(acc.isPermissionSet().invoke(bukkit, DirtyPermission.Const.WILDCARD_NODE))) {
                 return (Boolean) acc.hasPermission().invoke(bukkit, DirtyPermission.Const.WILDCARD_NODE);
             }
-            if (!permission.defaultAllowInMultiplayer
-                    && (Boolean.TRUE.equals(acc.hasPermission().invoke(bukkit, permission.node))
-                        || Boolean.TRUE.equals(acc.hasPermission().invoke(bukkit, DirtyPermission.Const.WILDCARD_NODE)))) {
-                return Boolean.TRUE;
-            }
         } catch (Throwable ignored) {}
         return null;
     }

@@ -4,10 +4,12 @@ import io.github.bingkkni.dirtyshoe.core.physics.Climate;
 import io.github.bingkkni.dirtyshoe.core.physics.SoilLayer;
 import io.github.bingkkni.dirtyshoe.core.physics.SoilState;
 import io.github.bingkkni.dirtyshoe.core.physics.SurfaceRules;
+import io.github.bingkkni.dirtyshoe.core.protocol.DirtyPermission;
 import io.github.bingkkni.dirtyshoe.core.server.ServerI18n;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.function.IntPredicate;
+import java.util.function.Predicate;
 
 // 极简无前缀聊天反馈文案生成器，供服务端原生命令与客户端单边命令统一调用
 public final class DirtyMessages {
@@ -32,17 +34,37 @@ public final class DirtyMessages {
         return (key, args) -> ServerI18n.tr(locale, key, args);
     }
 
-    // 生成无标题无前缀的指令帮助菜单
+    // 客户端单边帮助保留全部本地指令
     public static List<String> help(Translator tr, boolean server) {
-        List<String> lines = new ArrayList<>(List.of(
-            "§a/dirtyshoe current §7- §f" + tr.tr("dirtyshoe.menu.current"),
-            "§a/dirtyshoe set armorcheck <enable|disable> §7- §f" + tr.tr("dirtyshoe.menu.armorcheck"),
-            "§a/dirtyshoe set coverage <0%~100%> §7- §f" + tr.tr("dirtyshoe.menu.coverage"),
-            "§a/dirtyshoe set concentration <0%~100%> §7- §f" + tr.tr("dirtyshoe.menu.concentration"),
-            "§a/dirtyshoe set effect <wet|dry> " + tr.tr("dirtyshoe.menu.effect_arg") + " [0~255] [hideParticles] §7- §f" + tr.tr("dirtyshoe.menu.effect"),
-            "§a/dirtyshoe set effect <wet|dry> clear"
-        ));
-        if (server) lines.add("§a/dirtyshoe reload §7- §f" + tr.tr("dirtyshoe.menu.reload"));
+        return help(tr, server, permission -> true);
+    }
+
+    // 按执行者实际权限生成可见指令菜单
+    public static List<String> help(Translator tr, boolean server, Predicate<DirtyPermission> allowed) {
+        String targets;
+        List<String> lines = new ArrayList<>();
+
+        if (allowed.test(DirtyPermission.CURRENT)) lines.add("§a/dirtyshoe current §7- §f" + tr.tr("dirtyshoe.menu.current"));
+        if (allowed.test(DirtyPermission.ARMOR_CHECK) || allowed.test(DirtyPermission.ARMOR_CHECK_OTHERS)) {
+            targets = server && allowed.test(DirtyPermission.ARMOR_CHECK_OTHERS)
+                ? allowed.test(DirtyPermission.ARMOR_CHECK) ? "[targets] " : "<targets> " : "";
+            lines.add("§a/dirtyshoe set armorcheck " + targets + (server ? "<enable|disable|default>" : "<enable|disable>")
+                + " §7- §f" + tr.tr("dirtyshoe.menu.armorcheck"));
+        }
+        if (allowed.test(DirtyPermission.SET) || allowed.test(DirtyPermission.SET_OTHERS)) {
+            targets = server && allowed.test(DirtyPermission.SET_OTHERS)
+                ? allowed.test(DirtyPermission.SET) ? "[targets] " : "<targets> " : "";
+            lines.add("§a/dirtyshoe set coverage " + targets + "<0%~100%> §7- §f" + tr.tr("dirtyshoe.menu.coverage"));
+            lines.add("§a/dirtyshoe set concentration " + targets + "<0%~100%> §7- §f" + tr.tr("dirtyshoe.menu.concentration"));
+        }
+        if (allowed.test(DirtyPermission.EFFECT) || allowed.test(DirtyPermission.EFFECT_OTHERS)) {
+            targets = server && allowed.test(DirtyPermission.EFFECT_OTHERS)
+                ? allowed.test(DirtyPermission.EFFECT) ? "[targets] " : "<targets> " : "";
+            lines.add("§a/dirtyshoe set effect " + targets + "<wet|dry> " + tr.tr("dirtyshoe.menu.effect_arg")
+                + " [0~255] [hideParticles] §7- §f" + tr.tr("dirtyshoe.menu.effect"));
+            lines.add("§a/dirtyshoe set effect " + targets + "<wet|dry> clear");
+        }
+        if (server && allowed.test(DirtyPermission.RELOAD)) lines.add("§a/dirtyshoe reload §7- §f" + tr.tr("dirtyshoe.menu.reload"));
         return lines;
     }
 

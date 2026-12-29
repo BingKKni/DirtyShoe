@@ -54,6 +54,7 @@ public final class DirtyShoeCodec {
         SoilLayer outer,
         Climate.Snapshot climate,
         boolean armorCheck,
+        int armorOverride,
         long contacts,
         double dustBudget,
         double stain0,
@@ -66,11 +67,19 @@ public final class DirtyShoeCodec {
                 copyLayer(state.outer),
                 climate.snapshot(),
                 state.armorCheck,
+                state.armorOverride,
                 state.contacts(),
                 state.dustBudget(),
                 state.stainBudget(SoilState.Const.CHANNEL_LOW),
                 state.stainBudget(SoilState.Const.CHANNEL_HIGH)
             );
+        }
+
+        // 按当前配置重新解析持久化覆写，保留快照中的其余标量
+        public PlayerPersistenceData resolveArmorCheck(boolean globalConfig) {
+            return new PlayerPersistenceData(inner, outer, climate,
+                SoilState.ArmorOverride.resolve(armorOverride, globalConfig), armorOverride,
+                contacts, dustBudget, stain0, stain1);
         }
 
         // 生成一份全干净的默认玩家持久化数据
@@ -87,6 +96,7 @@ public final class DirtyShoeCodec {
                 sanitizeLayer(p.outer),
                 p.climate,
                 p.armorCheck,
+                p.armorOverride,
                 p.contacts,
                 p.dustBudget,
                 p.stain0,
@@ -97,6 +107,7 @@ public final class DirtyShoeCodec {
         // 预算只保存未结算的小数部分，防止异常积压随存档传递
         private void validate() throws IOException {
             if (inner == null || outer == null || climate == null || !climate.valid() || contacts < 0
+                    || !SoilState.ArmorOverride.valid(armorOverride)
                     || !SoilState.validBudget(dustBudget) || !SoilState.validBudget(stain0) || !SoilState.validBudget(stain1)) {
                 throw new IOException("Invalid player state");
             }
@@ -128,6 +139,7 @@ public final class DirtyShoeCodec {
             state.outer.copyFrom(outer);
             targetClimate.restore(climate);
             state.restoreScalars(armorCheck, contacts, dustBudget, stain0, stain1);
+            state.armorOverride = armorOverride;
         }
     }
 
@@ -404,8 +416,8 @@ public final class DirtyShoeCodec {
         out.writeInt(s.dryManualLevel());
         out.writeDouble(s.dryManualRemaining());
         if (persistent) out.writeByte(Const.EXTENDED_CLIMATE_MARKER);
-        out.writeBoolean(s.dimensionWet());
-        out.writeBoolean(s.dimensionDry());
+        out.writeDouble(s.dimensionWetValue());
+        out.writeDouble(s.dimensionDryValue());
         out.writeBoolean(s.wetManualHideParticles());
         out.writeBoolean(s.dryManualHideParticles());
         out.writeDouble(s.rainDecay());
@@ -417,7 +429,7 @@ public final class DirtyShoeCodec {
     }
 
     // 旧版存档的护甲开关同时承担布局判别职责
-    private record ClimateFields(Climate.Snapshot climate, boolean armorCheck) {}
+    private record ClimateFields(Climate.Snapshot climate, boolean armorCheck, boolean legacy) {}
 
     // 网络固定读取完整气候，存档按首个扩展字节唯一确定布局
     private static ClimateFields readClimateFields(DataInput in, boolean persistent) throws IOException {
@@ -436,13 +448,13 @@ public final class DirtyShoeCodec {
         double dry;
         double wetRemaining;
         double dryRemaining;
+        double dimensionWet;
+        double dimensionDry;
         boolean wasWater = readFlag(in);
         boolean wasLava = readFlag(in);
         boolean wasRain = readFlag(in);
         boolean wasSnow = readFlag(in);
         boolean legacy;
-        boolean dimensionWet;
-        boolean dimensionDry;
         Climate.Snapshot snapshot;
 
         automaticWet = readFinite(in);
@@ -456,15 +468,15 @@ public final class DirtyShoeCodec {
         next = persistent ? in.readUnsignedByte() : Const.EXTENDED_CLIMATE_MARKER;
         legacy = next == 0 || next == 1;
         if (!legacy && next != Const.EXTENDED_CLIMATE_MARKER) throw new IOException("Invalid climate marker");
-        dimensionWet = !legacy && readFlag(in);
-        // 仅旧版缺少维度标志，按超出岩浆防护的干燥分量推断
-        dimensionDry = legacy ? automaticDry > lavaProtection + Climate.Const.DIMENSION_EPSILON : readFlag(in);
+        dimensionWet = legacy ? 0.0 : readFinite(in);
+        // 旧档只在自动干燥明显超过岩浆分量时恢复常驻维度源
+        dimensionDry = legacy ? automaticDry > lavaProtection + Climate.Const.DIMENSION_EPSILON ? automaticDry : 0.0 : readFinite(in);
         snapshot = new Climate.Snapshot(waterAge, rainBonus, snowBonus, lavaProtection, interval, activity,
             wasWater, wasLava, wasRain, wasSnow, automaticWet, automaticDry, wet, dry,
             wetLevel, wetRemaining, dryLevel, dryRemaining, dimensionWet, dimensionDry,
             !legacy && readFlag(in), !legacy && readFlag(in), legacy ? Climate.Const.RAIN_DECAY : readFinite(in));
         if (!snapshot.valid()) throw new IOException("Invalid climate");
-        return new ClimateFields(snapshot, legacy ? next == 1 : persistent && readFlag(in));
+        return new ClimateFields(snapshot, legacy ? next == 1 : persistent && readFlag(in), legacy);
     }
 
     // 读取单个双精度浮点数并拦截 NaN 与无穷大
@@ -482,6 +494,7 @@ public final class DirtyShoeCodec {
         writeLayerFull(out, p.outer());
         writeClimate(out, p.climate(), true);
         out.writeBoolean(p.armorCheck());
+        out.writeByte(p.armorOverride());
         out.writeLong(p.contacts());
         out.writeDouble(p.dustBudget());
         out.writeDouble(p.stain0());
@@ -495,6 +508,7 @@ public final class DirtyShoeCodec {
         ClimateFields fields = readClimateFields(in, true);
         PlayerPersistenceData data = new PlayerPersistenceData(
             inner, outer, fields.climate(), fields.armorCheck(),
+            fields.legacy() ? (fields.armorCheck() ? SoilState.ArmorOverride.ENABLE : SoilState.ArmorOverride.DISABLE) : in.readUnsignedByte(),
             in.readLong(),
             readFinite(in),
             readFinite(in),

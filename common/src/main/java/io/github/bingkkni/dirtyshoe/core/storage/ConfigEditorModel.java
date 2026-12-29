@@ -6,7 +6,6 @@ import io.github.bingkkni.dirtyshoe.core.server.ServerI18n;
 import io.github.bingkkni.dirtyshoe.core.storage.DirtyShoeConfig.BlockDefaults;
 import io.github.bingkkni.dirtyshoe.core.storage.DirtyShoeConfig.DimensionClimate;
 import io.github.bingkkni.dirtyshoe.core.storage.DirtyShoeConfig.MessageMode;
-import java.io.IOException;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.List;
@@ -35,15 +34,21 @@ public final class ConfigEditorModel {
     // 数值字段与草稿写入操作
     public record Field(String key, double value, double max, DoubleConsumer write) {}
 
+    private long expectedRevision;
     private final DirtyShoeConfig live;
     private DirtyShoeConfig draft;
+    private DirtyShoeConfig savedBaseline;
     private String baseline;
 
     // 冻结打开界面时的配置
     public ConfigEditorModel(DirtyShoeConfig live) {
         this.live = live;
-        draft = live.copy();
-        baseline = draft.snapshotText();
+        synchronized (live) {
+            draft = live.copy();
+            savedBaseline = live.copy();
+            expectedRevision = live.revision();
+            baseline = draft.snapshotText();
+        }
     }
 
     // 仅供表单编辑，保存时再次独立校验
@@ -208,25 +213,20 @@ public final class ConfigEditorModel {
         return true;
     }
 
-    // 与护甲开关共用顺序写盘队列，回到调用方线程提交内存快照
+    // 使用打开界面时捕获的修订号和基线，保存成功后刷新独立草稿
     public CompletableFuture<Boolean> save(Path directory, Executor mainThread) {
         DirtyShoeConfig snapshot;
 
         if (!valid()) return CompletableFuture.completedFuture(false);
-        draft.updateDimensions();
         snapshot = draft.copy();
-        return AtomicFiles.runIoAsync(() -> {
-            try {
-                snapshot.save(directory);
-                return true;
-            } catch (IOException | RuntimeException ex) {
-                return false;
-            }
-        }).thenApplyAsync(saved -> {
+        return live.saveDraft(directory, snapshot, savedBaseline, expectedRevision, mainThread).thenApplyAsync(saved -> {
             if (saved) {
-                baseline = snapshot.snapshotText();
-                live.apply(snapshot);
-                draft = live.copy();
+                synchronized (live) {
+                    draft = live.copy();
+                    savedBaseline = live.copy();
+                    expectedRevision = live.revision();
+                    baseline = draft.snapshotText();
+                }
             }
             return saved;
         }, mainThread);

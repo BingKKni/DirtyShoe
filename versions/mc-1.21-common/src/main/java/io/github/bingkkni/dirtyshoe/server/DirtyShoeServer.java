@@ -16,6 +16,7 @@ import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
 import java.util.WeakHashMap;
+import net.minecraft.commands.CommandSourceStack;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.Holder;
 import net.minecraft.core.component.DataComponents;
@@ -370,6 +371,18 @@ public final class DirtyShoeServer extends ServerAdapter {
         return GameAccess.legacyCrouchPivot();
     }
 
+    // 选择器按本模组权限解析，其他执行行为仍使用原始来源
+    @Override
+    CommandSourceStack selectorSource(CommandSourceStack source) {
+        return GameAccess.selectorSource(source);
+    }
+
+    // 允许具有原版管理权限的非玩家来源执行目标设置
+    @Override
+    boolean canManageSource(CommandSourceStack source) {
+        return GameAccess.isGameMaster(source);
+    }
+
     // 判断传入实体是否为单人房主或具备管理员权限
     @Override
     boolean isAdmin(ServerPlayer p) {
@@ -385,7 +398,7 @@ public final class DirtyShoeServer extends ServerAdapter {
         external = PermissionBridge.queryExternal(p.getUUID(), p, perm);
         if (external != null) return external;
         platformDecision = platform.checkPlatformPermission(p, perm);
-        return platformDecision != null ? platformDecision : perm.defaultAllowInMultiplayer;
+        return platformDecision != null ? platformDecision : isAdmin(p) || perm.defaultAllowInMultiplayer;
     }
 
     // 检查能否向指定真人玩家发送 DirtyShoe 网络通道包

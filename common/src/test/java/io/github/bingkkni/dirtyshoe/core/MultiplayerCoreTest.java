@@ -1,6 +1,5 @@
 package io.github.bingkkni.dirtyshoe.core;
 
-import io.github.bingkkni.dirtyshoe.core.storage.DirtyShoeConfig.RainSettings;
 import io.github.bingkkni.dirtyshoe.core.physics.Climate;
 import io.github.bingkkni.dirtyshoe.core.physics.LegKinematics;
 import io.github.bingkkni.dirtyshoe.core.physics.LegPixel;
@@ -18,12 +17,14 @@ import io.github.bingkkni.dirtyshoe.core.session.DirtyMessages;
 import io.github.bingkkni.dirtyshoe.core.session.PluginArmorMemory;
 import io.github.bingkkni.dirtyshoe.core.storage.AtomicFiles;
 import io.github.bingkkni.dirtyshoe.core.storage.ClientLocalStorage;
+import io.github.bingkkni.dirtyshoe.core.storage.DirtyShoeConfig.RainSettings;
 import io.github.bingkkni.dirtyshoe.core.storage.DirtyShoeConfig;
 import io.github.bingkkni.dirtyshoe.core.storage.DirtyStorage;
 import io.github.bingkkni.dirtyshoe.core.storage.WorldDirtyStorage;
 import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.DataOutputStream;
+import java.io.DataInputStream;
 import java.io.IOException;
 import java.net.InetSocketAddress;
 import java.nio.ByteBuffer;
@@ -210,6 +211,7 @@ class MultiplayerCoreTest {
 
     // 模拟在线玩家、物理输入、护甲标签操作、权限、语言与消息投递
     private static final class FakeBridge implements DirtyShoeServerCore.ServerBridge {
+        int dimensionReads;
         int nextArmorSerial = 1;
         int failOpcode;
         boolean multiplayer = true;
@@ -232,6 +234,7 @@ class MultiplayerCoreTest {
         final Map<UUID, List<Message>> sent = new HashMap<>();
         final Map<UUID, List<String>> chats = new HashMap<>();
         final Map<UUID, String> disconnected = new HashMap<>();
+        final List<UUID> commandSyncs = new ArrayList<>();
         final List<String> warnings = new ArrayList<>();
         final List<String> assignedIds = new ArrayList<>();
         final List<String> clearedIds = new ArrayList<>();
@@ -312,15 +315,20 @@ class MultiplayerCoreTest {
             return ops.contains(id);
         }
 
-        // 按管理员、显式节点和默认策略裁决权限
+        // 记录客户端命令树刷新请求
+        @Override
+        public void syncCommands(UUID id) {
+            commandSyncs.add(id);
+        }
+
+        // 显式节点先于管理员和默认值裁决权限
         @Override
         public boolean hasPermission(UUID id, DirtyPermission p) {
             Map<DirtyPermission, Boolean> map;
 
-            if (ops.contains(id)) return true;
             map = perms.get(id);
             if (map != null && map.containsKey(p)) return map.get(p);
-            return p.defaultAllowInMultiplayer;
+            return ops.contains(id) || p.defaultAllowInMultiplayer;
         }
 
         // 检查目标是否在线且非假玩家
@@ -351,6 +359,7 @@ class MultiplayerCoreTest {
         // 获取玩家当前维度名
         @Override
         public String getDimensionKey(UUID id) {
+            dimensionReads++;
             return dimensions.get(id);
         }
 
@@ -451,6 +460,166 @@ class MultiplayerCoreTest {
         }
     }
 
+    // 整组授权失败时连自身也不能被部分修改，他人权限独立允许全部设置
+    @Test
+    void targetsRequireIndependentOthersPermissions() throws Exception {
+        FakeBridge bridge = new FakeBridge();
+        DirtyShoeServerCore core = core(bridge);
+        UUID self = bridge.add();
+        UUID other = bridge.add();
+        List<String> replies = new ArrayList<>();
+        Map<DirtyPermission, Boolean> nodes = new EnumMap<>(DirtyPermission.class);
+
+        handshake(core, self, null);
+        handshake(core, other, null);
+        bridge.perms.put(self, nodes);
+        nodes.put(DirtyPermission.SET, true);
+        nodes.put(DirtyPermission.ARMOR_CHECK, true);
+        nodes.put(DirtyPermission.EFFECT, true);
+        assertTrue(core.commandSetCoverage(self, List.of(self), 0.5, replies::add));
+        assertFalse(core.commandSetCoverage(self, List.of(self, other), 1.0, replies::add));
+        assertTrue(core.playerData(self).inner().coverage(index -> true) < 0.6);
+        assertEquals(0.0, core.playerData(other).inner().coverage(index -> true));
+        assertFalse(core.commandArmorCheck(self, List.of(other), SoilState.ArmorOverride.DISABLE, replies::add));
+        assertFalse(core.commandEffect(self, List.of(other), true, 2, Climate.Const.PERMANENT, false, replies::add));
+        nodes.put(DirtyPermission.SET, false);
+        nodes.put(DirtyPermission.SET_OTHERS, true);
+        nodes.put(DirtyPermission.ARMOR_CHECK, false);
+        nodes.put(DirtyPermission.EFFECT, false);
+        nodes.put(DirtyPermission.ARMOR_CHECK_OTHERS, true);
+        nodes.put(DirtyPermission.EFFECT_OTHERS, true);
+        assertFalse(core.commandSetCoverage(self, List.of(self), 1.0, replies::add));
+        assertFalse(core.commandSetCoverage(self, List.of(self, other, other), 1.0, replies::add));
+        assertFalse(core.commandSetConcentration(self, List.of(self, other), 0.7, replies::add));
+        assertFalse(core.commandEffect(self, List.of(self), true, 3, Climate.Const.PERMANENT, true, replies::add));
+        assertFalse(core.commandEffect(self, List.of(self, other), true, 3, Climate.Const.PERMANENT, true, replies::add));
+        assertFalse(core.commandArmorCheck(self, List.of(self, other), SoilState.ArmorOverride.DISABLE, replies::add));
+        assertTrue(core.commandSetCoverage(self, List.of(other), 1.0, replies::add));
+        assertTrue(core.commandSetConcentration(self, List.of(other), 0.7, replies::add));
+        assertTrue(core.commandEffect(self, List.of(other), true, 3, Climate.Const.PERMANENT, true, replies::add));
+        assertEquals(3, core.playerData(other).climate().wetManualLevel());
+        assertTrue(core.commandArmorCheck(self, List.of(other), SoilState.ArmorOverride.DISABLE, replies::add));
+        assertTrue(replies.get(replies.size() - 1).contains(other.toString()));
+        assertFalse(core.playerData(other).armorCheck());
+        assertFalse(core.commandArmorCheck(self, List.of(self), SoilState.ArmorOverride.FOLLOW, replies::add));
+        nodes.put(DirtyPermission.ARMOR_CHECK, true);
+        assertTrue(core.commandArmorCheck(self, List.of(self), SoilState.ArmorOverride.FOLLOW, replies::add));
+        assertTrue(replies.get(replies.size() - 1).contains("server default"));
+        assertTrue(core.commandArmorCheck(null, List.of(other), SoilState.ArmorOverride.FOLLOW, replies::add));
+        assertEquals(SoilState.ArmorOverride.FOLLOW, core.playerData(other).armorOverride());
+    }
+
+    // 批量命令处理全部目标后只执行一次全服视觉采样
+    @Test
+    void batchTargetsReconcileVisualsOnce() throws Exception {
+        FakeBridge bridge = new FakeBridge();
+        DirtyShoeServerCore core = core(bridge);
+        UUID first = bridge.add();
+        UUID second = bridge.add();
+        UUID viewer = bridge.add();
+        List<String> replies = new ArrayList<>();
+
+        handshake(core, first, null);
+        handshake(core, second, null);
+        handshake(core, viewer, null);
+        bridge.dimensionReads = 0;
+        assertTrue(core.commandEffect(null, List.of(first, second), true, 3, 30, false, replies::add));
+        assertEquals(3, bridge.dimensionReads);
+        bridge.dimensionReads = 0;
+        assertTrue(core.commandSetCoverage(null, List.of(first, second), 0.5, replies::add));
+        assertEquals(3, bridge.dimensionReads);
+    }
+
+    // 混合就绪状态保留成功目标，全部跳过与空集合返回明确失败
+    @Test
+    void targetSummariesCountUnavailableDeadAndUnstainedPlayers() throws Exception {
+        FakeBridge bridge = new FakeBridge();
+        DirtyShoeServerCore core = core(bridge);
+        UUID dirty = bridge.add();
+        UUID clean = bridge.add();
+        UUID dead = bridge.add();
+        UUID absent = UUID.randomUUID();
+        List<String> replies = new ArrayList<>();
+
+        handshake(core, dirty, null);
+        handshake(core, clean, null);
+        handshake(core, dead, null);
+        core.onPlayerDeath(dead);
+        assertTrue(core.commandSetCoverage(null, List.of(dirty), 0.5, replies::add));
+        assertTrue(core.commandSetConcentration(null, List.of(dirty, clean, dead, absent), 0.8, replies::add));
+        assertEquals(core.translator(null).tr("dirtyshoe.command.targets_result", 1, 2, 1), replies.get(replies.size() - 1));
+        assertFalse(core.commandSetConcentration(null, List.of(clean, dead), 0.8, replies::add));
+        assertEquals(core.translator(null).tr("dirtyshoe.command.targets_failed", 0, 1, 1), replies.get(replies.size() - 1));
+        assertFalse(core.commandSetCoverage(null, List.of(), 0.5, replies::add));
+        assertEquals(core.translator(null).tr("dirtyshoe.command.no_targets"), replies.get(replies.size() - 1));
+    }
+
+    // 显式拒绝覆盖管理员，帮助菜单按权限过滤并跟随联机模式刷新
+    @Test
+    void permissionVisibilityRefreshesOnChangesLanAndReload() throws Exception {
+        FakeBridge bridge = new FakeBridge();
+        DirtyShoeServerCore core = core(bridge);
+        UUID id = bridge.add();
+        Map<DirtyPermission, Boolean> nodes = new EnumMap<>(DirtyPermission.class);
+
+        for (DirtyPermission permission : DirtyPermission.values()) nodes.put(permission, false);
+        bridge.ops.add(id);
+        bridge.perms.put(id, nodes);
+        handshake(core, id, null);
+        assertFalse(core.hasPermission(id, DirtyPermission.HELP));
+        assertTrue(DirtyMessages.help(core.translator(id), true, permission -> core.hasPermission(id, permission)).isEmpty());
+        assertTrue(bridge.commandSyncs.isEmpty());
+        core.tick();
+        assertTrue(bridge.commandSyncs.isEmpty());
+        nodes.put(DirtyPermission.HELP, true);
+        core.tick();
+        assertEquals(List.of(id), bridge.commandSyncs);
+        bridge.clear();
+        assertTrue(core.commandHelp(id));
+        assertTrue(bridge.chats.get(id).isEmpty());
+        nodes.put(DirtyPermission.SET_OTHERS, true);
+        core.tick();
+        assertEquals(2, bridge.commandSyncs.size());
+        assertTrue(core.commandHelp(id));
+        assertEquals(2, bridge.chats.get(id).size());
+        assertTrue(bridge.chats.get(id).stream().allMatch(line -> line.contains("<targets>")));
+        bridge.multiplayer = false;
+        core.tick();
+        assertEquals(3, bridge.commandSyncs.size());
+        assertTrue(core.hasPermission(id, DirtyPermission.RELOAD));
+        bridge.multiplayer = true;
+        core.tick();
+        assertEquals(4, bridge.commandSyncs.size());
+        bridge.reload = true;
+        assertTrue(core.commandReload(null));
+        assertEquals(5, bridge.commandSyncs.size());
+        core.tick();
+        assertEquals(5, bridge.commandSyncs.size());
+    }
+
+    // 每个权限只公开对应菜单，他人节点才显示目标参数
+    @Test
+    void helpFiltersEveryIndependentPermission() {
+        int expected;
+        List<String> lines;
+        DirtyMessages.Translator tr = DirtyMessages.translator("en_us");
+
+        for (DirtyPermission permission : DirtyPermission.values()) {
+            expected = switch (permission) {
+                case HELP -> 0;
+                case SET, SET_OTHERS, EFFECT, EFFECT_OTHERS -> 2;
+                default -> 1;
+            };
+            lines = DirtyMessages.help(tr, true, candidate -> candidate == permission);
+            assertEquals(expected, lines.size(), permission.node);
+            assertEquals(permission == DirtyPermission.ARMOR_CHECK_OTHERS || permission == DirtyPermission.SET_OTHERS
+                || permission == DirtyPermission.EFFECT_OTHERS, lines.stream().anyMatch(line -> line.contains("<targets>")), permission.node);
+        }
+        lines = DirtyMessages.help(tr, false);
+        assertEquals(6, lines.size());
+        assertFalse(lines.stream().anyMatch(line -> line.contains("reload") || line.contains("[targets]") || line.contains("default")));
+    }
+
     // 构造局部沾灰图层
     private static SoilLayer dirty() {
         SoilLayer layer = new SoilLayer();
@@ -476,7 +645,7 @@ class MultiplayerCoreTest {
     private static Climate climate() {
         Climate c = new Climate();
 
-        c.wetCommand.set(5, -1, false);
+        c.wetCommand.set(5, Climate.Const.PERMANENT, false);
         c.dryCommand.set(2, 17.3, false);
         c.tick(0.37, true, true, true, 1.0, 0.0, 0.65, false, 0.5, new RainSettings());
         c.tick(0.11, false, false, true, 0.75, 0.0, 0.4, true, 0.3, new RainSettings());
@@ -485,7 +654,7 @@ class MultiplayerCoreTest {
 
     // 构造带非零标量的玩家档案
     private static PlayerPersistenceData player() {
-        return new PlayerPersistenceData(full(1), full(2), climate().snapshot(), false, 9876543210L, 0.1234, 0.5678, 0.9012);
+        return new PlayerPersistenceData(full(1), full(2), climate().snapshot(), false, SoilState.ArmorOverride.DISABLE, 9876543210L, 0.1234, 0.5678, 0.9012);
     }
 
     // 按完整或视觉精度逐像素比对脏污层
@@ -511,6 +680,7 @@ class MultiplayerCoreTest {
         assertLayer(a.outer(), b.outer(), false);
         assertEquals(a.climate(), b.climate());
         assertEquals(a.armorCheck(), b.armorCheck());
+        assertEquals(a.armorOverride(), b.armorOverride());
         assertEquals(a.contacts(), b.contacts());
         assertEquals(a.dustBudget(), b.dustBudget());
         assertEquals(a.stain0(), b.stain0());
@@ -612,7 +782,7 @@ class MultiplayerCoreTest {
             new ServerHello(DirtyShoeProtocol.Const.PROTOCOL_VERSION),
             new ClientHello(DirtyShoeProtocol.Const.PROTOCOL_VERSION, mask),
             new SkinUpdate(mask),
-            new SelfState(snap, 1.5, 2.25, 1.2),
+            new SelfState(snap, 1.5, 2.25, 1.2, true),
             new RemoteVisual(id, true, inner, outer, "boots", boots, "legs", legs, 3),
             new RemoteClear(id)
         );
@@ -659,7 +829,7 @@ class MultiplayerCoreTest {
         assertNull(noMask.skinMask());
         assertThrows(IOException.class, () -> DirtyShoeProtocol.decodeClient(DirtyShoeProtocol.encode(new ServerHello(2))));
         assertThrows(IOException.class, () -> DirtyShoeProtocol.decodeClient(DirtyShoeProtocol.encode(new RemoteClear(id))));
-        assertThrows(IOException.class, () -> DirtyShoeProtocol.decodeClient(DirtyShoeProtocol.encode(new SelfState(snap, 1, 1, 1))));
+        assertThrows(IOException.class, () -> DirtyShoeProtocol.decodeClient(DirtyShoeProtocol.encode(new SelfState(snap, 1, 1, 1, true))));
         oversized[0] = DirtyShoeProtocol.Opcode.SKIN_UPDATE;
         assertThrows(IOException.class, () -> DirtyShoeProtocol.decodeClient(oversized));
         assertThrows(IOException.class, () -> DirtyShoeProtocol.decode(new byte[]{7, 0}));
@@ -704,17 +874,16 @@ class MultiplayerCoreTest {
         byte[] masked = Arrays.copyOf(client, client.length + SkinMask.Const.ENCODED_BYTES);
         byte[][] invalid = {
             {1, 0, 0, 0, 0}, {2, 0, 0, 0, 0}, {1, 2, 0, 0, 0, 2},
-            {2, 0, 0, 0, 0, 2}, {2, 0, 0, 0, 0, 2, 1}, {2, 0, 0, 0, 0, 2, 2},
-            {1, 0, 0, 0, 0, 2, 1, 0}, {2, 0, 0, 0, 0, 2, 0, 0},
+            {1, 0, 0, 0, 0, 2}, {2, 0, 0, 0, 0, 2, 1}, {2, 0, 0, 0, 0, 2, 2},
+            {1, 0, 0, 0, 0, 2, 2, 0}, {2, 0, 0, 0, 0, 2, 0, 0},
             foreignHello(DirtyShoeProtocol.Opcode.SERVER_HELLO, 0), foreignHello(DirtyShoeProtocol.Opcode.CLIENT_HELLO, -1)
         };
 
-        assertArrayEquals(new byte[]{1, 0, 0, 0, 0, 2}, server);
-        assertArrayEquals(new byte[]{2, 0, 0, 0, 0, 2, 0}, client);
+        assertArrayEquals(new byte[]{1, 0, 0, 0, 0, 2, 0, 0}, server);
+        assertArrayEquals(new byte[]{2, 0, 0, 0, 0, 2}, client);
         assertThrows(IOException.class, () -> DirtyShoeProtocol.decodeServer(client));
         assertThrows(IOException.class, () -> DirtyShoeProtocol.decodeServer(DirtyShoeProtocol.encode(new SkinUpdate(sampleMask(true, true)))));
         for (byte[] frame : invalid) assertThrows(IOException.class, () -> DirtyShoeProtocol.decode(frame));
-        masked[client.length - 1] = 1;
         masked[client.length] = -1;
         assertThrows(IOException.class, () -> DirtyShoeProtocol.decodeClient(masked));
         masked[client.length] = 0;
@@ -877,7 +1046,7 @@ class MultiplayerCoreTest {
         core.onPlayerJoin(blocked);
         handshake(core, good, null);
         core.onPayload(mismatch, foreignHello(DirtyShoeProtocol.Opcode.CLIENT_HELLO, Const.LOWER));
-        core.onPayload(broken, new byte[]{2, 0, 0, 0, 0, 2});
+        core.onPayload(broken, new byte[]{2, 0, 0, 0, 0});
         assertTrue(core.isProtocolMismatch(mismatch));
         assertFalse(core.isProtocolMismatch(broken));
         for (int i = 1; i < DirtyShoeServerCore.Const.HANDSHAKE_TIMEOUT_TICKS; i++) {
@@ -945,7 +1114,7 @@ class MultiplayerCoreTest {
         byte[] hello = DirtyShoeProtocol.encode(new ClientHello(2, null));
 
         bridge.proxyCore = core;
-        core.onPayload(bad, new byte[]{2, 0, 0, 0, 0, 2});
+        core.onPayload(bad, new byte[]{2, 0, 0, 0, 0});
         core.onPlayerJoin(bad);
         core.onPayload(bad, foreignHello(DirtyShoeProtocol.Opcode.CLIENT_HELLO, 0));
         core.onMessage(bad, new ClientHello(-1, null));
@@ -1197,7 +1366,7 @@ class MultiplayerCoreTest {
         handshake(core, op, null);
         bridge.clear();
         assertTrue(core.commandHelp(normal));
-        assertEquals(7, bridge.chats.get(normal).size());
+        assertEquals(1, bridge.chats.get(normal).size());
         for (String line : bridge.chats.get(normal)) {
             assertFalse(line.contains("[DirtyShoe]"));
             assertTrue(line.startsWith("§a/dirtyshoe "));
@@ -1212,7 +1381,7 @@ class MultiplayerCoreTest {
         assertTrue(core.commandSetCoverage(normal, 0.5));
         assertTrue(core.commandSetConcentration(normal, 0.8));
         assertTrue(core.playerData(normal).inner().concentration() > 0.79);
-        assertTrue(core.commandEffect(op, true, 3, -1.0, false));
+        assertTrue(core.commandEffect(op, true, 3, Climate.Const.PERMANENT, false));
         assertEquals(3, core.playerData(op).climate().wetManualLevel());
         assertTrue(core.commandEffect(op, true, 0, 0.0, false));
         assertEquals(0, core.playerData(op).climate().wetManualLevel());
@@ -1381,7 +1550,8 @@ class MultiplayerCoreTest {
         core.onPlayerJoin(manual);
         assertEquals(savedRain, core.playerData(rainy).climate());
         assertEquals(savedTimer, core.playerData(manual).climate());
-        assertFalse(core.playerData(manual).armorCheck());
+        assertEquals(SoilState.ArmorOverride.FOLLOW, core.playerData(manual).armorOverride());
+        assertTrue(core.playerData(manual).armorCheck());
     }
 
     // 有待写任务时离场与重登不得等待全局屏障，关服必须按提交顺序写入最新会话
@@ -1551,11 +1721,11 @@ class MultiplayerCoreTest {
         assertTrue(m.pieceForSlot("inv").soil.isEmpty());
         exported = m.exportEquipped();
         assertTrue(storage.saveAsync(" EXAMPLE.ORG/ ", id, new ClientServerPersistenceData(player(), exported[0], exported[1])).join());
-        loaded = new ClientLocalStorage(temp, WorldDirtyStorage::warn).load("example.org:25565", id);
+        loaded = new ClientLocalStorage(temp, WorldDirtyStorage::warn).load("example.org:25565", id, true);
         assertNotNull(loaded);
         assertPlayer(player(), loaded.player());
         assertArmorSnapshot(exported[0], loaded.boots());
-        assertNull(storage.load("other.org", id));
+        assertNull(storage.load("other.org", id, true));
         dropTick(m, true, false, 0, Const.LOADED, List.of());
         dropTick(m, false, true, 0, Const.LOADED, List.of());
         assertSame(original, m.equippedBoots());
@@ -1611,6 +1781,13 @@ class MultiplayerCoreTest {
         assertNull(PermissionBridge.queryExternal(UUID.randomUUID(), mockPlayer, DirtyPermission.HELP));
         bukkitPerms.put("dirtyshoe.set", true);
         assertEquals(Boolean.TRUE, PermissionBridge.queryExternal(UUID.randomUUID(), mockPlayer, DirtyPermission.SET));
+        bukkitPerms.put(DirtyPermission.Const.WILDCARD_NODE, true);
+        bukkitPerms.put(DirtyPermission.SET.node, false);
+        assertEquals(Boolean.FALSE, PermissionBridge.queryExternal(UUID.randomUUID(), mockPlayer, DirtyPermission.SET));
+        bukkitPerms.remove(DirtyPermission.SET.node);
+        assertEquals(Boolean.TRUE, PermissionBridge.queryExternal(UUID.randomUUID(), mockPlayer, DirtyPermission.SET));
+        bukkitPerms.put(DirtyPermission.Const.WILDCARD_NODE, false);
+        assertEquals(Boolean.FALSE, PermissionBridge.queryExternal(UUID.randomUUID(), mockPlayer, DirtyPermission.SET));
     }
 
     // 验证气候状态快照往返一致性
@@ -1782,7 +1959,7 @@ class MultiplayerCoreTest {
         climate.wetCommand.set(2, 60, true);
         climate.dryCommand.set(1, 60, true);
         climate.refresh();
-        state = new SelfState(climate.snapshot(), 1, 1, 1);
+        state = new SelfState(climate.snapshot(), 1, 1, 1, true);
         assertEquals(state, DirtyShoeProtocol.decodeServer(DirtyShoeProtocol.encode(state)));
         assertEquals(2, DirtyShoeProtocol.Const.PROTOCOL_VERSION);
         assertEquals(1, DirtyShoeCodec.Const.FORMAT_VERSION);
@@ -1842,6 +2019,8 @@ class MultiplayerCoreTest {
 
         assertPlayer(data, local.player());
         assertTrue(data.armorCheck());
+        assertEquals(SoilState.ArmorOverride.ENABLE, data.armorOverride());
+        assertEquals(SoilState.ArmorOverride.DISABLE, DirtyShoeCodec.decodePlayerData(legacyFile(false, 0, false)).armorOverride());
         assertTrue(data.inner().dirty(0));
         assertEquals(12345678901L, data.contacts());
         assertEquals(0.125, data.dustBudget());
@@ -1873,7 +2052,7 @@ class MultiplayerCoreTest {
         current = DirtyShoeCodec.decompress(DirtyShoeCodec.encodePlayerData(data));
         // 从旧版尾部跳过护甲开关、接触计数和预算字段
         marker = legacy.length - 1 - Long.BYTES - 3 * Double.BYTES;
-        assertEquals(13, current.length - legacy.length);
+        assertEquals(28, current.length - legacy.length);
         assertEquals(DirtyShoeCodec.Const.EXTENDED_CLIMATE_MARKER, Byte.toUnsignedInt(current[marker]));
         assertPlayer(data, DirtyShoeCodec.decodePlayerData(DirtyShoeCodec.compress(current)));
         assertThrows(IOException.class, () -> DirtyShoeCodec.decodePlayerData(
@@ -1883,10 +2062,12 @@ class MultiplayerCoreTest {
         // 旧版自动干燥强于岩浆防护时恢复永久维度标志
         ByteBuffer.wrap(legacy).putDouble(marker - 2 * Integer.BYTES - 5 * Double.BYTES, 0.5);
         assertTrue(DirtyShoeCodec.decodePlayerData(DirtyShoeCodec.compress(legacy)).climate().dimensionDry());
-        current[marker + 2] = 2;
+        // 定位手动粒子隐藏标志并注入非法值
+        current[marker + 17] = 2;
         assertThrows(IOException.class, () -> DirtyShoeCodec.decodePlayerData(DirtyShoeCodec.compress(current)));
-        current[marker + 2] = 0;
-        current[marker + 13] = 2;
+        current[marker + 17] = 0;
+        // 恢复粒子标志后定位护甲字段并注入非法值
+        current[marker + 27] = 2;
         assertThrows(IOException.class, () -> DirtyShoeCodec.decodePlayerData(DirtyShoeCodec.compress(current)));
     }
 
@@ -1908,11 +2089,15 @@ class MultiplayerCoreTest {
             out.writeByte(DirtyShoeProtocol.Const.COMPRESS_OFF);
             DirtyShoeCodec.writeClimate(out, new Climate().snapshot());
             for (int i = 0; i < 3; i++) out.writeDouble(1);
+            out.writeBoolean(false);
         }
         state = body.toByteArray();
         assertTrue(DirtyShoeProtocol.decodeServer(state) instanceof SelfState);
         assertThrows(IOException.class, () -> DirtyShoeProtocol.decodeServer(Arrays.copyOf(state, state.length + 1)));
         assertThrows(IOException.class, () -> DirtyShoeProtocol.decodeServer(Arrays.copyOf(state, state.length - 11)));
+        state[state.length - 1] = 2;
+        assertThrows(IOException.class, () -> DirtyShoeProtocol.decodeServer(state));
+        state[state.length - 1] = 0;
         // 跳过帧头和气候段开头的连续浮点字段
         state[2 + 6 * Double.BYTES] = 2;
         assertThrows(IOException.class, () -> DirtyShoeProtocol.decodeServer(state));
@@ -1935,7 +2120,7 @@ class MultiplayerCoreTest {
             else assertEquals(Climate.Const.PERMANENT, source.remaining(true));
             restored.restore(source.snapshot());
             assertEquals(source.remaining(true), restored.remaining(true));
-            wire = (SelfState) DirtyShoeProtocol.decodeServer(DirtyShoeProtocol.encode(new SelfState(source.snapshot(), 1, 1, 1)));
+            wire = (SelfState) DirtyShoeProtocol.decodeServer(DirtyShoeProtocol.encode(new SelfState(source.snapshot(), 1, 1, 1, true)));
             restored.restore(wire.climate());
             assertEquals(decay, restored.snapshot().rainDecay());
             assertEquals(source.remaining(true), restored.remaining(true));
@@ -2497,5 +2682,177 @@ class MultiplayerCoreTest {
         assertFalse(core.commandSetCoverage(id, 0));
         assertFalse(core.writable(id));
         assertTrue(Arrays.equals(snapshot, DirtyShoeCodec.encodePlayerData(core.playerData(id))));
+    }
+    // 状态查询重算护甲配置后立即向自身和观察者发布视觉快照
+    @Test
+    void currentPublishesArmorChangesImmediately() throws Exception {
+        FakeBridge bridge = new FakeBridge();
+        DirtyShoeServerCore core = core(bridge);
+        UUID self = bridge.add();
+        UUID viewer = bridge.add();
+
+        handshake(core, self, null);
+        handshake(core, viewer, null);
+        core.onStartTracking(viewer, self);
+        bridge.clear();
+        bridge.config.armorCheck = false;
+        assertTrue(core.commandCurrent(self));
+        assertFalse(bridge.last(self, RemoteVisual.class).armorCheck());
+        assertFalse(bridge.last(viewer, RemoteVisual.class).armorCheck());
+    }
+
+    // 异步加载完成时按最新权限主动刷新客户端命令树
+    @Test
+    void asyncPlayerLoadRefreshesCommands() {
+        FakeBridge bridge = new FakeBridge();
+        AsyncStorage storage = new AsyncStorage();
+        DirtyShoeServerCore core = new DirtyShoeServerCore(bridge, storage);
+        UUID self = bridge.add();
+
+        core.onPlayerJoin(self);
+        assertTrue(bridge.commandSyncs.isEmpty());
+        storage.player.complete(PlayerPersistenceData.empty());
+        core.tick();
+        assertEquals(List.of(self), bridge.commandSyncs);
+    }
+
+    // 跟随模式即时响应服务端配置，显式覆写在重载与重登后保持
+    @Test
+    void armorOverrideAndHudFollowServerAuthorityImmediately() throws Exception {
+        FakeBridge bridge = new FakeBridge();
+        DirtyShoeServerCore core = core(bridge);
+        UUID id = bridge.add();
+        UUID viewer = bridge.add();
+
+        bridge.ops.add(id);
+        bridge.reload = true;
+        handshake(core, id, null);
+        handshake(core, viewer, null);
+        core.onStartTracking(viewer, id);
+        assertEquals(SoilState.ArmorOverride.FOLLOW, core.playerData(id).armorOverride());
+        assertTrue(bridge.last(id, SelfState.class).showHudEffects());
+        bridge.clear();
+        bridge.config.armorCheck = false;
+        bridge.config.showHudEffects = false;
+        core.tick();
+        assertFalse(core.playerData(id).armorCheck());
+        assertFalse(bridge.last(id, RemoteVisual.class).armorCheck());
+        assertFalse(bridge.last(viewer, RemoteVisual.class).armorCheck());
+        assertFalse(bridge.last(id, SelfState.class).showHudEffects());
+        assertTrue(core.commandArmorCheck(id, SoilState.ArmorOverride.ENABLE));
+        assertTrue(core.playerData(id).armorCheck());
+        assertTrue(bridge.last(viewer, RemoteVisual.class).armorCheck());
+        bridge.clear();
+        assertTrue(core.commandReload(null));
+        assertTrue(core.playerData(id).armorCheck());
+        assertFalse(bridge.last(id, SelfState.class).showHudEffects());
+        assertFalse(bridge.last(viewer, SelfState.class).showHudEffects());
+        assertTrue(core.commandArmorCheck(id, SoilState.ArmorOverride.FOLLOW));
+        assertFalse(core.playerData(id).armorCheck());
+        bridge.clear();
+        bridge.config.armorCheck = true;
+        bridge.config.showHudEffects = true;
+        assertTrue(core.commandReload(null));
+        assertTrue(bridge.last(viewer, RemoteVisual.class).armorCheck());
+        assertTrue(bridge.last(id, SelfState.class).showHudEffects());
+        assertTrue(core.commandArmorCheck(id, SoilState.ArmorOverride.DISABLE));
+        core.onPlayerLogout(id);
+        core.saveAll();
+        core = core(bridge);
+        handshake(core, id, null);
+        assertEquals(SoilState.ArmorOverride.DISABLE, core.playerData(id).armorOverride());
+        assertFalse(core.playerData(id).armorCheck());
+        assertTrue(core.commandArmorCheck(id, SoilState.ArmorOverride.FOLLOW));
+        bridge.config.armorCheck = false;
+        assertTrue(core.commandCurrent(id));
+        assertFalse(core.playerData(id).armorCheck());
+        assertFalse(core.commandArmorCheck(id, -1));
+        assertFalse(core.commandArmorCheck(id, 3));
+    }
+
+    // 新存档完整往返三态，非法覆写在捕获校验和字节解码时均被拒绝
+    @Test
+    void armorOverridesRoundTripAndRejectInvalidValues() throws IOException {
+        SoilState soil = new SoilState(0);
+        SoilState restored = new SoilState(1);
+        PlayerPersistenceData data;
+        byte[] bytes;
+
+        assertTrue(SoilState.ArmorOverride.resolve(SoilState.ArmorOverride.FOLLOW, true));
+        assertFalse(SoilState.ArmorOverride.resolve(SoilState.ArmorOverride.FOLLOW, false));
+        assertTrue(SoilState.ArmorOverride.resolve(SoilState.ArmorOverride.ENABLE, false));
+        assertFalse(SoilState.ArmorOverride.resolve(SoilState.ArmorOverride.DISABLE, true));
+        for (int override : new int[]{SoilState.ArmorOverride.FOLLOW, SoilState.ArmorOverride.ENABLE, SoilState.ArmorOverride.DISABLE}) {
+            soil.armorOverride = override;
+            data = PlayerPersistenceData.copyAndValidate(PlayerPersistenceData.capture(soil, new Climate()));
+            data = DirtyShoeCodec.decodePlayerData(DirtyShoeCodec.encodePlayerData(data));
+            data.applyTo(restored, new Climate());
+            assertEquals(override, restored.armorOverride);
+        }
+        soil.armorOverride = -1;
+        assertThrows(IOException.class, () -> PlayerPersistenceData.copyAndValidate(PlayerPersistenceData.capture(soil, new Climate())));
+        soil.armorOverride = SoilState.ArmorOverride.FOLLOW;
+        bytes = DirtyShoeCodec.decompress(DirtyShoeCodec.encodePlayerData(PlayerPersistenceData.capture(soil, new Climate())));
+        // 越过预算与接触统计定位护甲覆写字节
+        bytes[bytes.length - Long.BYTES - 3 * Double.BYTES - 1] = 3;
+        assertThrows(IOException.class, () -> DirtyShoeCodec.decodePlayerData(DirtyShoeCodec.compress(bytes)));
+    }
+
+    // 持续静止浸水的空转时钟不能重复标脏存档
+    @Test
+    void stationaryImmersionDoesNotRewriteUnchangedClimate() throws Exception {
+        FakeBridge bridge = new FakeBridge();
+        WorldDirtyStorage storage = new WorldDirtyStorage(temp, bridge::logWarn);
+        DirtyShoeServerCore core = new DirtyShoeServerCore(bridge, storage);
+        UUID id = bridge.add();
+        LegKinematics.BlockLookup water = (bx, by, bz, cell) -> {
+            cell.fluid = LegKinematics.Medium.WATER;
+            cell.fluidBottom = by;
+            // 将方块内的满格液面转换为世界高度
+            cell.fluidTop = by + 1.0;
+        };
+        byte[] saved;
+
+        handshake(core, id, null);
+        bridge.inputs.put(id, new DirtyShoeServerCore.PlayerTickInput(
+            0.5, 64, 0.5, 0, 0, 0, 0,
+            true, false, false, false, false, false, true, false,
+            true, true, 0, 1, 1, 0, 0, 0, bridge.config.rain,
+            true, false, false, false, water, true, false));
+        core.tick();
+        core.saveDirty();
+        storage.flushPending();
+        saved = Files.readAllBytes(storage.playerPath(id));
+        for (int i = 0; i < 51; i++) core.tick();
+        core.saveDirty();
+        storage.flushPending();
+        assertArrayEquals(saved, Files.readAllBytes(storage.playerPath(id)));
+        assertEquals(0.75, core.playerData(id).climate().wet());
+    }
+
+    // 使用正式版旧帧格式验证双向版本提示所需字段均可完整解析
+    @Test
+    void release102HandshakeContractIsBidirectional() throws Exception {
+        byte[] oldServer = {1, 0, 0, 0, 0, 1, 1, 1};
+        byte[] oldClient = {2, 0, 0, 0, 0, 1};
+        byte[] server = DirtyShoeProtocol.encode(new ServerHello(2));
+        byte[] client = DirtyShoeProtocol.encode(new ClientHello(2, null));
+
+        assertEquals(new ServerHello(1), DirtyShoeProtocol.decodeServer(oldServer));
+        assertEquals(new ClientHello(1, null), DirtyShoeProtocol.decodeClient(oldClient));
+        try (var input = new DataInputStream(new ByteArrayInputStream(server))) {
+            assertEquals(DirtyShoeProtocol.Opcode.SERVER_HELLO, input.readUnsignedByte());
+            assertEquals(DirtyShoeProtocol.Const.COMPRESS_OFF, input.readUnsignedByte());
+            assertNotEquals(1, input.readInt());
+            assertFalse(input.readBoolean());
+            assertFalse(input.readBoolean());
+            assertEquals(-1, input.read());
+        }
+        try (var input = new DataInputStream(new ByteArrayInputStream(client))) {
+            assertEquals(DirtyShoeProtocol.Opcode.CLIENT_HELLO, input.readUnsignedByte());
+            assertEquals(DirtyShoeProtocol.Const.COMPRESS_OFF, input.readUnsignedByte());
+            assertNotEquals(1, input.readInt());
+            assertEquals(-1, input.read());
+        }
     }
 }

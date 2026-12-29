@@ -29,6 +29,8 @@ import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.TimeoutException;
+import java.util.function.BiFunction;
+import java.util.function.Consumer;
 
 // 服务端单线程权威状态机（零游戏依赖），驱动全部在线玩家物理模拟、护甲生命周期、命令执行与视野视觉同步
 public final class DirtyShoeServerCore {
@@ -151,6 +153,14 @@ public final class DirtyShoeServerCore {
             return hasOpPermission(player) || (permission != null && permission.defaultAllowInMultiplayer);
         }
 
+        // 获取反馈中使用的玩家游戏名
+        default String getPlayerName(UUID player) {
+            return player.toString();
+        }
+
+        // 刷新玩家客户端可见的命令树
+        default void syncCommands(UUID player) {}
+
         // 检查服务端当前是否可向目标玩家发送通道包
         default boolean canSend(UUID player) {
             return true;
@@ -213,6 +223,7 @@ public final class DirtyShoeServerCore {
         int lastWetManual = -1;
         int lastDryManual = -1;
         long revision;
+        long permissionVisibility;
         long selfSentRevision = -1L;
         long lastInnerVersion = -1L;
         long lastOuterVersion = -1L;
@@ -223,7 +234,9 @@ public final class DirtyShoeServerCore {
         double lastDirtRate = Double.NaN;
         boolean lastWetPermanent;
         boolean lastDryPermanent;
+        boolean lastShowHudEffects;
         boolean loading;
+        boolean permissionsInitialized;
         boolean frozen;
         Object generation;
         boolean pendingDeath;
@@ -270,6 +283,7 @@ public final class DirtyShoeServerCore {
 
     private static final DirtyShoeConfig DEFAULT_CONFIG = new DirtyShoeConfig(); // 适配器未提供配置时的默认只读回退
     private int ticks;
+    private boolean batchingVisuals;
     private int armorIdCooldown;
     private long armorRevision;
     private long version;
@@ -395,8 +409,21 @@ public final class DirtyShoeServerCore {
     // 判断玩家是否有权执行指定权限节点对应的命令
     public boolean hasPermission(UUID uuid, DirtyPermission permission) {
         if (permission == null || uuid == null) return false;
-        if (!bridge.isMultiplayer() || bridge.hasOpPermission(uuid)) return true;
+        if (!bridge.isMultiplayer()) return true;
         return bridge.hasPermission(uuid, permission);
+    }
+
+    // 将联机模式与全部权限编码为会话可见性位图
+    private void refreshPermissions(UUID uuid, Session session, boolean force) {
+        long visibility = bridge.isMultiplayer() ? 1L : 0L;
+
+        for (DirtyPermission permission : DirtyPermission.values()) {
+            // 权限编码各自占用独立位，最低位保留给联机模式
+            if (hasPermission(uuid, permission)) visibility |= 1L << permission.code;
+        }
+        if (force || session.permissionsInitialized && visibility != session.permissionVisibility) bridge.syncCommands(uuid);
+        session.permissionVisibility = visibility;
+        session.permissionsInitialized = true;
     }
 
     // 重登优先恢复最新待写快照，不能让尚在队列中的离场存档被旧磁盘数据覆盖
@@ -479,7 +506,10 @@ public final class DirtyShoeServerCore {
         DirtyShoeProtocol.ClientHello hello;
 
         session.loading = false;
+        refreshPermissions(uuid, session, false);
+        if (storage.supportsAsyncPlayerLoad()) bridge.syncCommands(uuid);
         loaded.applyTo(session.soil, session.climate);
+        syncArmorCheck(session);
         session.savedClimate = loaded.climate();
         if (session.pendingDeath) {
             session.simulation.clearForDeath();
@@ -696,6 +726,7 @@ public final class DirtyShoeServerCore {
                 bridge.disconnectPlayer(uuid, "DirtyShoe player lease lost");
                 continue;
             }
+            refreshPermissions(uuid, session, false);
             if (!session.authenticated) {
                 advanceHandshake(uuid, session);
                 // 所有未完成握手的真实玩家共用超时预算，重复敲门不能续期
@@ -705,6 +736,7 @@ public final class DirtyShoeServerCore {
                     continue;
                 }
             }
+            syncArmorCheck(session);
             if (!session.dead) {
                 input = bridge.samplePlayer(uuid);
                 if (input != null) {
@@ -1072,10 +1104,12 @@ public final class DirtyShoeServerCore {
         double dryRemaining = session.climate.remaining(false);
         boolean wetPermanent = wetRemaining < 0.0;
         boolean dryPermanent = dryRemaining < 0.0;
+        boolean showHudEffects = bridge.getConfig().showHudEffects;
         boolean discreteChanged;
         boolean periodic;
 
         discreteChanged = wetLevel != session.lastWetLevel
+            || showHudEffects != session.lastShowHudEffects
             || dryLevel != session.lastDryLevel
             || wetManual != session.lastWetManual
             || dryManual != session.lastDryManual
@@ -1090,7 +1124,7 @@ public final class DirtyShoeServerCore {
         // 连续变化按上次成功发送时间节流，离散变化立即下发
         if (!force && !discreteChanged
                 && (!periodic || ticks - session.lastSelfStateTick < Const.SELF_STATE_INTERVAL_TICKS)) return true;
-        if (!send(uuid, new DirtyShoeProtocol.SelfState(session.climate.snapshot(), ground, multiplier, dirtRate))) {
+        if (!send(uuid, new DirtyShoeProtocol.SelfState(session.climate.snapshot(), ground, multiplier, dirtRate, showHudEffects))) {
             return false;
         }
         session.lastSelfStateTick = ticks;
@@ -1103,6 +1137,7 @@ public final class DirtyShoeServerCore {
         session.lastGround = ground;
         session.lastMultiplier = multiplier;
         session.lastDirtRate = dirtRate;
+        session.lastShowHudEffects = showHudEffects;
         return true;
     }
 
@@ -1182,12 +1217,24 @@ public final class DirtyShoeServerCore {
         session.lastVisualTick = ticks - Const.VISUAL_INTERVAL_TICKS;
     }
 
+    // 服务端配置与玩家覆写共同决定护甲检测并立即放行视觉同步
+    private boolean syncArmorCheck(Session session) {
+        boolean effective = SoilState.ArmorOverride.resolve(session.soil.armorOverride, bridge.getConfig().armorCheck);
+
+        if (session.soil.armorCheck == effective) return false;
+        session.simulation.setArmorCheck(effective);
+        session.visualDirty = true;
+        // 将生效值变更的同步时钟移出节流窗口
+        session.lastVisualTick = ticks - Const.VISUAL_INTERVAL_TICKS;
+        return true;
+    }
+
     // 命令修改须立即可见，不等待下一次物理变化的合并窗口
     private void publishCommandVisual(Session session) {
         if (!session.visualDirty) return;
         // 将上次刷新时间移出节流窗口，仅对本次操作的目标放行
         session.lastVisualTick = ticks - Const.VISUAL_INTERVAL_TICKS;
-        reconcileVisuals();
+        if (!batchingVisuals) reconcileVisuals();
     }
 
     // 统一对账自身与有追踪关系的目标，未接入事件的观察者独立按距离回退
@@ -1247,6 +1294,7 @@ public final class DirtyShoeServerCore {
                     case "armorcheck" -> {
                         if ("enable".equals(args[2])) return commandArmorCheck(uuid, true);
                         if ("disable".equals(args[2])) return commandArmorCheck(uuid, false);
+                        if ("default".equals(args[2])) return commandArmorCheck(uuid, SoilState.ArmorOverride.FOLLOW);
                     }
                     case "coverage" -> {
                         return commandSetCoverage(uuid, CommandInput.parsePercent(args[2]).orElse(Double.NaN));
@@ -1263,11 +1311,19 @@ public final class DirtyShoeServerCore {
 
     // 权限校验后重载，控制台始终按服务器语言反馈
     public boolean commandReload(UUID uuid) {
+        return commandReload(uuid, message -> {
+            if (uuid == null) bridge.logInfo(message);
+            else bridge.sendChatMessage(uuid, message);
+        });
+    }
+
+    // 重载反馈交给实际执行来源并主动刷新在线玩家命令树
+    public boolean commandReload(UUID uuid, Consumer<String> reply) {
         boolean success;
-        String reply;
+        String message;
 
         if (uuid != null && (!writable(uuid) || !hasPermission(uuid, DirtyPermission.RELOAD))) {
-            bridge.sendChatMessage(uuid, DirtyMessages.denied(translator(uuid)));
+            reply.accept(DirtyMessages.denied(translator(uuid)));
             return false;
         }
         try {
@@ -1276,9 +1332,19 @@ public final class DirtyShoeServerCore {
             bridge.logWarn("DirtyShoe reload failed", ex);
             success = false;
         }
-        reply = success ? DirtyMessages.reloaded(translator(uuid)) : DirtyMessages.reloadFailed(translator(uuid));
-        if (uuid == null) bridge.logInfo(reply);
-        else bridge.sendChatMessage(uuid, reply);
+        if (success) {
+            for (var entry : sessions.entrySet()) {
+                if (!entry.getValue().loading) refreshPermissions(entry.getKey(), entry.getValue(), true);
+                if (!writable(entry.getKey())) continue;
+                syncArmorCheck(entry.getValue());
+                if (entry.getValue().authenticated && !entry.getValue().protocolMismatch) {
+                    maybeSendSelfState(entry.getKey(), entry.getValue(), true);
+                }
+            }
+            reconcileVisuals();
+        }
+        message = success ? DirtyMessages.reloaded(translator(uuid)) : DirtyMessages.reloadFailed(translator(uuid));
+        reply.accept(message);
         return success;
     }
 
@@ -1294,7 +1360,7 @@ public final class DirtyShoeServerCore {
             bridge.sendChatMessage(uuid, DirtyMessages.denied(tr));
             return false;
         }
-        for (String line : DirtyMessages.help(tr, true)) bridge.sendChatMessage(uuid, line);
+        for (String line : DirtyMessages.help(tr, true, permission -> hasPermission(uuid, permission))) bridge.sendChatMessage(uuid, line);
         return true;
     }
 
@@ -1311,6 +1377,7 @@ public final class DirtyShoeServerCore {
             bridge.sendChatMessage(uuid, DirtyMessages.denied(tr));
             return false;
         }
+        if (writable(uuid) && syncArmorCheck(session)) publishCommandVisual(session);
         for (String line : DirtyMessages.current(tr, session.soil, session.climate,
                 session.simulation.ground, session.simulation.currentMultiplier)) {
             bridge.sendChatMessage(uuid, line);
@@ -1318,51 +1385,112 @@ public final class DirtyShoeServerCore {
         return true;
     }
 
-    // 处理 /dirtyshoe set armorcheck <enable|disable>
+    // 兼容单目标布尔指令入口
     public boolean commandArmorCheck(UUID uuid, boolean enabled) {
-        Session session = sessions.get(uuid);
-        DirtyMessages.Translator tr = translator(uuid);
-
-        if (session == null || session.loading || session.dead || !writable(uuid)) {
-            bridge.sendChatMessage(uuid, session != null && session.loading ? DirtyMessages.waitSync(tr) : DirtyMessages.notInWorld(tr));
-            return false;
-        }
-        if (!hasPermission(uuid, DirtyPermission.ARMOR_CHECK)) {
-            bridge.sendChatMessage(uuid, DirtyMessages.denied(tr));
-            return false;
-        }
-        if (session.soil.armorCheck != enabled) {
-            session.simulation.setArmorCheck(enabled);
-            session.visualDirty = true;
-            dirtyPlayers.add(uuid);
-            publishCommandVisual(session);
-        }
-        bridge.sendChatMessage(uuid, DirtyMessages.armorChanged(tr, enabled));
-        return true;
+        return commandArmorCheck(uuid, enabled ? SoilState.ArmorOverride.ENABLE : SoilState.ArmorOverride.DISABLE);
     }
 
-    // 处理 /dirtyshoe set coverage <ratio>
-    public boolean commandSetCoverage(UUID uuid, double ratio) {
-        Session session = sessions.get(uuid);
-        DirtyMessages.Translator tr = translator(uuid);
+    // 保留玩家自身三态覆写入口
+    public boolean commandArmorCheck(UUID uuid, int override) {
+        return commandArmorCheck(uuid, List.of(uuid), override, message -> bridge.sendChatMessage(uuid, message));
+    }
 
-        if (session == null || session.loading || session.dead || !writable(uuid)) {
-            bridge.sendChatMessage(uuid, session != null && session.loading ? DirtyMessages.waitSync(tr) : DirtyMessages.notInWorld(tr));
+    // 在任何目标变更前统一裁决整组授权，再独立检查目标就绪状态
+    private boolean applyTargets(UUID executor, Collection<UUID> targets, DirtyPermission base, DirtyPermission others,
+                                 Consumer<String> reply, BiFunction<UUID, Session, String> operation) {
+        int applied = 0;
+        int unavailable = 0;
+        int unstained = 0;
+        boolean self;
+        boolean visualsChanged = false;
+        String result = null;
+        String failure = null;
+        Session session;
+        LinkedHashSet<UUID> unique = new LinkedHashSet<>(targets);
+        DirtyMessages.Translator tr = translator(executor);
+
+        if (unique.isEmpty()) {
+            reply.accept(tr.tr("dirtyshoe.command.no_targets"));
             return false;
         }
-        if (!hasPermission(uuid, DirtyPermission.SET)) {
-            bridge.sendChatMessage(uuid, DirtyMessages.denied(tr));
+        self = unique.size() == 1 && unique.contains(executor);
+        if (executor != null && (unique.contains(executor) && !hasPermission(executor, base)
+                || unique.stream().anyMatch(target -> !target.equals(executor)) && !hasPermission(executor, others))) {
+            reply.accept(DirtyMessages.denied(tr));
             return false;
         }
+        batchingVisuals = true;
+        try {
+            for (UUID target : unique) {
+                session = sessions.get(target);
+                if (session == null || session.loading || session.dead || !bridge.isRealPlayer(target) || !writable(target)) {
+                    unavailable++;
+                    failure = session != null && session.loading ? DirtyMessages.waitSync(tr) : DirtyMessages.notInWorld(tr);
+                    continue;
+                }
+                result = operation.apply(target, session);
+                if (result == null) {
+                    unstained++;
+                    failure = DirtyMessages.noStain(tr);
+                    continue;
+                }
+                visualsChanged |= session.visualDirty;
+                applied++;
+            }
+        } finally {
+            batchingVisuals = false;
+        }
+        if (visualsChanged) reconcileVisuals();
+        if (unique.size() == 1) {
+            result = applied > 0 ? result : failure;
+            reply.accept(self ? result : tr.tr("dirtyshoe.command.target_result", bridge.getPlayerName(unique.iterator().next()), result));
+        } else {
+            reply.accept(tr.tr(applied > 0 ? "dirtyshoe.command.targets_result" : "dirtyshoe.command.targets_failed",
+                applied, unavailable, unstained));
+        }
+        return applied > 0;
+    }
+
+    // 设置目标集合的护甲检测覆写并立即同步视觉与存档
+    public boolean commandArmorCheck(UUID executor, Collection<UUID> targets, int override, Consumer<String> reply) {
+        DirtyMessages.Translator tr = translator(executor);
+
+        if (!SoilState.ArmorOverride.valid(override)) {
+            reply.accept(DirtyMessages.invalidSyntax(tr));
+            return false;
+        }
+        return applyTargets(executor, targets, DirtyPermission.ARMOR_CHECK, DirtyPermission.ARMOR_CHECK_OTHERS, reply, (target, session) -> {
+            session.soil.armorOverride = override;
+            dirtyPlayers.add(target);
+            syncArmorCheck(session);
+            session.visualDirty = true;
+            publishCommandVisual(session);
+            if (session.authenticated && !session.protocolMismatch) maybeSendSelfState(target, session, true);
+            return override == SoilState.ArmorOverride.FOLLOW
+                ? tr.tr("dirtyshoe.command.armor_default", tr.tr(session.soil.armorCheck ? "dirtyshoe.status.enabled" : "dirtyshoe.status.disabled"))
+                : DirtyMessages.armorChanged(tr, session.soil.armorCheck);
+        });
+    }
+
+    // 保留玩家自身覆盖率入口
+    public boolean commandSetCoverage(UUID uuid, double ratio) {
+        return commandSetCoverage(uuid, List.of(uuid), ratio, message -> bridge.sendChatMessage(uuid, message));
+    }
+
+    // 为目标集合设置覆盖率
+    public boolean commandSetCoverage(UUID executor, Collection<UUID> targets, double ratio, Consumer<String> reply) {
+        DirtyMessages.Translator tr = translator(executor);
+
         if (!CommandInput.validRatio(ratio)) {
-            bridge.sendChatMessage(uuid, DirtyMessages.invalidPercent(tr));
+            reply.accept(DirtyMessages.invalidPercent(tr));
             return false;
         }
-        refreshCommandArmor(uuid, session);
-        session.soil.setCoverage(ratio);
-        finishSoilCommand(uuid, session);
-        bridge.sendChatMessage(uuid, DirtyMessages.setCoverage(tr, ratio));
-        return true;
+        return applyTargets(executor, targets, DirtyPermission.SET, DirtyPermission.SET_OTHERS, reply, (target, session) -> {
+            refreshCommandArmor(target, session);
+            session.soil.setCoverage(ratio);
+            finishSoilCommand(target, session);
+            return DirtyMessages.setCoverage(tr, ratio);
+        });
     }
 
     // 指令修改污渍前尽量同步最新穿戴槽位，确保未运行首帧时也能识别无标签护甲
@@ -1382,67 +1510,59 @@ public final class DirtyShoeServerCore {
         syncArmorSlot(uuid, session, Slot.LEGGINGS, session.hasLeggings);
         markSkinChanges(uuid, session);
         publishCommandVisual(session);
+        if (session.authenticated && !session.protocolMismatch) maybeSendSelfState(uuid, session, true);
     }
 
-    // 处理 /dirtyshoe set concentration <ratio>
+    // 保留玩家自身浓度入口
     public boolean commandSetConcentration(UUID uuid, double ratio) {
-        Session session = sessions.get(uuid);
-        DirtyMessages.Translator tr = translator(uuid);
-
-        if (session == null || session.loading || session.dead || !writable(uuid)) {
-            bridge.sendChatMessage(uuid, session != null && session.loading ? DirtyMessages.waitSync(tr) : DirtyMessages.notInWorld(tr));
-            return false;
-        }
-        if (!hasPermission(uuid, DirtyPermission.SET)) {
-            bridge.sendChatMessage(uuid, DirtyMessages.denied(tr));
-            return false;
-        }
-        if (!CommandInput.validRatio(ratio)) {
-            bridge.sendChatMessage(uuid, DirtyMessages.invalidPercent(tr));
-            return false;
-        }
-        refreshCommandArmor(uuid, session);
-        if (!session.soil.setConcentration(ratio)) {
-            bridge.sendChatMessage(uuid, DirtyMessages.noStain(tr));
-            return false;
-        }
-        finishSoilCommand(uuid, session);
-        bridge.sendChatMessage(uuid, DirtyMessages.setConcentration(tr, ratio));
-        return true;
+        return commandSetConcentration(uuid, List.of(uuid), ratio, message -> bridge.sendChatMessage(uuid, message));
     }
 
-    // 处理 /dirtyshoe set effect 的设置与清除请求
-    public boolean commandEffect(UUID uuid, boolean wet, int level, double seconds, boolean hideParticles) {
-        Session session = sessions.get(uuid);
-        DirtyMessages.Translator tr = translator(uuid);
+    // 独立跳过没有污渍的目标并汇总实际修改数量
+    public boolean commandSetConcentration(UUID executor, Collection<UUID> targets, double ratio, Consumer<String> reply) {
+        DirtyMessages.Translator tr = translator(executor);
 
-        if (session == null || session.loading || session.dead || !writable(uuid)) {
-            bridge.sendChatMessage(uuid, session != null && session.loading ? DirtyMessages.waitSync(tr) : DirtyMessages.notInWorld(tr));
+        if (!CommandInput.validRatio(ratio)) {
+            reply.accept(DirtyMessages.invalidPercent(tr));
             return false;
         }
-        if (!hasPermission(uuid, DirtyPermission.EFFECT)) {
-            bridge.sendChatMessage(uuid, DirtyMessages.denied(tr));
-            return false;
-        }
+        return applyTargets(executor, targets, DirtyPermission.SET, DirtyPermission.SET_OTHERS, reply, (target, session) -> {
+            refreshCommandArmor(target, session);
+            if (!session.soil.setConcentration(ratio)) return null;
+            finishSoilCommand(target, session);
+            return DirtyMessages.setConcentration(tr, ratio);
+        });
+    }
+
+    // 保留玩家自身手动效果入口
+    public boolean commandEffect(UUID uuid, boolean wet, int level, double seconds, boolean hideParticles) {
+        return commandEffect(uuid, List.of(uuid), wet, level, seconds, hideParticles, message -> bridge.sendChatMessage(uuid, message));
+    }
+
+    // 校验手动效果后为各目标同步气候与视觉快照
+    public boolean commandEffect(UUID executor, Collection<UUID> targets, boolean wet, int level, double seconds,
+                                 boolean hideParticles, Consumer<String> reply) {
+        int appliedLevel = seconds == 0.0 ? 0 : level;
+        double appliedSeconds = level == 0 ? 0.0 : seconds;
+        DirtyMessages.Translator tr = translator(executor);
+
         if (level < CommandInput.Const.MIN_LEVEL || level > CommandInput.Const.MAX_LEVEL) {
-            bridge.sendChatMessage(uuid, DirtyMessages.invalidLevel(tr));
+            reply.accept(DirtyMessages.invalidLevel(tr));
             return false;
         }
         if (seconds != 0.0 && !Climate.Manual.validDuration(seconds)) {
-            bridge.sendChatMessage(uuid, DirtyMessages.invalidDuration(tr));
+            reply.accept(DirtyMessages.invalidDuration(tr));
             return false;
         }
-        if (seconds == 0.0 || level == 0) {
-            seconds = 0.0;
-            level = 0;
-        }
-        (wet ? session.climate.wetCommand : session.climate.dryCommand).set(level, seconds, hideParticles);
-        updateParticles(session);
-        publishCommandVisual(session);
-        session.climate.refresh();
-        if (session.authenticated && !session.protocolMismatch) maybeSendSelfState(uuid, session, true);
-        bridge.sendChatMessage(uuid, DirtyMessages.effectResult(tr, wet, level, seconds));
-        return true;
+        return applyTargets(executor, targets, DirtyPermission.EFFECT, DirtyPermission.EFFECT_OTHERS, reply, (target, session) -> {
+            (wet ? session.climate.wetCommand : session.climate.dryCommand).set(appliedLevel, appliedSeconds, hideParticles);
+            session.climate.refresh();
+            updateParticles(session);
+            publishCommandVisual(session);
+            dirtyPlayers.add(target);
+            if (session.authenticated && !session.protocolMismatch) maybeSendSelfState(target, session, true);
+            return DirtyMessages.effectResult(tr, wet, appliedLevel, appliedSeconds);
+        });
     }
 
     // 玩家死亡时清空皮肤脏污与气候（保留护甲脏污与护甲开关）并清除他人视野中的旧脏污
@@ -1539,8 +1659,8 @@ public final class DirtyShoeServerCore {
         Climate.Snapshot before = session.savedClimate;
         Climate.Snapshot now = session.climate.snapshot();
 
-        return before.rainDecay() != now.rainDecay() || before.dimensionWet() != now.dimensionWet()
-            || before.dimensionDry() != now.dimensionDry()
+        return before.rainDecay() != now.rainDecay() || before.dimensionWetValue() != now.dimensionWetValue()
+            || before.dimensionDryValue() != now.dimensionDryValue()
             || before.wetManualHideParticles() != now.wetManualHideParticles()
             || before.dryManualHideParticles() != now.dryManualHideParticles()
             || before.wetManualLevel() != now.wetManualLevel() || before.dryManualLevel() != now.dryManualLevel()

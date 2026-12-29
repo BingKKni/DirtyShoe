@@ -56,9 +56,34 @@ public final class SoilState {
         }
     }
 
+    // 玩家护甲检测覆写规则
+    public static final class ArmorOverride {
+        public static final int FOLLOW = 0; // 跟随服务端配置
+        public static final int ENABLE = 1; // 强制启用
+        public static final int DISABLE = 2; // 强制禁用
+
+        private ArmorOverride() {}
+
+        // 校验持久化覆写范围
+        public static boolean valid(int override) {
+            return override >= FOLLOW && override <= DISABLE;
+        }
+
+        // 按玩家覆写优先解析生效值
+        public static boolean resolve(int override, boolean globalConfig) {
+            return switch (override) {
+                case FOLLOW -> globalConfig;
+                case ENABLE -> true;
+                case DISABLE -> false;
+                default -> throw new IllegalArgumentException("Invalid armor override");
+            };
+        }
+    }
+
     private final long manualSeed;
     private long contacts;
     private double dustBudget;
+    public int armorOverride = ArmorOverride.FOLLOW;
     public boolean armorCheck = true;
     public boolean leftOuter = true;
     public boolean rightOuter = true;

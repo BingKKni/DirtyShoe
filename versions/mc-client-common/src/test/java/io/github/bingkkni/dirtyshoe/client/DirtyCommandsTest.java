@@ -1,8 +1,10 @@
 package io.github.bingkkni.dirtyshoe.client;
 
 import com.mojang.brigadier.CommandDispatcher;
+import com.mojang.brigadier.tree.CommandNode;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import org.junit.jupiter.api.Test;
 import static org.junit.jupiter.api.Assertions.assertEquals;
@@ -11,6 +13,25 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 // 在真实本地指令树上区分接管、报错和派发
 class DirtyCommandsTest {
+    // 递归确认权威模式下所有本地节点独立拒绝访问
+    private static void assertVisibility(CommandNode<Object> node, boolean visible) {
+        assertEquals(visible, node.canUse(new Object()), node.getName());
+        for (CommandNode<Object> child : node.getChildren()) assertVisibility(child, visible);
+    }
+
+    // 动态条件必须覆盖每个字面量、参数和错误兜底节点
+    @Test
+    void authorityDisablesEveryDescendant() {
+        AtomicBoolean local = new AtomicBoolean(false);
+        CommandNode<Object> root = DirtyCommands.<Object>tree(local::get, (action, value, level, flag) -> {}, message -> {}).build();
+
+        assertVisibility(root, false);
+        local.set(true);
+        assertVisibility(root, true);
+        local.set(false);
+        assertVisibility(root, false);
+    }
+
     // 单边语法错误只提示一次，其他根命令与权威连接不触发派发
     @Test
     void interceptOnlyLocalRoot() {

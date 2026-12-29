@@ -1,5 +1,6 @@
 package io.github.bingkkni.dirtyshoe.bukkit;
 
+import io.github.bingkkni.dirtyshoe.core.protocol.DirtyPermission;
 import io.github.bingkkni.dirtyshoe.core.protocol.DirtyShoeProtocol;
 import io.github.bingkkni.dirtyshoe.core.server.DirtyShoeServerCore;
 import io.github.bingkkni.dirtyshoe.core.storage.AtomicFiles;
@@ -20,6 +21,7 @@ import org.bukkit.event.inventory.InventoryClickEvent;
 import org.bukkit.event.inventory.InventoryCloseEvent;
 import org.bukkit.event.inventory.InventoryDragEvent;
 import org.bukkit.event.player.PlayerChangedWorldEvent;
+import org.bukkit.event.player.PlayerCommandSendEvent;
 import org.bukkit.event.player.PlayerDropItemEvent;
 import org.bukkit.event.player.PlayerJoinEvent;
 import org.bukkit.event.player.PlayerQuitEvent;
@@ -73,6 +75,15 @@ public final class DirtyShoePlugin extends JavaPlugin implements Listener, Plugi
         for (Player player : Bukkit.getOnlinePlayers()) join(player);
         bridge.tracking = PlatformApi.restoreTracking(core) && PlatformApi.tracking(this, this, core);
         Bukkit.getScheduler().runTaskTimer(this, this::tick, 1, 1);
+    }
+
+    // 没有任何模组权限时移除本插件普通与命名空间根命令
+    @EventHandler
+    public void commandVisibility(PlayerCommandSendEvent event) {
+        for (DirtyPermission permission : DirtyPermission.values()) {
+            if (core.hasPermission(event.getPlayer().getUniqueId(), permission)) return;
+        }
+        event.getCommands().removeIf(name -> name.equalsIgnoreCase("dirtyshoe") || name.equalsIgnoreCase("dirtyshoe:dirtyshoe"));
     }
 
     // 每刻先剥离副本再绑定护甲

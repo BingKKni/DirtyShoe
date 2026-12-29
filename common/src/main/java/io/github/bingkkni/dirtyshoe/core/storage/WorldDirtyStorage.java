@@ -107,7 +107,7 @@ public final class WorldDirtyStorage implements DirtyStorage {
         }
     }
 
-    // 优先使用已验证的个人存档，只有新建或临时回退状态使用世界默认开关
+    // 载入个人覆写并按世界配置解析生效值，新玩家跟随配置
     public DirtyShoeCodec.PlayerPersistenceData loadPlayer(UUID uuid, boolean defaultArmorCheck) {
         byte[] bytes;
         Path file = playerPath(uuid);
@@ -118,7 +118,7 @@ public final class WorldDirtyStorage implements DirtyStorage {
             bytes = readBounded(file);
             loaded = bytes == null ? null : DirtyShoeCodec.decodePlayerData(bytes);
             damagedPlayers.remove(file);
-            if (loaded != null) return loaded;
+            if (loaded != null) return loaded.resolveArmorCheck(defaultArmorCheck);
         } catch (IOException | RuntimeException ex) {
             damagedPlayers.add(file);
             warning.accept("Cannot load " + file, ex);

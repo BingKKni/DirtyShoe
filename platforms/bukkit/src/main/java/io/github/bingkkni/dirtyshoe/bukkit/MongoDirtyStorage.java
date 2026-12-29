@@ -15,6 +15,7 @@ import com.mongodb.client.model.ReturnDocument;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.List;
+import java.util.Map;
 import java.util.HashSet;
 import java.util.Set;
 import java.util.UUID;
@@ -99,9 +100,13 @@ final class MongoDirtyStorage extends LeaseStorage {
     }
 
     // 不匹配的现有主键触发唯一键冲突，等价于竞争失败
-    Row acquire(UUID id, long now, long until) {
-        Bson filter = and(eq("_id", id.toString()), or(eq("lock_owner", null), eq("lock_owner", owner), lte("lock_until", now)));
-        Bson update = combine(set("lock_owner", owner), set("lock_until", until), setOnInsert("version", 0L), setOnInsert("updated_at", now));
+    Row acquire(UUID id, long now, long until, Lease lease) {
+        Lease previous = (Lease) lockGeneration(id);
+        Bson competition = valid(previous)
+            ? or(eq("lock_owner", null), lte("lock_until", now), and(eq("lock_owner", owner), eq("lock_token", previous.token)))
+            : or(eq("lock_owner", null), lte("lock_until", now));
+        Bson filter = and(eq("_id", id.toString()), competition);
+        Bson update = combine(set("lock_owner", owner), set("lock_token", lease.token), set("lock_until", until), setOnInsert("version", 0L), setOnInsert("updated_at", now));
         Document row;
         Binary bytes;
 
@@ -118,42 +123,38 @@ final class MongoDirtyStorage extends LeaseStorage {
 
     // 版本、有效期与所属服在同一次更新中校验
     boolean write(UUID id, long version, byte[] data, boolean release, long now) {
-        long until = localDeadline(id);
-        Bson filter = and(eq("_id", id.toString()), eq("lock_owner", owner), eq("version", version), gt("lock_until", System.currentTimeMillis()));
-        Bson unlock = combine(set("lock_owner", null), set("lock_until", 0L));
+        long until;
+        Lease lease = (Lease) lockGeneration(id);
+        Bson filter = and(eq("_id", id.toString()), eq("lock_owner", owner), eq("lock_token", lease == null ? null : lease.token), eq("version", version), gt("lock_until", System.currentTimeMillis()));
+        Bson unlock = combine(set("lock_owner", null), set("lock_token", null), set("lock_until", 0L));
         Bson update = unlock;
 
+        until = lease == null ? 0L : lease.until;
         if (data != null) {
             update = combine(set("data", new Binary(data)), set("updated_at", now), inc("version", 1L));
             if (release) update = combine(update, unlock);
         }
-        return safe(until) && bounded(players, until).updateOne(filter, update).getMatchedCount() == 1 && safe(until);
+        return valid(lease) && safe(until) && bounded(players, until).updateOne(filter, update).getMatchedCount() == 1 && valid(lease) && safe(until);
     }
 
-    // 单次续租所有活跃主键
-    int renew(Collection<UUID> ids, long now, long until) {
-        int count;
-        long deadline = until;
-        List<Bson> guards = new ArrayList<>();
-
-        for (UUID id : ids) {
-            if (!ownsPlayerLock(id)) continue;
-            // 按原截止时间匹配，防止旧批次覆盖重连后的租约
-            deadline = Math.min(deadline, localDeadline(id));
-            guards.add(and(eq("_id", id.toString()), eq("lock_until", localDeadline(id))));
-        }
-        if (guards.isEmpty() || !safe(deadline)) return 0;
-        count = Math.toIntExact(bounded(players, deadline).updateMany(and(or(guards), eq("lock_owner", owner),
-                gt("lock_until", System.currentTimeMillis())), set("lock_until", until)).getMatchedCount());
-        return safe(deadline) ? count : 0;
-    }
-
-    // 整批复核续租结果
-    Set<UUID> confirmed(Collection<UUID> ids, long until) {
+    // 每个竞争条件绑定调用方捕获的原始代际
+    Set<UUID> renew(Map<UUID, Lease> batch, long now, long until) {
         Set<UUID> result = new HashSet<>();
-        Bson filter = and(in("_id", ids.stream().map(UUID::toString).toList()), eq("lock_owner", owner), eq("lock_until", until));
+        List<Bson> guards = new ArrayList<>();
+        Lease lease;
 
-        for (Document row : players.find(filter).projection(new Document("_id", 1))) result.add(UUID.fromString(row.getString("_id")));
+        for (var entry : batch.entrySet()) {
+            lease = entry.getValue();
+            if (valid(lease)) guards.add(and(eq("_id", entry.getKey().toString()), eq("lock_owner", owner),
+                    eq("lock_token", lease.token), gt("lock_until", System.currentTimeMillis())));
+        }
+        if (guards.isEmpty()) return result;
+        bounded(players, until).updateMany(or(guards), set("lock_until", until));
+        for (Document row : players.find(and(in("_id", batch.keySet().stream().map(UUID::toString).toList()),
+                eq("lock_owner", owner), eq("lock_until", until)))) {
+            lease = batch.get(UUID.fromString(row.getString("_id")));
+            if (valid(lease) && lease.token.equals(row.getString("lock_token"))) result.add(lease.player);
+        }
         return result;
     }
 
@@ -204,7 +205,7 @@ final class MongoDirtyStorage extends LeaseStorage {
     // 触碰玩家文档使接管与护甲提交发生写冲突，同毫秒也必须产生真实写入
     private boolean guard(ClientSession session, Lease lease) {
         long now = System.currentTimeMillis();
-        Bson filter = and(eq("_id", lease.player.toString()), eq("lock_owner", owner), gt("lock_until", now));
+        Bson filter = and(eq("_id", lease.player.toString()), eq("lock_owner", owner), eq("lock_token", lease.token), gt("lock_until", now));
         Bson update = combine(set("updated_at", now), inc("armor_guard", 1L));
         MongoCollection<Document> source;
 

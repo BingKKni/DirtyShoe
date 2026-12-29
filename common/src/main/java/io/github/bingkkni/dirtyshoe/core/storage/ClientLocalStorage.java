@@ -37,7 +37,7 @@ public final class ClientLocalStorage {
     }
 
     // 加载指定服务器与玩家的本地缓存，缺失或损坏返回 null
-    public DirtyShoeCodec.ClientServerPersistenceData load(String serverAddress, UUID uuid) {
+    public DirtyShoeCodec.ClientServerPersistenceData load(String serverAddress, UUID uuid, boolean armorCheck) {
         byte[] data;
         Path file = path(serverAddress, uuid);
         DirtyShoeCodec.ClientServerPersistenceData loaded;
@@ -48,7 +48,8 @@ public final class ClientLocalStorage {
             loaded = data == null ? null : DirtyShoeCodec.decodeClientServerData(data);
             // 仅在重读成功或确认文件已移除后恢复该玩家在此服务器的写入
             damaged.remove(file);
-            return loaded;
+            return loaded == null ? null : new DirtyShoeCodec.ClientServerPersistenceData(
+                loaded.player().resolveArmorCheck(armorCheck), loaded.boots(), loaded.leggings());
         } catch (IOException | RuntimeException ex) {
             damaged.add(file);
             warning.accept("Cannot load " + file, ex);

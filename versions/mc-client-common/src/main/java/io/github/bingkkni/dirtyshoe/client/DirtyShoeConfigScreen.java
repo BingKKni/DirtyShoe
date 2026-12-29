@@ -619,7 +619,7 @@ public final class DirtyShoeConfigScreen extends ConfigScreenBase {
         MinecraftServer server = minecraft.getSingleplayerServer();
 
         if (engine != null && !engine.session.isServerHandled()) {
-            engine.setArmorCheck(rules.armorCheck());
+            engine.applyLocalArmorCheck(rules.armorCheck());
             engine.dirtRateMultiplier = rules.dirtRateMultiplier();
         }
         return server == null ? CompletableFuture.completedFuture(true) : ServerAdapter.reloadRules(server);

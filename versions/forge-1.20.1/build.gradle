@@ -19,6 +19,7 @@ sourceSets {
             rootProject.file('versions/mc-abgr-common/src/main/java'),
             file('src/main/java')
         ]
+        java.exclude { it.file == rootProject.file("versions/mc-server-common/src/main/java/io/github/bingkkni/dirtyshoe/mixin/TargetsArgumentMixin.java") }
         resources.srcDirs = [
             rootProject.file('common/src/main/resources'),
             file('src/main/resources')

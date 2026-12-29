@@ -11,6 +11,7 @@ import com.zaxxer.hikari.HikariDataSource;
 import de.bwaldvogel.mongo.MongoServer;
 import de.bwaldvogel.mongo.backend.memory.MemoryBackend;
 import io.github.bingkkni.dirtyshoe.core.physics.SoilLayer;
+import io.github.bingkkni.dirtyshoe.core.physics.SoilState;
 import io.github.bingkkni.dirtyshoe.core.protocol.DirtyShoeCodec;
 import io.github.bingkkni.dirtyshoe.core.protocol.DirtyShoeProtocol;
 import io.github.bingkkni.dirtyshoe.core.server.DirtyShoeServerCore;
@@ -21,6 +22,7 @@ import io.github.bingkkni.dirtyshoe.bukkit.LeaseStorage.ArmorVersion;
 import java.lang.reflect.Field;
 import java.net.InetSocketAddress;
 import java.nio.file.Path;
+import java.nio.file.Files;
 import java.sql.Connection;
 import java.sql.DriverManager;
 import java.sql.PreparedStatement;
@@ -55,6 +57,9 @@ import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.CALLS_REAL_METHODS;
 import static org.mockito.Mockito.doThrow;
+import static org.mockito.Mockito.doReturn;
+import static org.mockito.Mockito.doAnswer;
+import static org.mockito.AdditionalAnswers.delegatesTo;
 import static org.mockito.Mockito.inOrder;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
@@ -66,6 +71,54 @@ import static org.mockito.Mockito.when;
 class StorageTest {
     @TempDir
     Path directory;
+
+    // 全健康续租仅提交主批处理，不准备或执行空补偿语句
+    @Test
+    void healthyJdbcRenewalExecutesOnlyOneBatch() throws Exception {
+        long now;
+        UUID first = UUID.randomUUID();
+        UUID second = UUID.randomUUID();
+        Field field = JdbcDirtyStorage.class.getDeclaredField("pool");
+        AtomicInteger batches = new AtomicInteger();
+        AtomicInteger compensations = new AtomicInteger();
+        HikariDataSource original;
+        HikariDataSource instrumented;
+
+        try (var storage = (JdbcDirtyStorage) server("h2", "", "healthy", 10000, 0)) {
+            storage.loadPlayer(first);
+            storage.loadPlayer(second);
+            original = pool(storage);
+            instrumented = mock(HikariDataSource.class, delegatesTo(original));
+            doAnswer(poolCall -> {
+                Connection connection = original.getConnection();
+                Connection tracked = mock(Connection.class, delegatesTo(connection));
+
+                doAnswer(connectionCall -> {
+                    String sql = connectionCall.getArgument(0);
+                    PreparedStatement statement = connection.prepareStatement(sql);
+                    PreparedStatement trackedStatement = mock(PreparedStatement.class, delegatesTo(statement));
+
+                    if (sql.endsWith("AND lock_until=?")) compensations.incrementAndGet();
+                    doAnswer(batchCall -> {
+                        batches.incrementAndGet();
+                        return statement.executeBatch();
+                    }).when(trackedStatement).executeBatch();
+                    return trackedStatement;
+                }).when(tracked).prepareStatement(any(String.class));
+                return tracked;
+            }).when(instrumented).getConnection();
+            field.setAccessible(true);
+            field.set(storage, instrumented);
+            try {
+                now = System.currentTimeMillis();
+                assertEquals(2, storage.renew(List.of(first, second), now, now + 20000));
+            } finally {
+                field.set(storage, original);
+            }
+            assertEquals(1, batches.get());
+            assertEquals(0, compensations.get());
+        }
+    }
 
     // 每个实例独立连接同一数据库
     private LeaseStorage server(String type, String url, String name, int lease, int wait) {
@@ -81,7 +134,7 @@ class StorageTest {
     private static PlayerPersistenceData progress(long contacts) {
         PlayerPersistenceData empty = PlayerPersistenceData.empty();
 
-        return new PlayerPersistenceData(empty.inner(), empty.outer(), empty.climate(), true, contacts, 0, 0, 0);
+        return new PlayerPersistenceData(empty.inner(), empty.outer(), empty.climate(), true, SoilState.ArmorOverride.FOLLOW, contacts, 0, 0, 0);
     }
 
     // 验证真实嵌入式数据库的首次初始化和跨连接交接
@@ -208,14 +261,11 @@ class StorageTest {
         String seed = JdbcDirtyStorage.seedSql(type);
         String generation = UUID.randomUUID().toString();
         String cas = JdbcDirtyStorage.Const.UPDATE_ARMOR;
-        String renew = "UPDATE dirtyshoe_players SET lock_until=? WHERE lock_owner=? AND lock_until>? AND uuid IN (?,?)";
         UUID first = UUID.randomUUID();
-        UUID second = UUID.randomUUID();
         Connection connection = mock(Connection.class);
         PreparedStatement insert = mock(PreparedStatement.class);
         PreparedStatement create = mock(PreparedStatement.class);
         PreparedStatement update = mock(PreparedStatement.class);
-        PreparedStatement batch = mock(PreparedStatement.class);
         byte[] bytes = {1, 2};
 
         assertTrue(ddl.contains("generation VARCHAR(36) NOT NULL"));
@@ -241,13 +291,8 @@ class StorageTest {
         verify(update).setObject(3, "item");
         verify(update).setObject(4, generation);
         verify(update).setObject(5, 7L);
-        when(connection.prepareStatement(renew)).thenReturn(batch);
-        JdbcDirtyStorage.renewal(connection, List.of(first, second), "owner", 100L, 200L);
-        verify(batch).setObject(1, 200L);
-        verify(batch).setObject(2, "owner");
-        verify(batch).setObject(3, 100L);
-        verify(batch).setObject(4, first.toString());
-        verify(batch).setObject(5, second.toString());
+        assertTrue(JdbcDirtyStorage.Const.GUARD.contains("lock_owner=? AND lock_token=?"));
+        assertTrue(JdbcDirtyStorage.Const.CLAIM.contains("lock_token=?"));
     }
 
     // 各子服同时迁移玩家，先发起加载再释放旧租约
@@ -325,6 +370,135 @@ class StorageTest {
             a.flushPending();
             assertTrue(b.savePlayer(id, progress(2)));
             assertEquals(222, b.loadArmorAsync(key).join().tint[0]);
+        }
+    }
+
+    // 已有玩家表自动补齐租约令牌，存量行仍能正常获取和提交
+    @Test
+    void legacyPlayerTableMigratesLeaseToken() throws Exception {
+        UUID id = UUID.randomUUID();
+        String url = "jdbc:h2:file:" + directory.resolve("dirtyshoe").toAbsolutePath();
+
+        try (var connection = DriverManager.getConnection(url); var statement = connection.createStatement()) {
+            statement.execute("CREATE TABLE dirtyshoe_players (uuid VARCHAR(36) PRIMARY KEY,data BLOB,version BIGINT NOT NULL,lock_owner VARCHAR(64),lock_until BIGINT NOT NULL,updated_at BIGINT NOT NULL)");
+            try (var insert = JdbcDirtyStorage.prepare(connection, "INSERT INTO dirtyshoe_players (uuid,version,lock_until,updated_at) VALUES (?,0,0,0)", id.toString())) {
+                insert.executeUpdate();
+            }
+        }
+        try (var storage = server("h2", "", "same", 10000, 0)) {
+            storage.loadPlayer(id);
+            try (var connection = pool(storage).getConnection();
+                 var query = JdbcDirtyStorage.prepare(connection, "SELECT lock_owner,lock_token FROM dirtyshoe_players WHERE uuid=?", id.toString());
+                 var rows = query.executeQuery()) {
+                assertTrue(rows.next());
+                assertEquals("same", rows.getString(1));
+                assertEquals(((LeaseStorage.Lease) storage.lockGeneration(id)).token, rows.getString(2));
+            }
+            assertTrue(storage.savePlayer(id, progress(12)));
+        }
+    }
+
+    // 同名实例交接后，阻塞于连接池的旧写入和旧释放均不能碰新锁
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void blockedOldJdbcLeaseCannotWriteOrUnlock(boolean release) throws Exception {
+        UUID id = UUID.randomUUID();
+        CompletableFuture<Boolean> pending;
+        LeaseStorage.Lease next;
+        byte[] data = DirtyShoeCodec.encodePlayerData(progress(99));
+
+        try (var a = server("h2", "", "same", 1000, 0); var b = server("h2", "", "same", 10000, 0)) {
+            a.loadPlayer(id);
+            assertTrue(a.savePlayer(id, progress(7)));
+            try (var blocked = pool(a).getConnection()) {
+                pending = CompletableFuture.supplyAsync(() -> {
+                    try {
+                        return a.write(id, 1, release ? null : data, release, System.currentTimeMillis());
+                    } catch (SQLException error) {
+                        throw new CompletionException(error);
+                    } catch (Exception error) {
+                        throw new CompletionException(error);
+                    }
+                });
+                for (int attempt = 0; attempt < 200 && pool(a).getHikariPoolMXBean().getThreadsAwaitingConnection() == 0; attempt++) Thread.sleep(5);
+                assertEquals(1, pool(a).getHikariPoolMXBean().getThreadsAwaitingConnection());
+                Thread.sleep(1100);
+                assertEquals(7, b.loadPlayer(id).contacts());
+                next = (LeaseStorage.Lease) b.lockGeneration(id);
+            }
+            assertFalse(pending.join());
+            try (var connection = pool(b).getConnection();
+                 var query = JdbcDirtyStorage.prepare(connection, "SELECT lock_owner,lock_token,data FROM dirtyshoe_players WHERE uuid=?", id.toString());
+                 var rows = query.executeQuery()) {
+                assertTrue(rows.next());
+                assertEquals("same", rows.getString(1));
+                assertEquals(next.token, rows.getString(2));
+                assertEquals(7, DirtyShoeCodec.decodePlayerData(rows.getBytes(3)).contacts());
+            }
+            assertTrue(b.savePlayer(id, progress(22)));
+            assertTrue(b.ownsPlayerLock(id));
+        }
+    }
+
+    // 数据库执行前暂停旧 Mongo 操作，恢复后必须由令牌条件拒绝
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    @SuppressWarnings("unchecked")
+    void blockedOldMongoLeaseCannotWriteOrUnlock(boolean release) throws Exception {
+        MongoServer mongo = new MongoServer(new MemoryBackend());
+        String url = "mongodb://127.0.0.1:" + mongo.bind().getPort() + "/dirtyshoe";
+        UUID id = UUID.randomUUID();
+        CountDownLatch entered = new CountDownLatch(1);
+        CountDownLatch resume = new CountDownLatch(1);
+        CompletableFuture<Boolean> pending;
+        Field field = MongoDirtyStorage.class.getDeclaredField("players");
+        MongoCollection<Document> original;
+        MongoCollection<Document> paused;
+        byte[] data = DirtyShoeCodec.encodePlayerData(progress(99));
+
+        field.setAccessible(true);
+        try (var a = (MongoDirtyStorage) server("mongodb", url, "same", 1000, 0);
+             var b = server("mongodb", url, "same", 10000, 0)) {
+            a.loadPlayer(id);
+            assertTrue(a.savePlayer(id, progress(7)));
+            original = (MongoCollection<Document>) field.get(a);
+            paused = mock(MongoCollection.class, delegatesTo(original));
+            doReturn(paused).when(paused).withTimeout(anyLong(), eq(TimeUnit.MILLISECONDS));
+            doAnswer(invocation -> {
+                entered.countDown();
+                assertTrue(resume.await(10, TimeUnit.SECONDS));
+                return original.updateOne(invocation.getArgument(0, Bson.class), invocation.getArgument(1, Bson.class));
+            }).when(paused).updateOne(any(Bson.class), any(Bson.class));
+            a.loadPlayer(id);
+            field.set(a, paused);
+            pending = CompletableFuture.supplyAsync(() -> a.write(id, 1, release ? null : data, release, System.currentTimeMillis()));
+            try {
+                assertTrue(entered.await(10, TimeUnit.SECONDS));
+                Thread.sleep(1100);
+                assertEquals(7, b.loadPlayer(id).contacts());
+            } finally {
+                resume.countDown();
+            }
+            assertFalse(pending.join());
+            assertTrue(b.savePlayer(id, progress(22)));
+            assertTrue(b.ownsPlayerLock(id));
+            field.set(a, original);
+        } finally {
+            resume.countDown();
+            mongo.shutdownNow();
+        }
+    }
+
+    // 配置入口先清理服务器标识两侧空白，空标识交由存储生成
+    @Test
+    void yamlServerIdentityStripsWhitespace() throws Exception {
+        Settings settings;
+
+        Files.writeString(directory.resolve("messages.yml"), "{}\n");
+        for (String value : List.of("", "   ", " node-a ")) {
+            Files.writeString(directory.resolve("config.yml"), "storage:\n  type: h2\n  server-id: '" + value + "'\n");
+            settings = Settings.read(directory);
+            assertEquals(value.strip(), settings.database().owner());
         }
     }
 
@@ -953,6 +1127,134 @@ class StorageTest {
                 assertNull(storage.loadArmorAsync(key).join());
                 assertEquals(8, storage.readArmor(key).stamp().version());
             }
+        }
+    }
+    // 配置标识直接用于持有者，空白标识独立生成合法 UUID
+    @Test
+    void configuredOwnerAndGeneratedOwner() {
+        try (var configured = server("h2", "", "lobby-a", 10000, 0);
+             var empty = server("h2", "", "", 10000, 0);
+             var blank = server("h2", "", "  ", 10000, 0)) {
+            assertEquals("lobby-a", configured.owner);
+            assertEquals(empty.owner, UUID.fromString(empty.owner).toString());
+            assertEquals(blank.owner, UUID.fromString(blank.owner).toString());
+            assertNotEquals(empty.owner, blank.owner);
+        }
+    }
+
+
+    // 单连接池等待期间仅旧玩家自然过期，健康玩家续租与保存均不受牵连
+    @ParameterizedTest
+    @ValueSource(strings = {"h2", "sqlite"})
+    void expiredMemberDoesNotRollbackHealthyRenewal(String type) throws Exception {
+        long expiredAt;
+        long healthyUntil;
+        UUID expired = UUID.randomUUID();
+        UUID healthy = UUID.randomUUID();
+
+        try (var storage = server(type, "", "a", 3000, 0)) {
+            storage.loadPlayer(expired);
+            expiredAt = storage.localDeadline(expired);
+            Thread.sleep(1400);
+            storage.loadPlayer(healthy);
+            healthyUntil = storage.localDeadline(healthy);
+            // 明确拉开登录与续租的采样时刻，避免截止时间恰好相同
+            Thread.sleep(50);
+            try (var blocked = pool(storage).getConnection()) {
+                storage.renewLocks(List.of(expired, healthy));
+                for (int attempt = 0; attempt < 200 && pool(storage).getHikariPoolMXBean().getThreadsAwaitingConnection() == 0; attempt++) Thread.sleep(5);
+                assertEquals(1, pool(storage).getHikariPoolMXBean().getThreadsAwaitingConnection());
+                // 使用真实截止时刻制造部分成员自然过期
+                Thread.sleep(Math.max(1, expiredAt - System.currentTimeMillis() + 50));
+                assertFalse(storage.ownsPlayerLock(expired));
+                assertTrue(storage.ownsPlayerLock(healthy));
+            }
+            storage.flushPending();
+            assertFalse(storage.ownsPlayerLock(expired));
+            assertTrue(storage.ownsPlayerLock(healthy));
+            assertTrue(storage.localDeadline(healthy) > healthyUntil);
+            assertTrue(storage.savePlayer(healthy, progress(12)));
+            assertFalse(storage.savePlayer(expired, progress(99)));
+        }
+    }
+
+    // 同名新实例不能凭缺失令牌匹配尚未到期的旧文档
+    @Test
+    void mongoMissingTokenCannotReenterUnexpiredOwner() throws Exception {
+        long until = System.currentTimeMillis() + 30000;
+        MongoServer mongo = new MongoServer(new MemoryBackend());
+        String url = "mongodb://127.0.0.1:" + mongo.bind().getPort() + "/dirtyshoe";
+        UUID id = UUID.randomUUID();
+        Document row;
+
+        try (var client = MongoClients.create(url); var storage = server("mongodb", url, "same", 3000, 0)) {
+            client.getDatabase("dirtyshoe").getCollection("dirtyshoe_players").insertOne(new Document("_id", id.toString())
+                .append("lock_owner", "same").append("lock_until", until).append("version", 0L).append("updated_at", 0L));
+            assertThrows(CompletionException.class, () -> storage.loadPlayer(id));
+            assertFalse(storage.ownsPlayerLock(id));
+            row = client.getDatabase("dirtyshoe").getCollection("dirtyshoe_players").find(new Document("_id", id.toString())).first();
+            assertEquals(until, row.getLong("lock_until"));
+            assertFalse(row.containsKey("lock_token"));
+        } finally {
+            mongo.shutdownNow();
+        }
+    }
+
+    // 连接返回前全批租约自然到期时直接提交，不执行空续租批处理
+    @Test
+    void expiredJdbcBatchExecutesNoBatch() throws Exception {
+        long now;
+        long deadline;
+        UUID first = UUID.randomUUID();
+        UUID second = UUID.randomUUID();
+        Field field = JdbcDirtyStorage.class.getDeclaredField("pool");
+        AtomicInteger batches = new AtomicInteger();
+        AtomicInteger commits = new AtomicInteger();
+        HikariDataSource original;
+        HikariDataSource instrumented;
+
+        try (var storage = (JdbcDirtyStorage) server("h2", "", "expired_batch", 1000, 0)) {
+            storage.loadPlayer(first);
+            storage.loadPlayer(second);
+            deadline = Math.max(storage.localDeadline(first), storage.localDeadline(second));
+            original = pool(storage);
+            instrumented = mock(HikariDataSource.class, delegatesTo(original));
+            doAnswer(poolCall -> {
+                Connection connection;
+                Connection tracked;
+
+                // 在取连接边界等待真实租期耗尽，过滤发生在连接返回之后
+                Thread.sleep(Math.max(1, deadline - System.currentTimeMillis() + 50));
+                connection = original.getConnection();
+                tracked = mock(Connection.class, delegatesTo(connection));
+                doAnswer(connectionCall -> {
+                    String sql = connectionCall.getArgument(0);
+                    PreparedStatement statement = connection.prepareStatement(sql);
+                    PreparedStatement trackedStatement = mock(PreparedStatement.class, delegatesTo(statement));
+
+                    doAnswer(batchCall -> {
+                        batches.incrementAndGet();
+                        return statement.executeBatch();
+                    }).when(trackedStatement).executeBatch();
+                    return trackedStatement;
+                }).when(tracked).prepareStatement(any(String.class));
+                doAnswer(commitCall -> {
+                    commits.incrementAndGet();
+                    connection.commit();
+                    return null;
+                }).when(tracked).commit();
+                return tracked;
+            }).when(instrumented).getConnection();
+            field.setAccessible(true);
+            field.set(storage, instrumented);
+            try {
+                now = System.currentTimeMillis();
+                assertEquals(0, storage.renew(List.of(first, second), now, now + 20000));
+            } finally {
+                field.set(storage, original);
+            }
+            assertEquals(0, batches.get());
+            assertEquals(1, commits.get());
         }
     }
 }

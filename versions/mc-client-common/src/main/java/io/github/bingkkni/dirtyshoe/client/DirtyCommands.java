@@ -66,19 +66,19 @@ public final class DirtyCommands {
 
     // 动态检查当前连接，切换模式无需重复注册
     static <S> LiteralArgumentBuilder<S> tree(BooleanSupplier local, Handler handler, Feedback feedback) {
-        return DirtyCommands.<S>branch("dirtyshoe", feedback).requires(source -> local.getAsBoolean())
+        return DirtyCommands.<S>branch("dirtyshoe", feedback, local)
             .executes(ctx -> run(handler, Action.HELP, false))
-            .then(DirtyCommands.<S>branch("help", feedback).executes(ctx -> run(handler, Action.HELP, false)))
-            .then(DirtyCommands.<S>branch("current", feedback).executes(ctx -> run(handler, Action.CURRENT, false)))
-            .then(DirtyCommands.<S>branch("set", feedback)
-                .then(DirtyCommands.<S>branch("armorcheck", feedback)
-                    .then(DirtyCommands.<S>branch("enable", feedback).executes(ctx -> run(handler, Action.ARMOR_CHECK, true)))
-                    .then(DirtyCommands.<S>branch("disable", feedback).executes(ctx -> run(handler, Action.ARMOR_CHECK, false))))
-                .then(percent("coverage", Action.SET_COVERAGE, handler, feedback))
-                .then(percent("concentration", Action.SET_CONCENTRATION, handler, feedback))
-                .then(DirtyCommands.<S>branch("effect", feedback)
-                    .then(effect("wet", Action.EFFECT_WET, handler, feedback))
-                    .then(effect("dry", Action.EFFECT_DRY, handler, feedback))));
+            .then(DirtyCommands.<S>branch("help", feedback, local).executes(ctx -> run(handler, Action.HELP, false)))
+            .then(DirtyCommands.<S>branch("current", feedback, local).executes(ctx -> run(handler, Action.CURRENT, false)))
+            .then(DirtyCommands.<S>branch("set", feedback, local)
+                .then(DirtyCommands.<S>branch("armorcheck", feedback, local)
+                    .then(DirtyCommands.<S>branch("enable", feedback, local).executes(ctx -> run(handler, Action.ARMOR_CHECK, true)))
+                    .then(DirtyCommands.<S>branch("disable", feedback, local).executes(ctx -> run(handler, Action.ARMOR_CHECK, false))))
+                .then(percent("coverage", Action.SET_COVERAGE, handler, feedback, local))
+                .then(percent("concentration", Action.SET_CONCENTRATION, handler, feedback, local))
+                .then(DirtyCommands.<S>branch("effect", feedback, local)
+                    .then(effect("wet", Action.EFFECT_WET, handler, feedback, local))
+                    .then(effect("dry", Action.EFFECT_DRY, handler, feedback, local))));
     }
 
     // 错误只在执行阶段提示，避免补全时发送消息
@@ -89,16 +89,16 @@ public final class DirtyCommands {
 
     // 未知子命令和多余参数由本地树消费，避免加载器转发
     private static <S> RequiredArgumentBuilder<S, String> invalid(Feedback feedback,
-            Function<DirtyMessages.Translator, String> message) {
-        return RequiredArgumentBuilder.<S, String>argument("invalid", StringArgumentType.greedyString())
+            Function<DirtyMessages.Translator, String> message, BooleanSupplier local) {
+        return RequiredArgumentBuilder.<S, String>argument("invalid", StringArgumentType.greedyString()).requires(source -> local.getAsBoolean())
             .executes(ctx -> fail(feedback, message));
     }
 
     // 字面量匹配优先于兜底参数，缺失子命令也给出本地提示
-    private static <S> LiteralArgumentBuilder<S> branch(String name, Feedback feedback) {
-        return LiteralArgumentBuilder.<S>literal(name)
+    private static <S> LiteralArgumentBuilder<S> branch(String name, Feedback feedback, BooleanSupplier local) {
+        return LiteralArgumentBuilder.<S>literal(name).requires(source -> local.getAsBoolean())
             .executes(ctx -> fail(feedback, DirtyMessages::invalidSyntax))
-            .then(DirtyCommands.<S>invalid(feedback, DirtyMessages::invalidSyntax));
+            .then(DirtyCommands.<S>invalid(feedback, DirtyMessages::invalidSyntax, local));
     }
 
     // 无数值参数的动作直接派发
@@ -118,10 +118,10 @@ public final class DirtyCommands {
     }
 
     // 百分号不属于普通单词，读取剩余输入并完整校验
-    private static <S> LiteralArgumentBuilder<S> percent(String name, int action, Handler handler, Feedback feedback) {
-        return LiteralArgumentBuilder.<S>literal(name)
+    private static <S> LiteralArgumentBuilder<S> percent(String name, int action, Handler handler, Feedback feedback, BooleanSupplier local) {
+        return LiteralArgumentBuilder.<S>literal(name).requires(source -> local.getAsBoolean())
             .executes(ctx -> fail(feedback, DirtyMessages::invalidPercent))
-            .then(RequiredArgumentBuilder.<S, String>argument("value", StringArgumentType.greedyString())
+            .then(RequiredArgumentBuilder.<S, String>argument("value", StringArgumentType.greedyString()).requires(source -> local.getAsBoolean())
                 .suggests(suggest(CommandInput.Const.PERCENT_SUGGESTIONS))
                 .executes(ctx -> {
                     OptionalDouble value = CommandInput.parsePercent(ctx.getArgument("value", String.class));
@@ -133,24 +133,24 @@ public final class DirtyCommands {
     }
 
     // 时长、可选等级和隐藏标志按原版顺序解析
-    private static <S> LiteralArgumentBuilder<S> effect(String name, int action, Handler handler, Feedback feedback) {
-        return LiteralArgumentBuilder.<S>literal(name)
+    private static <S> LiteralArgumentBuilder<S> effect(String name, int action, Handler handler, Feedback feedback, BooleanSupplier local) {
+        return LiteralArgumentBuilder.<S>literal(name).requires(source -> local.getAsBoolean())
             .executes(ctx -> fail(feedback, DirtyMessages::invalidDuration))
-            .then(DirtyCommands.<S>branch("clear", feedback).executes(ctx -> run(handler, action, false)))
-            .then(RequiredArgumentBuilder.<S, String>argument("seconds", StringArgumentType.word())
+            .then(DirtyCommands.<S>branch("clear", feedback, local).executes(ctx -> run(handler, action, false)))
+            .then(RequiredArgumentBuilder.<S, String>argument("seconds", StringArgumentType.word()).requires(source -> local.getAsBoolean())
                 .suggests(suggest(CommandInput.Const.DURATION_SUGGESTIONS))
                 .executes(ctx -> apply(handler, feedback, action, ctx, CommandInput.Const.DEFAULT_LEVEL, false))
                 .then(RequiredArgumentBuilder.<S, Integer>argument("level",
-                        IntegerArgumentType.integer(CommandInput.Const.MIN_LEVEL, CommandInput.Const.MAX_LEVEL))
+                        IntegerArgumentType.integer(CommandInput.Const.MIN_LEVEL, CommandInput.Const.MAX_LEVEL)).requires(source -> local.getAsBoolean())
                     .suggests(suggest(CommandInput.Const.LEVEL_SUGGESTIONS))
                     .executes(ctx -> apply(handler, feedback, action, ctx, ctx.getArgument("level", Integer.class), false))
-                    .then(RequiredArgumentBuilder.<S, Boolean>argument("hideParticles", BoolArgumentType.bool())
+                    .then(RequiredArgumentBuilder.<S, Boolean>argument("hideParticles", BoolArgumentType.bool()).requires(source -> local.getAsBoolean())
                         .executes(ctx -> apply(handler, feedback, action, ctx, ctx.getArgument("level", Integer.class),
                             ctx.getArgument("hideParticles", Boolean.class)))
-                        .then(DirtyCommands.<S>invalid(feedback, DirtyMessages::invalidSyntax)))
-                    .then(DirtyCommands.<S>invalid(feedback, DirtyMessages::invalidSyntax)))
-                .then(DirtyCommands.<S>invalid(feedback, DirtyMessages::invalidLevel)))
-            .then(DirtyCommands.<S>invalid(feedback, DirtyMessages::invalidDuration));
+                        .then(DirtyCommands.<S>invalid(feedback, DirtyMessages::invalidSyntax, local)))
+                    .then(DirtyCommands.<S>invalid(feedback, DirtyMessages::invalidSyntax, local)))
+                .then(DirtyCommands.<S>invalid(feedback, DirtyMessages::invalidLevel, local)))
+            .then(DirtyCommands.<S>invalid(feedback, DirtyMessages::invalidDuration, local));
     }
 
     // 时长和等级任一归零时统一清除

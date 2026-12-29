@@ -14,6 +14,7 @@ import java.util.IdentityHashMap;
 import java.util.Locale;
 import java.util.Map;
 import java.util.UUID;
+import net.minecraft.commands.CommandSourceStack;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.Holder;
 import net.minecraft.core.registries.Registries;
@@ -349,6 +350,18 @@ public final class DirtyShoeServer extends ServerAdapter {
         return true;
     }
 
+    // 选择器按本模组权限解析，其他执行行为仍使用原始来源
+    @Override
+    CommandSourceStack selectorSource(CommandSourceStack source) {
+        return source.withPermission(2);
+    }
+
+    // 允许具有原版管理权限的非玩家来源执行目标设置
+    @Override
+    boolean canManageSource(CommandSourceStack source) {
+        return source.hasPermission(2);
+    }
+
     // 判断传入实体是否为单人房主或具备管理员权限
     @Override
     boolean isAdmin(ServerPlayer p) {
@@ -368,7 +381,7 @@ public final class DirtyShoeServer extends ServerAdapter {
         if (node != null && PermissionAPI.getActivePermissionHandler() != null) {
             return Boolean.TRUE.equals(PermissionAPI.getPermission(p, node));
         }
-        return perm.defaultAllowInMultiplayer;
+        return isAdmin(p) || perm.defaultAllowInMultiplayer;
     }
 
     // 异版握手仅由核心回送版本通告，代理缺失协商记录时仍须排除传输版本冲突

@@ -90,7 +90,7 @@ public final class LocalEffects {
         try {
             engine = DirtyShoeClient.engine();
             mc = Minecraft.getInstance();
-            if (original == null || engine == null || !engine.rules.showHudEffects()
+            if (original == null || engine == null || !(engine.session.serverSynced ? engine.showHudEffects : engine.rules.showHudEffects())
                     || mc.player == null || mc.player.isSpectator()) {
                 return original;
             }

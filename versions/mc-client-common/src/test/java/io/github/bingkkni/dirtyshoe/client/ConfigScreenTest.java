@@ -197,6 +197,9 @@ class ConfigScreenTest {
         assertTrue(screen.contains("ConfigEditorModel"));
         assertTrue(resource("GroundRules.class").contains("invalidateCache"));
         assertTrue(screen.contains("reloadRules"));
+        assertTrue(screen.contains("applyLocalArmorCheck"));
+        assertTrue(resource("ClientSession.class").contains("applyLocalArmorCheck"));
+        assertTrue(resource("DirtyShoeEngine.class").contains("applyLocalArmorCheck"));
         model.draft().showHudEffects = false;
         assertTrue(rules.showHudEffects());
         assertTrue(rules.save(model, Runnable::run).join());

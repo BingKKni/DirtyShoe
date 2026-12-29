@@ -1,0 +1,14 @@
+{
+  "schemaVersion": 1,
+  "id": "dirtyshoe-selector-smoke",
+  "version": "1.0.0",
+  "environment": "server",
+  "entrypoints": {
+    "main": [
+      "io.github.bingkkni.dirtyshoe.server.SelectorSmoke"
+    ]
+  },
+  "depends": {
+    "dirtyshoe": "*"
+  }
+}

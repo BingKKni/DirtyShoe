@@ -2,22 +2,32 @@ package io.github.bingkkni.dirtyshoe.core.storage;
 
 import com.google.gson.Gson;
 import com.google.gson.GsonBuilder;
+import com.google.gson.JsonArray;
+import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
-import com.google.gson.JsonParser;
-import io.github.bingkkni.dirtyshoe.core.physics.SurfaceRules;
+import com.google.gson.JsonPrimitive;
 import io.github.bingkkni.dirtyshoe.core.physics.Climate;
+import io.github.bingkkni.dirtyshoe.core.physics.SurfaceRules;
 import io.github.bingkkni.dirtyshoe.core.server.ServerI18n;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.ArrayList;
+import java.util.Collection;
+import java.util.Comparator;
+import java.util.HashMap;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.Executor;
 import java.util.function.BiConsumer;
+import java.util.function.Supplier;
 
 // 双端共用的 dirtyshoe.json 配置文件读写与热重载模型
 public final class DirtyShoeConfig {
@@ -117,11 +127,14 @@ public final class DirtyShoeConfig {
         }
     }
 
+    private transient long reloadRevision;
+    private transient long nextEditSeq;
     public double dirtRateMultiplier = 1.0;
     public boolean armorCheck = true;
     public boolean showHudEffects = true;
     public boolean requireClientMod = false;
     private boolean replaceDefaultDimensions;
+    private final transient Object ioLock = new Object();
     public BlockDefaults blockDefaults = new BlockDefaults();
     public Map<String, Double> blockTags = new LinkedHashMap<>();
     public Map<String, Double> blocks = new LinkedHashMap<>();
@@ -131,42 +144,188 @@ public final class DirtyShoeConfig {
     public String serverLocale = ServerI18n.Const.FALLBACK_LOCALE;
     public Set<String> dirtyWaterBiomes = new LinkedHashSet<>(Const.DEFAULT_DIRTY_BIOMES);
 
-    // 加载配置文件；不存在时生成默认文件，异常时回退内置默认值
+    private transient JsonObject committedValues;
+    private transient JsonObject observedValues;
+    private final transient Map<List<String>, Versioned> committedByField = new LinkedHashMap<>();
+    private final transient Map<List<String>, Versioned> editorMirrors = new LinkedHashMap<>();
+    private final transient PathVersions latestEdits = new PathVersions();
+    private final transient PathVersions editorAppliedOnMain = new PathVersions();
+    private final transient PathVersions diskAppliedSeq = new PathVersions();
+    private transient CompletableFuture<Boolean> saveQueue = CompletableFuture.completedFuture(true);
+
+    // 单个配置域的精确差异，空值表示删除
+    private record Change(List<String> path, JsonElement before, JsonElement after) {}
+
+    // 配置域最近一次成功提交或内存编辑的序号
+    private record Versioned(Change change, long seq) {}
+
+    // 用固定深度的前缀索引记录重叠配置域的最新序号
+    static final class PathVersions {
+        private final Map<List<String>, Long> exact = new HashMap<>();
+        private final Map<List<String>, Long> subtree = new HashMap<>();
+
+        // 同时推进精确路径与祖先子树的最大序号
+        void record(List<String> path, long seq) {
+            // 每个前缀保留其后代的最大序号，避免查询时扫描全部规则
+            exact.merge(List.copyOf(path), seq, Math::max);
+            for (int depth = 1; depth <= path.size(); depth++) {
+                subtree.merge(List.copyOf(path.subList(0, depth)), seq, Math::max);
+            }
+        }
+
+        // 合并本子树与祖先精确写入，查询次数只取决于路径深度
+        long newest(List<String> path) {
+            long seq = subtree.getOrDefault(path, 0L);
+
+            for (int depth = 1; depth < path.size(); depth++) {
+                // 祖先对象的替换同样覆盖当前叶子
+                seq = Math.max(seq, exact.getOrDefault(path.subList(0, depth), 0L));
+            }
+            return seq;
+        }
+
+        // 冻结调用时刻的路径序号
+        PathVersions copy() {
+            PathVersions copy = new PathVersions();
+
+            copy.exact.putAll(exact);
+            copy.subtree.putAll(subtree);
+            return copy;
+        }
+
+        // 重载后丢弃旧配置的全部版本索引
+        void clear() {
+            exact.clear();
+            subtree.clear();
+        }
+    }
+
+    // 加载并补齐旧配置，读取失败时保留磁盘原文件
     public static DirtyShoeConfig load(Path configDir, BiConsumer<String, Throwable> warning) {
         Path path = configDir.resolve(Const.FILE_NAME);
         DirtyShoeConfig rules;
 
         try {
-            if (Files.exists(path)) {
-                rules = GSON.fromJson(Files.readString(path), DirtyShoeConfig.class);
-                if (rules != null) {
-                    rules.sanitize();
-                    return rules;
-                }
-            }
+            if (Files.exists(path)) return readConfig(path);
             rules = new DirtyShoeConfig();
-            AtomicFiles.writeAtomic(path, GSON.toJson(rules).getBytes(StandardCharsets.UTF_8));
+            rules.save(configDir);
             return rules;
-        } catch (Exception ex) {
+        } catch (IOException | RuntimeException ex) {
             warning.accept("Unable to read " + Const.FILE_NAME + "; using built-in surface rules", ex);
             return new DirtyShoeConfig();
         }
     }
 
-    // 就地重读配置文件，供资源重载或配置刷新时同步最新参数
-    public synchronized boolean reload(Path configDir, BiConsumer<String, Throwable> warning) {
+    // 单次读取并严格解析原始配置文本
+    private static JsoncDocument readDocument(Path path) throws IOException {
+        JsoncDocument document = new JsoncDocument(Files.readString(path, StandardCharsets.UTF_8));
+
+        validate(document.values(), GSON.toJsonTree(new DirtyShoeConfig()).getAsJsonObject(), "", 0);
+        return document;
+    }
+
+    // 在反序列化前验证实际类型，禁止字符串和布尔隐式转换为数值
+    private static void validate(JsonObject object, JsonObject schema, String parent, int depth) throws IOException {
+        JsonElement expected;
+        JsonElement value;
+
+        for (var entry : object.entrySet()) {
+            value = entry.getValue();
+            expected = schema.get(entry.getKey());
+            if (depth == 1 && (parent.equals("blocks") || parent.equals("blockTags"))) {
+                if (!value.isJsonPrimitive() || !value.getAsJsonPrimitive().isNumber()) throw new IOException("Invalid factor type");
+            } else if (depth == 1 && parent.equals("dimensions")) {
+                if (!value.isJsonObject()) throw new IOException("Invalid dimension type");
+                validate(value.getAsJsonObject(), GSON.toJsonTree(new DimensionClimate()).getAsJsonObject(), entry.getKey(), depth + 1);
+            } else if (expected != null) {
+                if (expected.isJsonObject()) {
+                    if (!value.isJsonObject()) throw new IOException("Invalid object: " + entry.getKey());
+                    validate(value.getAsJsonObject(), expected.getAsJsonObject(), entry.getKey(), depth + 1);
+                } else if (expected.isJsonArray()) {
+                    if (!value.isJsonArray()) throw new IOException("Invalid array: " + entry.getKey());
+                    for (JsonElement item : value.getAsJsonArray()) {
+                        if (!item.isJsonPrimitive() || !item.getAsJsonPrimitive().isString()) throw new IOException("Invalid biome type");
+                    }
+                } else if (!value.isJsonPrimitive()
+                        || expected.getAsJsonPrimitive().isBoolean() && !value.getAsJsonPrimitive().isBoolean()
+                        || expected.getAsJsonPrimitive().isNumber() && !value.getAsJsonPrimitive().isNumber()
+                        || expected.getAsJsonPrimitive().isString() && !value.getAsJsonPrimitive().isString()) {
+                    throw new IOException("Invalid field type: " + entry.getKey());
+                }
+            }
+        }
+    }
+
+    // 标签规范键优先，迁移时移除同义旧键
+    private static boolean normalizeTags(JsonObject original) {
+        boolean changed = false;
+        String normalized;
+        JsonObject tags;
+
+        if (!original.has("blockTags")) return false;
+        tags = original.getAsJsonObject("blockTags");
+        for (String key : List.copyOf(tags.keySet())) {
+            normalized = normalizeTagKey(key);
+            if (normalized.equals(key)) continue;
+            if (!normalized.isEmpty() && !tags.has(normalized)) tags.add(normalized, tags.get(key));
+            tags.remove(key);
+            changed = true;
+        }
+        return changed;
+    }
+
+    // 校验配置并在原文上完成迁移和缺项补全
+    private static DirtyShoeConfig readConfig(Path path) throws IOException {
+        JsoncDocument document = readDocument(path);
+        JsonObject original = document.values().deepCopy();
+        DirtyShoeConfig rules;
+
+        normalizeTags(original);
+        rules = fromValues(original);
+        fillMissing(original, rules.values());
+        if (!original.equals(document.values())) {
+            AtomicFiles.writeAtomic(path, document.update(original, DirtyShoeConfig::description).getBytes(StandardCharsets.UTF_8));
+        }
+        rules.committedValues = rules.values();
+        rules.observedValues = rules.committedValues.deepCopy();
+        return rules;
+    }
+
+    // 显式维度清单缺少内置项时保留用户删除语义
+    private static DirtyShoeConfig fromValues(JsonObject values) throws IOException {
+        DirtyShoeConfig rules = GSON.fromJson(values, DirtyShoeConfig.class);
+
+        if (rules == null) throw new IOException("Empty configuration");
+        if (values.has("dimensions") && values.get("dimensions").isJsonObject()
+                && (!values.getAsJsonObject("dimensions").has("minecraft:the_nether")
+                    || !values.getAsJsonObject("dimensions").has("minecraft:the_end"))) rules.replaceDefaultDimensions = true;
+        rules.sanitize();
+        return rules;
+    }
+
+    // 就地重读配置，仅在读取和迁移全部成功后提交内存
+    public boolean reload(Path configDir, BiConsumer<String, Throwable> warning) {
         DirtyShoeConfig fresh;
 
-        try {
-            fresh = GSON.fromJson(Files.readString(configDir.resolve(Const.FILE_NAME)), DirtyShoeConfig.class);
-            if (fresh == null) throw new IOException("Empty configuration");
-            fresh.sanitize();
-        } catch (IOException | RuntimeException ex) {
-            warning.accept("Unable to reload " + Const.FILE_NAME, ex);
-            return false;
+        synchronized (ioLock) {
+            try {
+                fresh = readConfig(configDir.resolve(Const.FILE_NAME));
+            } catch (IOException | RuntimeException ex) {
+                warning.accept("Unable to reload " + Const.FILE_NAME, ex);
+                return false;
+            }
+            synchronized (this) {
+                apply(fresh);
+                committedValues = fresh.committedValues.deepCopy();
+                reloadRevision++;
+                observedValues = committedValues.deepCopy();
+                committedByField.clear();
+                editorMirrors.clear();
+                latestEdits.clear();
+                editorAppliedOnMain.clear();
+                diskAppliedSeq.clear();
+            }
         }
-        // 主线程只在完整校验通过后提交全部字段
-        apply(fresh);
         return true;
     }
 
@@ -177,7 +336,11 @@ public final class DirtyShoeConfig {
 
     // 通过配置序列化器深拷贝所有嵌套集合和参数
     DirtyShoeConfig copy() {
-        return GSON.fromJson(GSON.toJsonTree(this), DirtyShoeConfig.class);
+        DirtyShoeConfig copy = GSON.fromJson(GSON.toJsonTree(this), DirtyShoeConfig.class);
+
+        copy.committedValues = committedValues == null ? null : committedValues.deepCopy();
+        copy.reloadRevision = reloadRevision;
+        return copy;
     }
 
     // 接管已经校验且不再由调用方修改的独立快照
@@ -256,6 +419,7 @@ public final class DirtyShoeConfig {
         if (source == null) return result;
         for (var entry : source.entrySet()) {
             key = tags ? normalizeTagKey(entry.getKey()) : entry.getKey();
+            if (tags && !key.equals(entry.getKey()) && source.containsKey(key)) continue;
             // 混入方块表的标签不能覆盖独立的标签配置
             if (!tags && key != null && key.contains("#")) continue;
             if (key != null && !key.isBlank() && entry.getValue() != null && Double.isFinite(entry.getValue())) {
@@ -289,64 +453,415 @@ public final class DirtyShoeConfig {
         dirtRateMultiplier = limit(dirtRateMultiplier, SurfaceRules.Const.MAX_FACTOR, 1.0);
     }
 
-    // 在调用线程校验并冻结完整配置
-    private byte[] encode() {
-        sanitize();
-        return GSON.toJson(this).getBytes(StandardCharsets.UTF_8);
+    // 捕获内存配置，省略未启用的维度替换标志
+    private JsonObject values() {
+        JsonObject values = GSON.toJsonTree(this).getAsJsonObject();
+
+        if (!replaceDefaultDimensions) values.remove("replaceDefaultDimensions");
+        return values;
     }
 
-    // 原子保存完整配置
-    public void save(Path configDir) throws IOException {
-        AtomicFiles.writeAtomic(configDir.resolve(Const.FILE_NAME), encode());
+    // 仅补齐缺失字段，保留未知字段和明确删除内置维度的语义
+    private static boolean fillMissing(JsonObject target, JsonObject defaults) {
+        return fillMissing(target, defaults, 0);
     }
 
-    // 后台顺序写入独立配置快照
-    public CompletableFuture<Boolean> saveAsync(Path configDir, BiConsumer<String, Throwable> warning) {
-        byte[] data = encode();
+    // 动态映射仅补缺失的根键，固定结构继续补齐子字段
+    private static boolean fillMissing(JsonObject target, JsonObject defaults, int depth) {
+        boolean changed = false;
+        JsonElement existing;
 
-        return AtomicFiles.runIoAsync(() -> {
-            try {
-                AtomicFiles.writeAtomic(configDir.resolve(Const.FILE_NAME), data);
-                return true;
-            } catch (IOException | RuntimeException ex) {
-                warning.accept("Cannot save " + Const.FILE_NAME, ex);
-                return false;
+        for (var entry : defaults.entrySet()) {
+            existing = target.get(entry.getKey());
+            if (existing == null) {
+                target.add(entry.getKey(), depth > 0 ? entry.getValue().deepCopy() : switch (entry.getKey()) {
+                    case "blocks", "blockTags" -> new JsonObject();
+                    case "dimensions" -> GSON.toJsonTree(defaultDimensions());
+                    case "dirtyWaterBiomes" -> GSON.toJsonTree(Const.DEFAULT_DIRTY_BIOMES);
+                    default -> entry.getValue().deepCopy();
+                });
+                changed = true;
+            } else if (existing.isJsonObject() && entry.getValue().isJsonObject()
+                    && (depth > 0 || Set.of("blockDefaults", "rain").contains(entry.getKey()))) {
+                changed |= fillMissing(existing.getAsJsonObject(), entry.getValue().getAsJsonObject(), depth + 1);
             }
-        });
+        }
+        return changed;
     }
 
-    // 仅局部更新磁盘配置中的护甲开关字段，保留用户手动修改过的其他配置项
-    public void saveArmorCheck(Path configDir, boolean enabled) throws IOException {
-        writeArmorCheck(configDir, enabled, GSON.toJsonTree(this).getAsJsonObject());
-        armorCheck = enabled;
+    // 已校验的字符串数组转为有序集合
+    private static Set<String> strings(JsonElement values) {
+        Set<String> result = new LinkedHashSet<>();
+
+        for (JsonElement value : values.getAsJsonArray()) result.add(value.getAsString());
+        return result;
     }
 
-    // 只写磁盘，不让排队中的旧任务回写内存开关
-    private static void writeArmorCheck(Path configDir, boolean enabled, JsonObject defaults) throws IOException {
+    // 提供稳定顺序的配置说明，动态键按所属对象解释
+    private static String[] description(String key, String parent, int depth) {
+        if (depth == 1 && (parent.equals("blocks") || parent.equals("blockTags"))) return new String[]{"Custom dirt factor.", "自定义沾灰倍率。"};
+        if (depth == 1 && parent.equals("dimensions")) return new String[]{"Dimension climate settings.", "此维度的常驻气候设置。"};
+        return switch (key) {
+            case "dirtRateMultiplier" -> new String[]{"Global dirt accumulation multiplier.", "全局沾灰速度倍率。"};
+            case "armorCheck" -> new String[]{"Enable armor protection and dirt accumulation.", "启用护甲保护及护甲沾灰检测。"};
+            case "showHudEffects" -> new String[]{"Show wet and dry status icons.", "显示潮湿与干燥状态图标。"};
+            case "requireClientMod" -> new String[]{"Require the DirtyShoe client mod.", "要求玩家安装 DirtyShoe 客户端模组。"};
+            case "replaceDefaultDimensions" -> new String[]{"Use only the explicitly listed dimension climates.", "仅使用明确列出的维度气候，允许删除内置维度。"};
+            case "blockDefaults" -> new String[]{"Default dirt factors by block material.", "各类方块材质的默认沾灰倍率。"};
+            case "blockTags" -> new String[]{"Block tag dirt factors; exact blocks take priority.", "方块标签沾灰倍率，精确方块配置优先。"};
+            case "blocks" -> new String[]{"Exact block dirt factors.", "精确方块注册名对应的沾灰倍率。"};
+            case "dimensions" -> new String[]{"Persistent dimension wet and dry intensity.", "维度常驻潮湿与干燥强度。"};
+            case "wet" -> new String[]{"Persistent wet intensity.", "常驻潮湿强度。"};
+            case "dry" -> new String[]{"Persistent dry intensity.", "常驻干燥强度。"};
+            case "rain" -> new String[]{"Weather wet gain, decay, caps and extra dirt multipliers.", "降雨与雷暴每步潮湿增减、潮湿上限及额外沾灰倍率。"};
+            case "rainWetGain" -> new String[]{"Wet gain per rain step.", "降雨每步潮湿增量。"};
+            case "thunderWetGain" -> new String[]{"Wet gain per thunderstorm step.", "雷暴每步潮湿增量。"};
+            case "rainWetCap" -> new String[]{"Rain wet intensity cap.", "降雨潮湿强度上限。"};
+            case "thunderWetCap" -> new String[]{"Thunderstorm wet intensity cap.", "雷暴潮湿强度上限。"};
+            case "rainWetDecay" -> new String[]{"Wet decay per step after rain.", "离开降雨后每步潮湿衰减量。"};
+            case "rainDirtMultiplier" -> new String[]{"Extra dirt multiplier during rain.", "降雨额外沾灰倍率。"};
+            case "thunderDirtMultiplier" -> new String[]{"Extra dirt multiplier during thunderstorms.", "雷暴额外沾灰倍率。"};
+            case "messageMode" -> new String[]{"Use follow_client or server_only for message language.", "消息语言模式：follow_client 跟随玩家，server_only 固定服务器语言。"};
+            case "serverLocale" -> new String[]{"Server message locale.", "服务器消息语言。"};
+            case "dirtyWaterBiomes" -> new String[]{"Biomes where water adds dirt instead of washing it away.", "水体会增加脏污的浑水生物群系。"};
+            default -> switch (parent) {
+                case "blockDefaults" -> new String[]{"Dirt factor for " + key + ".", "此材质的沾灰倍率。"};
+                case "blocks", "blockTags" -> new String[]{"Custom dirt factor.", "自定义沾灰倍率。"};
+                case "dimensions" -> new String[]{"Dimension climate settings.", "此维度的常驻气候设置。"};
+                default -> new String[]{"Custom configuration value.", "自定义配置值。"};
+            };
+        };
+    }
+
+    // 递归输出双语说明，各键顺序沿用配置模型与用户扩展顺序
+    private static void appendObject(StringBuilder output, JsonObject object, int depth, String parent) {
+        int index = 0;
+        String indent = "  ".repeat(depth + 1);
+        String[] description;
+
+        output.append("{\n");
+        for (var entry : object.entrySet()) {
+            description = description(entry.getKey(), parent, depth);
+            output.append(indent).append("// ").append(description[0]).append('\n');
+            output.append(indent).append("// ").append(description[1]).append('\n');
+            output.append(indent).append(GSON.toJson(entry.getKey())).append(": ");
+            if (entry.getValue().isJsonObject()) {
+                appendObject(output, entry.getValue().getAsJsonObject(), depth + 1, entry.getKey());
+            } else {
+                output.append(GSON.toJson(entry.getValue()).replace("\n", "\n" + indent));
+            }
+            if (++index < object.size()) output.append(',');
+            output.append('\n');
+        }
+        output.append("  ".repeat(depth)).append('}');
+    }
+
+    // 编码完整 JSONC 并保留所有双语说明
+    private static byte[] encode(JsonObject values) {
+        StringBuilder output = new StringBuilder();
+
+        appendObject(output, values, 0, "");
+        return output.append('\n').toString().getBytes(StandardCharsets.UTF_8);
+    }
+
+    // 单次读取磁盘并在原文上应用本次三方合并结果
+    private static JsonObject writeConfig(Path configDir, JsonObject current, List<Change> delta, boolean complete) throws IOException {
         Path path = configDir.resolve(Const.FILE_NAME);
-        JsonObject config = Files.exists(path)
-            ? JsonParser.parseString(Files.readString(path)).getAsJsonObject()
-            : defaults;
+        JsoncDocument document = Files.exists(path) ? readDocument(path) : null;
+        JsonObject disk = document == null ? current.deepCopy() : document.values().deepCopy();
 
-        config.addProperty("armorCheck", enabled);
-        AtomicFiles.writeAtomic(path, GSON.toJson(config).getBytes(StandardCharsets.UTF_8));
+        if (complete) {
+            normalizeTags(disk);
+            if (document != null) fillMissing(disk, new DirtyShoeConfig().values());
+        }
+        applyChanges(disk, delta);
+        if (delta.isEmpty() && document != null && disk.equals(document.values())) return disk;
+        AtomicFiles.writeAtomic(path, document == null ? encode(disk)
+            : document.update(disk, DirtyShoeConfig::description).getBytes(StandardCharsets.UTF_8));
+        return disk;
     }
 
-    // 异步写盘更新护甲开关配置，避免阻塞客户端渲染线程
-    public CompletableFuture<Boolean> saveArmorCheckAsync(Path configDir, boolean enabled, BiConsumer<String, Throwable> warning) {
-        JsonObject defaults;
+    // 捕获受控的编辑基线，修订号与快照始终来自同一时刻
+    synchronized long revision() {
+        return reloadRevision;
+    }
+
+    // 将对象差异拆分到稳定路径，动态键不会与根字段混淆
+    private static List<Change> changes(JsonObject baseline, JsonObject target, List<String> parent) {
+        Set<String> keys = new LinkedHashSet<>(baseline.keySet());
+        Set<String> previous;
+        Set<String> desired;
+        List<Change> result = new ArrayList<>();
+        List<String> path;
+        JsonElement before;
+        JsonElement after;
+
+        keys.addAll(target.keySet());
+        for (String key : keys) {
+            before = baseline.get(key);
+            after = target.get(key);
+            if (Objects.equals(before, after)) continue;
+            path = new ArrayList<>(parent);
+            path.add(key);
+            if (parent.isEmpty() && key.equals("dirtyWaterBiomes") && before instanceof JsonArray && after instanceof JsonArray) {
+                previous = strings(before);
+                desired = strings(after);
+                for (String id : previous) if (!desired.contains(id)) {
+                    result.add(new Change(List.of(key, id), new JsonPrimitive(id), null));
+                }
+                for (String id : desired) if (!previous.contains(id)) {
+                    result.add(new Change(List.of(key, id), null, new JsonPrimitive(id)));
+                }
+            } else if (before != null && before.isJsonObject() && after != null && after.isJsonObject()) {
+                result.addAll(changes(before.getAsJsonObject(), after.getAsJsonObject(), path));
+            } else result.add(new Change(List.copyOf(path), before, after));
+        }
+        return result;
+    }
+
+    // 群系成员统一通过有序集合合并，缺项只补内置默认群系
+    private static void applyChanges(JsonObject target, Collection<Change> changes) {
+        JsonArray biomes;
+        Set<String> members = null;
+
+        for (Change change : changes) {
+            if (change.path.size() != 2 || !"dirtyWaterBiomes".equals(change.path.get(0))) {
+                setValue(target, change);
+                continue;
+            }
+            if (members == null) {
+                members = target.has("dirtyWaterBiomes") ? strings(target.get("dirtyWaterBiomes"))
+                    : new LinkedHashSet<>(Const.DEFAULT_DIRTY_BIOMES);
+            }
+            if (change.after == null) members.remove(change.path.get(1));
+            else members.add(change.path.get(1));
+        }
+        if (members != null) {
+            biomes = new JsonArray();
+            for (String member : members) biomes.add(member);
+            target.add("dirtyWaterBiomes", biomes);
+        }
+    }
+
+    // 设置单个对象路径，缺失父对象只在确有写入时创建
+    private static void setValue(JsonObject target, Change change) {
+        JsonObject object = target;
+        String key;
+
+        for (int index = 0; index < change.path.size() - 1; index++) {
+            key = change.path.get(index);
+            if (!object.has(key) || !object.get(key).isJsonObject()) {
+                if (change.after == null) return;
+                object.add(key, new JsonObject());
+            }
+            object = object.getAsJsonObject(key);
+        }
+        key = change.path.get(change.path.size() - 1);
+        if (change.after == null) object.remove(key);
+        else object.add(key, change.after.deepCopy());
+    }
+
+    // 提取对象叶子或群系成员，缺失路径表示删除
+    private static JsonElement valueAt(JsonObject target, List<String> path, Set<String> biomes) {
+        JsonElement value = target;
+
+        if (path.size() == 2 && "dirtyWaterBiomes".equals(path.get(0))) {
+            return biomes.contains(path.get(1)) ? new JsonPrimitive(path.get(1)) : null;
+        }
+        for (String key : path) {
+            if (!(value instanceof JsonObject object)) return null;
+            value = object.get(key);
+        }
+        return value;
+    }
+
+    // 入队时记录调用方真正改变的内存域，旧快照不再回写内存
+    private void observe(JsonObject target, long seq) {
+        if (observedValues == null) observedValues = committedValues == null ? new DirtyShoeConfig().values() : committedValues.deepCopy();
+        for (Change change : changes(observedValues, target, List.of())) latestEdits.record(change.path, seq);
+        observedValues = target.deepCopy();
+    }
+
+    // 仅串行磁盘任务，主线程回调不参与队列完成条件
+    private CompletableFuture<Boolean> submit(Path directory, JsonObject target, JsonObject explicitBaseline,
+            Map<List<String>, Versioned> mirror, long expectedRevision, long seq, boolean complete,
+            boolean editor, Executor mainThread, BiConsumer<String, Throwable> warning,
+            PathVersions fieldEditSeqs, boolean inline) {
+        CompletableFuture<Boolean> io;
+        Supplier<Boolean> write;
+
+        write = () -> {
+            JsonObject baseline;
+            JsonObject effective;
+            List<Change> delta;
+            List<Versioned> fields;
+            Set<String> baselineBiomes;
+            Set<String> targetBiomes;
+            Set<List<String>> included = new LinkedHashSet<>();
+
+            synchronized (ioLock) {
+                synchronized (this) {
+                    if (reloadRevision != expectedRevision) return false;
+                    baseline = explicitBaseline == null
+                        ? committedValues == null ? new DirtyShoeConfig().values() : committedValues.deepCopy()
+                        : explicitBaseline.deepCopy();
+                    if (explicitBaseline == null) {
+                        fields = new ArrayList<>(committedByField.values());
+                        fields.addAll(mirror.values());
+                        fields.sort(Comparator.comparingLong(Versioned::seq));
+                        applyChanges(baseline, fields.stream().map(Versioned::change).toList());
+                    }
+                    delta = changes(baseline, target, List.of());
+                    if (explicitBaseline == null) {
+                        baselineBiomes = Set.of();
+                        targetBiomes = Set.of();
+                        if (fieldEditSeqs.exact.keySet().stream().anyMatch(path ->
+                                path.size() == 2 && "dirtyWaterBiomes".equals(path.get(0)))) {
+                            baselineBiomes = new HashSet<>();
+                            targetBiomes = new HashSet<>();
+                            for (JsonElement biome : baseline.getAsJsonArray("dirtyWaterBiomes")) baselineBiomes.add(biome.getAsString());
+                            for (JsonElement biome : target.getAsJsonArray("dirtyWaterBiomes")) targetBiomes.add(biome.getAsString());
+                        }
+                        for (Change change : delta) included.add(change.path);
+                        for (var entry : fieldEditSeqs.exact.entrySet()) {
+                            if (entry.getValue() > diskAppliedSeq.newest(entry.getKey()) && included.add(entry.getKey())) {
+                                delta.add(new Change(entry.getKey(), valueAt(baseline, entry.getKey(), baselineBiomes),
+                                    valueAt(target, entry.getKey(), targetBiomes)));
+                            }
+                        }
+                    }
+                    delta.removeIf(change -> {
+                        long edited = explicitBaseline == null ? fieldEditSeqs.exact.getOrDefault(change.path, seq) : seq;
+
+                        return edited < diskAppliedSeq.newest(change.path);
+                    });
+                    effective = baseline.deepCopy();
+                    applyChanges(effective, delta);
+                }
+                try {
+                    writeConfig(directory, effective, delta, complete);
+                    synchronized (this) {
+                        for (Change change : delta) diskAppliedSeq.record(change.path, seq);
+                        if (!editor) {
+                            if (committedValues == null) committedValues = new DirtyShoeConfig().values();
+                            applyChanges(committedValues, delta);
+                            for (Change change : delta) committedByField.put(change.path, new Versioned(change, seq));
+                        }
+                    }
+                    return true;
+                } catch (IOException | RuntimeException ex) {
+                    warning.accept("Cannot save " + Const.FILE_NAME, ex);
+                    return false;
+                }
+            }
+        };
+        io = inline ? CompletableFuture.completedFuture(write.get())
+            : saveQueue.handle((saved, failure) -> true).thenCompose(ignored -> AtomicFiles.runIoAsync(write));
+        saveQueue = io;
+        if (!editor) return io;
+        return io.thenApplyAsync(saved -> {
+            JsonObject current;
+            List<Change> applied = new ArrayList<>();
+
+            synchronized (this) {
+                if (!saved || reloadRevision != expectedRevision) return false;
+                current = values();
+                if (observedValues == null) observedValues = current.deepCopy();
+                for (Change change : changes(explicitBaseline, target, List.of())) {
+                    if (latestEdits.newest(change.path) > seq || editorAppliedOnMain.newest(change.path) > seq) continue;
+                    applied.add(change);
+                }
+                applyChanges(current, applied);
+                try {
+                    apply(fromValues(current));
+                    for (Change change : applied) {
+                        editorMirrors.put(change.path, new Versioned(change, seq));
+                        editorAppliedOnMain.record(change.path, seq);
+                    }
+                    applyChanges(observedValues, applied);
+                    return true;
+                } catch (IOException | RuntimeException ex) {
+                    warning.accept("Cannot apply " + Const.FILE_NAME, ex);
+                    return false;
+                }
+            }
+        }, mainThread);
+    }
+
+    // 冻结目标和已应用编辑器镜像，基线在轮到本次写盘时确定
+    public synchronized CompletableFuture<Boolean> saveAsync(Path configDir, BiConsumer<String, Throwable> warning) {
+        return prepareSave(configDir, warning, false);
+    }
+
+    // 同步重入与异步保存共用快照及提交逻辑
+    private synchronized CompletableFuture<Boolean> prepareSave(Path configDir, BiConsumer<String, Throwable> warning, boolean inline) {
+        long seq = ++nextEditSeq;
+        JsonObject target;
+
+        updateDimensions();
+        sanitize();
+        target = values();
+        observe(target, seq);
+        return submit(configDir, target, null, new LinkedHashMap<>(editorMirrors), reloadRevision, seq,
+            true, false, Runnable::run, warning, latestEdits.copy(), inline);
+    }
+
+    // 同步保存只等待磁盘队列，调用线程无需处理编辑器回调
+    public void save(Path configDir) throws IOException {
+        CompletableFuture<Boolean> saved;
+
+        if (AtomicFiles.isIoThread()) {
+            // 重入时沿用重载的锁顺序，避免持有内存锁再等待文件锁
+            synchronized (ioLock) {
+                saved = prepareSave(configDir, (message, failure) -> {}, true);
+            }
+        } else saved = saveAsync(configDir, (message, failure) -> {});
+        if (!saved.join()) throw new IOException("Cannot save " + Const.FILE_NAME);
+    }
+
+    // 编辑器差异独立落盘，成功后由主线程按序应用内存
+    synchronized CompletableFuture<Boolean> saveDraft(Path directory, DirtyShoeConfig draft, DirtyShoeConfig baseline,
+            long expectedRevision, Executor mainThread) {
+        long seq = ++nextEditSeq;
+
+        draft.updateDimensions();
+        draft.sanitize();
+        return submit(directory, draft.values(), baseline.values(), Map.of(), expectedRevision, seq,
+            true, true, mainThread, (message, failure) -> {}, latestEdits.copy(), false);
+    }
+
+    // 局部保存只推进护甲域，磁盘上的外部字段不会进入基线
+    public synchronized CompletableFuture<Boolean> saveArmorCheckAsync(Path configDir, boolean enabled, BiConsumer<String, Throwable> warning) {
+        return prepareArmorSave(configDir, enabled, warning, false);
+    }
+
+    // 显式护甲保存即使与内存相同也推进版本
+    private synchronized CompletableFuture<Boolean> prepareArmorSave(Path configDir, boolean enabled,
+            BiConsumer<String, Throwable> warning, boolean inline) {
+        long seq = ++nextEditSeq;
+        JsonObject baseline = new JsonObject();
+        JsonObject target = new JsonObject();
 
         armorCheck = enabled;
-        // 在调用线程捕获配置副本，后台仅操作独立数据
-        defaults = GSON.toJsonTree(this).getAsJsonObject();
-        return AtomicFiles.runIoAsync(() -> {
-            try {
-                writeArmorCheck(configDir, enabled, defaults);
-                return true;
-            } catch (IOException | RuntimeException ex) {
-                warning.accept("Cannot save armorCheck to " + configDir.resolve(Const.FILE_NAME), ex);
-                return false;
+        observe(values(), seq);
+        latestEdits.record(List.of("armorCheck"), seq);
+        observedValues.addProperty("armorCheck", enabled);
+        target.addProperty("armorCheck", enabled);
+        baseline.addProperty("armorCheck", !enabled);
+        return submit(configDir, target, baseline, Map.of(), reloadRevision, seq, false, false, Runnable::run, warning,
+            latestEdits.copy(), inline);
+    }
+
+    // 局部同步保存保留原文件中所有无关配置和注释
+    public void saveArmorCheck(Path configDir, boolean enabled) throws IOException {
+        CompletableFuture<Boolean> saved;
+
+        if (AtomicFiles.isIoThread()) {
+            // 局部重入同样先取得文件锁，再冻结内存快照
+            synchronized (ioLock) {
+                saved = prepareArmorSave(configDir, enabled, (message, failure) -> {}, true);
             }
-        });
+        } else saved = saveArmorCheckAsync(configDir, enabled, (message, failure) -> {});
+        if (!saved.join()) throw new IOException("Cannot save armorCheck");
     }
 }

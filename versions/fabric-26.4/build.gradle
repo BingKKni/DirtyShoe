@@ -56,3 +56,39 @@ processResources {
     inputs.properties props
     filesMatching('fabric.mod.json') { expand props }
 }
+
+// 将低权限选择器夹具独立打包，不进入正式模组
+def selectorSmokeJar = tasks.register('selectorSmokeJar', Jar) {
+    dependsOn testClasses
+    archiveFileName = 'selector-smoke.jar'
+    destinationDirectory = layout.buildDirectory.dir('test-fixtures')
+    from(sourceSets.test.output.classesDirs) { include '**/SelectorSmoke*.class' }
+    from('src/test/resources/selector-smoke.fabric.mod.json') { rename { 'fabric.mod.json' } }
+}
+
+// 在隔离目录启动真实专用服并导出已应用的混入字节码
+loom.runs {
+    selectorSmoke {
+        server()
+        runDir 'build/selector-smoke'
+        vmArg '-Dmixin.debug.export=true'
+        vmArg "-Dfabric.addMods=${layout.buildDirectory.file('test-fixtures/selector-smoke.jar').get().asFile.absolutePath}"
+        programArg 'nogui'
+    }
+}
+
+tasks.named('runSelectorSmoke') {
+    dependsOn selectorSmokeJar
+    doFirst {
+        def directory = layout.buildDirectory.dir('selector-smoke').get().asFile
+        directory.mkdirs()
+        new File(directory, 'eula.txt').text = 'eula=true\n'
+        new File(directory, 'server.properties').text = 'server-ip=127.0.0.1\nserver-port=0\nonline-mode=false\nview-distance=2\nsimulation-distance=2\n'
+    }
+    doLast {
+        def log = layout.buildDirectory.file('selector-smoke/logs/latest.log').get().asFile
+        if (!log.exists() || !log.getText('UTF-8').contains('DIRTYSHOE_SELECTOR_SMOKE_PASS')) {
+            throw new GradleException('Low permission selector smoke did not pass')
+        }
+    }
+}

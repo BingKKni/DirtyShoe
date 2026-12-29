@@ -114,7 +114,7 @@ record Settings(DirtyShoeConfig physics, ServerI18n messages, Database database,
     private static Database database(JsonObject root) {
         int maximum = number(root, "maximumPoolSize", Const.POOL, 1, Const.MAX_POOL);
         String type = flag(root, "sync-enabled", true) ? text(root, "type", "file") : "file";
-        String owner = text(root, "server-id", "");
+        String owner = text(root, "server-id", "").strip();
         String url = text(root, "url", "");
 
         if (!Const.TYPES.contains(type) || !owner.matches(Const.OWNER)) throw new IllegalArgumentException("storage");

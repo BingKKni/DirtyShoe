@@ -58,7 +58,8 @@ public final class DirtyShoeProtocol {
         Climate.Snapshot climate,
         double ground,
         double currentMultiplier,
-        double dirtRateMultiplier
+        double dirtRateMultiplier,
+        boolean showHudEffects
     ) implements Message {}
 
     // 服务端向已认证客户端下发自身或视野内玩家（含纯净客户端）的可视脏污层
@@ -158,10 +159,11 @@ public final class DirtyShoeProtocol {
         if (message instanceof ServerHello m) {
             opcode = Opcode.SERVER_HELLO;
             writeVersion(out, m.protocolVersion());
+            out.writeBoolean(false);
+            out.writeBoolean(false);
         } else if (message instanceof ClientHello m) {
             opcode = Opcode.CLIENT_HELLO;
             writeVersion(out, m.protocolVersion());
-            out.writeBoolean(m.skinMask() != null);
             if (m.skinMask() != null) out.write(m.skinMask().encode());
         } else if (message instanceof SkinUpdate m) {
             if (m.skinMask() == null) throw new IOException("Null skin mask");
@@ -173,6 +175,7 @@ public final class DirtyShoeProtocol {
             writeMetric(out, m.ground());
             writeMetric(out, m.currentMultiplier());
             writeMetric(out, m.dirtRateMultiplier());
+            out.writeBoolean(m.showHudEffects());
         } else if (message instanceof RemoteVisual m) {
             opcode = Opcode.REMOTE_VISUAL;
             writeUuid(out, m.playerUuid());
@@ -262,14 +265,19 @@ public final class DirtyShoeProtocol {
             }
         }
         result = switch (opcode) {
-            case Opcode.SERVER_HELLO -> new ServerHello(Const.PROTOCOL_VERSION);
-            case Opcode.CLIENT_HELLO -> new ClientHello(Const.PROTOCOL_VERSION, DirtyShoeCodec.readFlag(in) ? readSkinMask(in) : null);
+            case Opcode.SERVER_HELLO -> {
+                DirtyShoeCodec.readFlag(in);
+                DirtyShoeCodec.readFlag(in);
+                yield new ServerHello(Const.PROTOCOL_VERSION);
+            }
+            case Opcode.CLIENT_HELLO -> new ClientHello(Const.PROTOCOL_VERSION, in.available() > 0 ? readSkinMask(in) : null);
             case Opcode.SKIN_UPDATE -> new SkinUpdate(readSkinMask(in));
             case Opcode.SELF_STATE -> new SelfState(
                 DirtyShoeCodec.readClimate(in),
                 readMetric(in),
                 readMetric(in),
-                readMetric(in)
+                readMetric(in),
+                DirtyShoeCodec.readFlag(in)
             );
             case Opcode.REMOTE_VISUAL -> readRemoteVisual(in);
             case Opcode.REMOTE_CLEAR -> new RemoteClear(readUuid(in));

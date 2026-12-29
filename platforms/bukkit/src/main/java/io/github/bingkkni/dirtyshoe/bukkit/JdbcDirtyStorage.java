@@ -7,8 +7,9 @@ import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSetMetaData;
 import java.sql.SQLException;
-import java.util.HashMap;
+import java.sql.Statement;
 import java.util.Map;
+import java.util.LinkedHashMap;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.HashSet;
@@ -21,11 +22,11 @@ import java.util.function.BiConsumer;
 final class JdbcDirtyStorage extends LeaseStorage {
     // 固定表名和占位语句
     static final class Const {
-        static final String CLAIM = "UPDATE dirtyshoe_players SET lock_owner=?,lock_until=? WHERE uuid=? AND (lock_owner IS NULL OR lock_owner=? OR lock_until<=?)"; // 抢占可用租约
-        static final String INSERT = "INSERT INTO dirtyshoe_players (uuid,lock_owner,lock_until,updated_at,version) VALUES (?,?,?,?,0)"; // 首次加入
+        static final String CLAIM = "UPDATE dirtyshoe_players SET lock_owner=?,lock_token=?,lock_until=? WHERE uuid=? AND (lock_owner IS NULL OR (lock_owner=? AND lock_token=?) OR lock_until<=?)"; // 抢占可用租约
+        static final String INSERT = "INSERT INTO dirtyshoe_players (uuid,lock_owner,lock_token,lock_until,updated_at,version) VALUES (?,?,?,?,?,0)"; // 首次加入
         static final String READ = "SELECT version,data FROM dirtyshoe_players WHERE uuid=?"; // 主键读取
-        static final String GUARD = " WHERE uuid=? AND lock_owner=? AND version=? AND lock_until>?"; // 代际检查
-        static final String RELEASE = "lock_owner=NULL,lock_until=0"; // 原子解锁
+        static final String GUARD = " WHERE uuid=? AND lock_owner=? AND lock_token=? AND version=? AND lock_until>?"; // 代际检查
+        static final String RELEASE = "lock_owner=NULL,lock_token=NULL,lock_until=0"; // 原子解锁
         static final String SAVE = "data=?,updated_at=?,version=version+1"; // 持久化快照
 
         static final int TIMEOUT = 5; // 查询与网络超时秒数
@@ -136,7 +137,12 @@ final class JdbcDirtyStorage extends LeaseStorage {
         try (var connection = pool.getConnection(); var statement = connection.createStatement()) {
             statement.setQueryTimeout(Const.TIMEOUT);
             statement.execute("CREATE TABLE IF NOT EXISTS dirtyshoe_players (uuid VARCHAR(36) PRIMARY KEY,data " + binary
-                + ",version BIGINT NOT NULL,lock_owner VARCHAR(64),lock_until BIGINT NOT NULL,updated_at BIGINT NOT NULL)");
+                + ",version BIGINT NOT NULL,lock_owner VARCHAR(64),lock_token VARCHAR(36),lock_until BIGINT NOT NULL,updated_at BIGINT NOT NULL)");
+            try (var columns = statement.executeQuery("SELECT * FROM dirtyshoe_players WHERE 1=0")) {
+                columns.findColumn("lock_token");
+            } catch (SQLException missing) {
+                statement.execute("ALTER TABLE dirtyshoe_players ADD COLUMN lock_token VARCHAR(36)");
+            }
             statement.execute(armorDdl(db.type()));
             // 老表缺少版本列时原地补齐，兼容不支持条件加列的方言
             try (var columns = statement.executeQuery("SELECT * FROM dirtyshoe_armor WHERE 1=0")) {
@@ -254,17 +260,18 @@ final class JdbcDirtyStorage extends LeaseStorage {
     }
 
     // 连接等待和事务重试共享最初的租期预算
-    Row acquire(UUID id, long now, long until) throws SQLException {
-        return retry(() -> claim(id, until));
+    Row acquire(UUID id, long now, long until, Lease lease) throws SQLException {
+        return retry(() -> claim(id, until, lease));
     }
 
     // 竞争已有记录时先判定是否存在，避免对活跃玩家反复插入
-    private Row claim(UUID id, long until) throws SQLException {
+    private Row claim(UUID id, long until, Lease lease) throws SQLException {
         long now;
         boolean claimed;
         String key = id.toString();
         String seed = seedSql(db.type());
         Row row;
+        Lease previous = (Lease) lockGeneration(id);
 
         try (var connection = pool.getConnection()) {
             now = System.currentTimeMillis();
@@ -276,13 +283,14 @@ final class JdbcDirtyStorage extends LeaseStorage {
                 }
                 now = System.currentTimeMillis();
             }
-            try (var claim = prepare(connection, Const.CLAIM, owner, until, key, owner, now)) {
+            try (var claim = prepare(connection, Const.CLAIM, owner, lease.token, until, key,
+                    valid(previous) ? owner : null, valid(previous) ? previous.token : null, now)) {
                 claimed = claim.executeUpdate() == 1;
                 try (var read = prepare(connection, Const.READ, key); var result = read.executeQuery()) {
                     row = result.next() ? new Row(result.getLong(1), result.getBytes(2)) : null;
                 }
                 if (row == null) {
-                    try (var insert = prepare(connection, Const.INSERT, key, owner, until, now)) {
+                    try (var insert = prepare(connection, Const.INSERT, key, owner, lease.token, until, now)) {
                         insert.executeUpdate();
                         row = new Row(0, null);
                         claimed = true;
@@ -302,11 +310,14 @@ final class JdbcDirtyStorage extends LeaseStorage {
 
     // 在事务内重读截止时间，等待行锁过久时回滚
     boolean write(UUID id, long version, byte[] data, boolean release, long now) throws SQLException {
-        return retry(() -> save(id, version, data, release));
+        Lease lease = (Lease) lockGeneration(id);
+
+        if (!valid(lease)) return false;
+        return retry(() -> save(id, version, data, release, lease));
     }
 
     // 同一连接上执行租约检查和版本更新
-    private boolean save(UUID id, long version, byte[] data, boolean release) throws SQLException {
+    private boolean save(UUID id, long version, byte[] data, boolean release, Lease lease) throws SQLException {
         long now;
         long until;
         String prefix = "UPDATE dirtyshoe_players SET ";
@@ -315,13 +326,14 @@ final class JdbcDirtyStorage extends LeaseStorage {
         try (var connection = pool.getConnection()) {
             connection.setAutoCommit(false);
             try {
-                until = deadline(connection, id);
+                if (!valid(lease)) return false;
+                until = lease.until;
                 if (!safe(until)) return false;
                 now = System.currentTimeMillis();
-                try (var query = data == null ? prepare(connection, prefix + Const.RELEASE + Const.GUARD, key, owner, version, now)
+                try (var query = data == null ? prepare(connection, prefix + Const.RELEASE + Const.GUARD, key, owner, lease.token, version, now)
                         : prepare(connection, prefix + Const.SAVE + (release ? "," + Const.RELEASE : "") + Const.GUARD,
-                            data, now, key, owner, version, now)) {
-                    if (query.executeUpdate() != 1 || !safe(until)) return false;
+                            data, now, key, owner, lease.token, version, now)) {
+                    if (query.executeUpdate() != 1 || !valid(lease) || !safe(until)) return false;
                     connection.commit();
                     return true;
                 }
@@ -332,99 +344,82 @@ final class JdbcDirtyStorage extends LeaseStorage {
         }
     }
 
-    // 查询当前实例的有效截止时间
-    private long deadline(Connection connection, UUID player) throws SQLException {
-        try (var query = prepare(connection, "SELECT lock_until FROM dirtyshoe_players WHERE uuid=? AND lock_owner=?", player.toString(), owner);
-             var result = query.executeQuery()) {
-            return result.next() ? result.getLong(1) : 0;
-        }
-    }
-
     // 按主键数量构建占位符
     private static String slots(Collection<?> ids) {
         return String.join(",", Collections.nCopies(ids.size(), "?"));
     }
 
-    // 锁定原租约后再复核当前时间和登录代际
-    int renew(Collection<UUID> ids, long now, long until) throws SQLException {
-        int count;
-        int index = 1;
-        long deadline = until;
-        Map<UUID, Object> generations = new HashMap<>();
-        Set<UUID> locked = new HashSet<>();
-        UUID id;
-        String sql = "SELECT uuid,lock_until FROM dirtyshoe_players WHERE lock_owner=? AND uuid IN (" + slots(ids) + ")"
-                + (db.type().equals("sqlite") ? "" : " FOR UPDATE");
-        // 在玩家列表前预留持有者参数
-        Object[] keys = new Object[ids.size() + 1];
+    // 连接取得后逐条过滤过期代际，批量提交健康租约并核实结果
+    Set<UUID> renew(Map<UUID, Lease> batch, long now, long until) throws SQLException {
+        int index = 0;
+        int compensationCount;
+        int[] counts;
+        Set<UUID> result = new HashSet<>();
+        Set<UUID> confirmed = new HashSet<>();
+        Map<UUID, Lease> active = new LinkedHashMap<>();
+        Map<UUID, Lease> compensation = new LinkedHashMap<>();
+        Lease lease;
 
-        keys[0] = owner;
-        for (UUID player : ids) {
-            generations.put(player, lockGeneration(player));
-            keys[index++] = player.toString();
-        }
         try (var connection = pool.getConnection()) {
             connection.setAutoCommit(false);
             try {
-                try (var query = prepare(connection, sql, keys); var rows = query.executeQuery()) {
-                    while (rows.next()) {
-                        id = UUID.fromString(rows.getString(1));
-                        if (generations.get(id) == null || generations.get(id) != lockGeneration(id)
-                                || rows.getLong(2) != localDeadline(id) || !ownsPlayerLock(id)) continue;
-                        // 以最早到期的原租约限制整批提交时间
-                        deadline = Math.min(deadline, rows.getLong(2));
-                        locked.add(id);
+                try (var query = prepare(connection, "UPDATE dirtyshoe_players SET lock_until=? WHERE uuid=? AND lock_owner=? AND lock_token=? AND lock_until>?")) {
+                    for (var entry : batch.entrySet()) {
+                        lease = entry.getValue();
+                        if (!valid(lease)) continue;
+                        active.put(entry.getKey(), lease);
+                        query.setLong(1, until);
+                        query.setString(2, entry.getKey().toString());
+                        query.setString(3, owner);
+                        query.setString(4, lease.token);
+                        query.setLong(5, System.currentTimeMillis());
+                        query.addBatch();
+                    }
+                    if (active.isEmpty()) {
+                        connection.commit();
+                        return result;
+                    }
+                    counts = query.executeBatch();
+                }
+                // 行锁等待中到期的成员只撤销自己的续期，不影响同批健康成员
+                for (var entry : active.entrySet()) {
+                    if (!valid(entry.getValue())) compensation.put(entry.getKey(), entry.getValue());
+                }
+                compensationCount = compensation.size();
+                if (compensationCount > 0) {
+                    try (var query = prepare(connection, "UPDATE dirtyshoe_players SET lock_until=? WHERE uuid=? AND lock_owner=? AND lock_token=? AND lock_until=?")) {
+                        for (var entry : compensation.entrySet()) {
+                            lease = entry.getValue();
+                            query.setLong(1, lease.until);
+                            query.setString(2, entry.getKey().toString());
+                            query.setString(3, owner);
+                            query.setString(4, lease.token);
+                            query.setLong(5, until);
+                            query.addBatch();
+                        }
+                        query.executeBatch();
                     }
                 }
-                if (locked.isEmpty() || !safe(deadline)) {
-                    connection.rollback();
-                    return 0;
-                }
-                try (var query = renewal(connection, locked, owner, System.currentTimeMillis(), until)) {
-                    count = query.executeUpdate();
-                }
-                if (!safe(deadline) || locked.stream().anyMatch(key -> generations.get(key) != lockGeneration(key))) {
-                    connection.rollback();
-                    return 0;
-                }
                 connection.commit();
-                return count;
+                for (UUID id : active.keySet()) {
+                    if (counts[index] == 1 || counts[index] == Statement.SUCCESS_NO_INFO) confirmed.add(id);
+                    index++;
+                }
+                if (confirmed.isEmpty()) return result;
+                try (var query = prepare(connection, "SELECT uuid,lock_owner,lock_token,lock_until FROM dirtyshoe_players WHERE uuid IN (" + slots(confirmed) + ")",
+                        confirmed.stream().map(UUID::toString).toArray()); var rows = query.executeQuery()) {
+                    while (rows.next()) {
+                        lease = active.get(UUID.fromString(rows.getString(1)));
+                        if (valid(lease) && owner.equals(rows.getString(2)) && lease.token.equals(rows.getString(3))
+                                && rows.getLong(4) == until) result.add(lease.player);
+                    }
+                }
+                return result;
             } catch (SQLException ex) {
                 connection.rollback();
                 throw ex;
             }
         }
-    }
-
-    // 绑定锁定后的当前时间和本批玩家主键
-    static PreparedStatement renewal(Connection connection, Collection<UUID> ids, String owner, long now, long until) throws SQLException {
-        int index = 3;
-        // 为固定参数和每个玩家主键预留绑定位置
-        Object[] values = new Object[ids.size() + index];
-
-        values[0] = until;
-        values[1] = owner;
-        values[2] = now;
-        for (UUID id : ids) values[index++] = id.toString();
-        return prepare(connection, "UPDATE dirtyshoe_players SET lock_until=? WHERE lock_owner=? AND lock_until>? AND uuid IN (" + slots(ids) + ")", values);
-    }
-
-    // 一次查询找出确实续期的记录
-    Set<UUID> confirmed(Collection<UUID> ids, long until) throws SQLException {
-        int index = 2;
-        // 主键之外绑定实例和本批目标截止时间
-        Object[] values = new Object[ids.size() + 2];
-        Set<UUID> result = new HashSet<>();
-
-        values[0] = owner;
-        values[1] = until;
-        for (UUID id : ids) values[index++] = id.toString();
-        try (var connection = pool.getConnection();
-             var query = prepare(connection, "SELECT uuid FROM dirtyshoe_players WHERE lock_owner=? AND lock_until=? AND uuid IN (" + slots(ids) + ")", values);
-             var rows = query.executeQuery()) {
-            while (rows.next()) result.add(UUID.fromString(rows.getString(1)));
-        }
-        return result;
     }
 
     // 开启保留期时先刷新临界记录，避免读出后被其他实例清理
@@ -459,11 +454,11 @@ final class JdbcDirtyStorage extends LeaseStorage {
             connection.setAutoCommit(false);
             try {
                 if (!valid(lease)) return false;
-                try (var guard = prepare(connection, "UPDATE dirtyshoe_players SET lock_until=lock_until WHERE uuid=? AND lock_owner=? AND lock_until>?",
-                        lease.player.toString(), owner, System.currentTimeMillis())) {
+                try (var guard = prepare(connection, "UPDATE dirtyshoe_players SET lock_until=lock_until WHERE uuid=? AND lock_owner=? AND lock_token=? AND lock_until>?",
+                        lease.player.toString(), owner, lease.token, System.currentTimeMillis())) {
                     if (guard.executeUpdate() != 1) return lost(lease);
                 }
-                until = deadline(connection, lease.player);
+                until = lease.until;
                 if (!safe(until)) return lost(lease);
                 try (var query = armorStatement(connection, id, version, data, now)) {
                     if (query.executeUpdate() != 1 || !valid(lease) || !safe(until)) return false;

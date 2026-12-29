@@ -14,6 +14,11 @@ import io.github.bingkkni.dirtyshoe.core.protocol.DirtyShoeCodec;
 import io.github.bingkkni.dirtyshoe.core.protocol.DirtyShoeProtocol;
 import io.github.bingkkni.dirtyshoe.core.session.CommandInput;
 import java.io.IOException;
+import java.io.ByteArrayInputStream;
+import java.io.ByteArrayOutputStream;
+import java.io.DataInputStream;
+import java.io.DataOutputStream;
+import java.nio.ByteBuffer;
 import java.util.Arrays;
 import java.util.List;
 import org.junit.jupiter.api.Test;
@@ -26,6 +31,79 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 // 验证沾染、清洗、气候与地表规则
 class PhysicsTest {
+    // 常驻强度在网络和扩展存档中无损往返，反序列化拒绝越界及非有限值
+    @Test
+    void dimensionStrengthRoundTripAndBounds() throws IOException {
+        byte[] encoded;
+        Climate climate = new Climate();
+        Climate.Snapshot snapshot;
+        DirtyShoeProtocol.SelfState state;
+        DirtyShoeCodec.PlayerPersistenceData saved;
+        ByteArrayOutputStream raw = new ByteArrayOutputStream();
+
+        climate.tick(0.1, false, false, false, 0, 0.1, 0.2, true, 0, new RainSettings());
+        snapshot = climate.snapshot();
+        assertEquals(0.1, snapshot.dimensionWetValue());
+        assertEquals(0.2, snapshot.dimensionDryValue());
+        state = (DirtyShoeProtocol.SelfState) DirtyShoeProtocol.decodeServer(DirtyShoeProtocol.encode(
+            new DirtyShoeProtocol.SelfState(snapshot, 1, 1, 1, true)));
+        assertEquals(snapshot, state.climate());
+        saved = DirtyShoeCodec.PlayerPersistenceData.capture(new SoilState(0), climate);
+        assertEquals(snapshot, DirtyShoeCodec.decodePlayerData(DirtyShoeCodec.encodePlayerData(saved)).climate());
+        try (var out = new DataOutputStream(raw)) {
+            DirtyShoeCodec.writeClimate(out, snapshot);
+        }
+        for (double invalid : List.of(-0.1, Climate.Const.MAX_WET + 1, Double.NaN, Double.POSITIVE_INFINITY)) {
+            encoded = raw.toByteArray();
+            // 从扩展气候尾部定位维度潮湿强度
+            ByteBuffer.wrap(encoded).putDouble(encoded.length - 2 * Double.BYTES - 2 - Double.BYTES, invalid);
+            try (var in = new DataInputStream(new ByteArrayInputStream(encoded))) {
+                assertThrows(IOException.class, () -> DirtyShoeCodec.readClimate(in));
+            }
+        }
+        for (double invalid : List.of(-0.1, 1.1, Double.NaN, Double.NEGATIVE_INFINITY)) {
+            encoded = raw.toByteArray();
+            // 从扩展气候尾部定位维度干燥强度
+            ByteBuffer.wrap(encoded).putDouble(encoded.length - Double.BYTES - 2 - Double.BYTES, invalid);
+            try (var in = new DataInputStream(new ByteArrayInputStream(encoded))) {
+                assertThrows(IOException.class, () -> DirtyShoeCodec.readClimate(in));
+            }
+        }
+    }
+    // 较弱维度潮湿不能把离水后的有限手动效果误显示为永久
+    @Test
+    void weakDimensionWetRetainsManualCountdownAfterWater() {
+        Climate climate = new Climate();
+        RainSettings settings = new RainSettings();
+
+        climate.tick(0.25, true, false, false, 0, 0.1, 0, true, 0, settings);
+        climate.wetCommand.set(3, 30, false);
+        climate.tick(0.1, false, false, false, 0, 0.1, 0, true, 0, settings);
+        assertEquals(29.9, climate.remaining(true), 1e-8);
+        climate.tick(0.1, false, false, false, 0, 0.1, 0, true, 0, settings);
+        assertEquals(29.8, climate.remaining(true), 1e-8);
+    }
+
+    // 离浆残留与较弱维度干燥叠加时显示手动倒计时，常驻无手动仍为永久
+    @Test
+    void weakDimensionDryRetainsManualCountdownAfterLava() {
+        Climate climate = new Climate();
+        RainSettings settings = new RainSettings();
+
+        climate.tick(10, false, true, false, 0, 0, 0.1, true, 0, settings);
+        climate.dryCommand.set(4, 30, false);
+        for (int tick = 1; tick <= 5; tick++) {
+            climate.tick(0.1, false, false, false, 0, 0, 0.1, true, 0, settings);
+            // 手动效果按真实经过时间扣减
+            assertEquals(30 - tick * 0.1, climate.remaining(false), 1e-8);
+        }
+        for (double dimension : List.of(0.6, 0.8)) {
+            climate.clear();
+            climate.tick(10, false, true, false, 0, 0, dimension, true, 0, settings);
+            climate.tick(0.1, false, false, false, 0, 0, dimension, true, 0, settings);
+            assertEquals(Climate.Const.PERMANENT, climate.remaining(false));
+        }
+    }
     // 岩浆防护饱和时无法通过合成强度区分常驻干燥维度
     @Test
     void saturatedLavaPreservesDimensionDryAcrossSnapshots() throws IOException {
@@ -45,12 +123,26 @@ class PhysicsTest {
         restored.restore(snapshot);
         assertEquals(Climate.Const.PERMANENT, restored.remaining(false));
         state = (DirtyShoeProtocol.SelfState) DirtyShoeProtocol.decodeServer(DirtyShoeProtocol.encode(
-            new DirtyShoeProtocol.SelfState(snapshot, 1, 1, 1)));
+            new DirtyShoeProtocol.SelfState(snapshot, 1, 1, 1, true)));
         assertEquals(snapshot, state.climate());
         restored.restore(state.climate());
         assertEquals(Climate.Const.PERMANENT, restored.remaining(false));
         data = DirtyShoeCodec.PlayerPersistenceData.capture(new SoilState(1), restored);
         assertEquals(snapshot, DirtyShoeCodec.decodePlayerData(DirtyShoeCodec.encodePlayerData(data)).climate());
+    }
+
+    // 入水后的永久环境优先于同等级手动效果，仅更强效果展示倒计时
+    @Test
+    void permanentWaterBeatsEqualManualWet() {
+        Climate climate = new Climate();
+        RainSettings settings = new RainSettings();
+
+        climate.wetCommand.set(3, 30, false);
+        climate.tick(0.01, true, false, false, 0, 0, 0, false, 0, settings);
+        assertEquals(Climate.Const.PERMANENT, climate.remaining(true));
+        climate.wetCommand.set(4, 30, false);
+        climate.refresh();
+        assertEquals(30, climate.remaining(true));
     }
 
     // 汇总图层浓度用于比较清洗效果
@@ -146,15 +238,15 @@ class PhysicsTest {
     void wetGroundFormulaMatchesExamplesAndAllSurfaceTypes() {
         Climate c = new Climate();
 
-        c.wetCommand.set(2, -1, false);
+        c.wetCommand.set(2, Climate.Const.PERMANENT, false);
         c.refresh();
         assertEquals(1.825, c.ordinaryMultiplier(1.1), 1e-8);
         assertEquals(1.75, c.ordinaryMultiplier(1.0), 1e-8);
         assertEquals(1.375, c.ordinaryMultiplier(0.5), 1e-8);
-        c.wetCommand.set(5, -1, false);
+        c.wetCommand.set(5, Climate.Const.PERMANENT, false);
         c.refresh();
         assertEquals(4.09375, c.ordinaryMultiplier(1.1), 1e-8);
-        c.dryCommand.set(2, -1, false);
+        c.dryCommand.set(2, Climate.Const.PERMANENT, false);
         c.refresh();
         assertEquals(4.09375 * 0.5, c.ordinaryMultiplier(1.1), 1e-8);
         c.wetCommand.set(0, 0, false);
@@ -295,14 +387,14 @@ class PhysicsTest {
         c.tick(0.05, false, false, false, 0.0, 0.0, 0.65, true, 0.0, new RainSettings());
         assertEquals(3, Climate.level(c.dry));
         assertEquals(0.35, c.ordinaryMultiplier(1.0), 1e-8);
-        c.dryCommand.set(3, -1, false);
+        c.dryCommand.set(3, Climate.Const.PERMANENT, false);
         c.refresh();
         assertEquals(0.25, c.ordinaryMultiplier(1.0), 1e-8);
-        c.wetCommand.set(5, -1, false);
-        c.dryCommand.set(2, -1, false);
+        c.wetCommand.set(5, Climate.Const.PERMANENT, false);
+        c.dryCommand.set(2, Climate.Const.PERMANENT, false);
         c.tick(0.05, false, false, false, 0.0, 0.0, 0.0, true, 0.0, new RainSettings());
         assertEquals(1.90625, c.ordinaryMultiplier(1.0), 1e-8);
-        c.dryCommand.set(255, -1, false);
+        c.dryCommand.set(255, Climate.Const.PERMANENT, false);
         c.refresh();
         assertEquals(0.0, c.ordinaryMultiplier(1.0));
     }
@@ -441,13 +533,13 @@ class PhysicsTest {
         c.tick(0.05, false, false, false, 0.0, 0.0, 0.0, true, 0.5, new RainSettings());
         assertEquals(0.5, c.wet, 1e-8);
         assertEquals(2, Climate.level(c.wet));
-        assertEquals(-1.0, c.remaining(true), 1e-8);
+        assertEquals(Climate.Const.PERMANENT, c.remaining(true), 1e-8);
         c.tick(0.20, false, false, false, 0.0, 0.0, 0.0, true, 0.3, new RainSettings());
         assertEquals(0.475, c.wet, 1e-8);
-        assertEquals(-1.0, c.remaining(true), 1e-8);
+        assertEquals(Climate.Const.PERMANENT, c.remaining(true), 1e-8);
         c.tick(2.0, false, false, false, 0.0, 0.0, 0.0, true, 0.3, new RainSettings());
         assertEquals(0.3, c.wet, 1e-8);
-        assertEquals(-1.0, c.remaining(true), 1e-8);
+        assertEquals(Climate.Const.PERMANENT, c.remaining(true), 1e-8);
         c.tick(1.0, false, false, false, 0.0, 0.0, 0.0, true, 0.0, new RainSettings());
         assertEquals(0.2, c.wet, 1e-8);
         assertEquals(2.0, c.remaining(true), 1e-8);
@@ -612,7 +704,7 @@ class PhysicsTest {
         assertTrue(CommandInput.parsePercent("-1%").isEmpty());
         assertTrue(CommandInput.parsePercent("101%").isEmpty());
         assertTrue(CommandInput.parsePercent("NaN").isEmpty());
-        assertEquals(-1.0, CommandInput.parseDuration("infinity").orElseThrow(), 1e-8);
+        assertEquals(Climate.Const.PERMANENT, CommandInput.parseDuration("infinity").orElseThrow(), 1e-8);
         assertEquals(60.0, CommandInput.parseDuration("60").orElseThrow(), 1e-8);
         assertEquals(0.0, CommandInput.parseDuration("0").orElseThrow());
         assertTrue(CommandInput.parseDuration("-5").isEmpty());
@@ -926,5 +1018,65 @@ class PhysicsTest {
         assertTrue(sim.inWater);
         sim.step(new PlayerSimulation.StepInput(16.0, 64.0, 0.0, true, false, false, false, false, true, true, true, 1.0, 0.0, 0.0, 0.0, null, 1.0, MediumContact.Const.EMPTY));
         assertTrue(climate.wet > 0.0);
+    }
+    // 清水与水下气泡柱保持潮湿，离水后沿原曲线衰减
+    @Test
+    void immersionKeepsWetUntilLeavingWater() {
+        Climate climate = new Climate();
+        RainSettings settings = new RainSettings();
+
+        assertEquals(0.0, climate.wet);
+        climate.tick(0.05, true, false, false, 0, 0, 0, false, 0, settings);
+        assertEquals(0.75, climate.wet);
+        assertEquals(3, Climate.level(climate.wet));
+        assertEquals(Climate.Const.PERMANENT, climate.remaining(true));
+        for (int i = 0; i < 2400; i++) {
+            climate.tick(0.05, true, false, false, 0, 0, 0, false, 0, settings);
+            assertEquals(0.75, climate.wet);
+            assertEquals(0.0, climate.snapshot().waterAge());
+            assertEquals(Climate.Const.PERMANENT, climate.remaining(true));
+        }
+        climate.tick(0.05, false, false, false, 0, 0, 0, true, 0, settings);
+        assertEquals(0.75, climate.wet);
+        assertEquals(60.0, climate.remaining(true));
+        climate.tick(3.0, false, false, false, 0, 0, 0, true, 0, settings);
+        assertEquals(0.5, climate.wet, 1e-9);
+        climate.tick(12.0, false, false, false, 0, 0, 0, true, 0, settings);
+        assertEquals(0.3, climate.wet, 1e-9);
+        climate.tick(45.0, false, false, false, 0, 0, 0, true, 0, settings);
+        assertEquals(0.0, climate.wet);
+        assertEquals(0.0, climate.remaining(true));
+    }
+
+
+    // 手动效果离开同强度永久环境后立即继续显示自己的倒计时
+    @Test
+    void manualTimersStaySmoothAcrossEnvironmentExit() {
+        Climate climate;
+        RainSettings settings = new RainSettings();
+
+        settings.rainWetGain = 0.0375;
+        for (int level : new int[]{3, 4}) {
+            climate = new Climate();
+            climate.wetCommand.set(level, 30, false);
+            climate.tick(0.05, true, false, false, 0, 0, 0, true, 0, settings);
+            assertEquals(level == 3 ? Climate.Const.PERMANENT : 29.95, climate.remaining(true), 1e-8);
+            climate.tick(0.05, false, false, false, 0, 0, 0, true, 0, settings);
+            assertEquals(29.9, climate.remaining(true), 1e-8);
+        }
+        for (boolean snow : new boolean[]{true, false}) {
+            climate = new Climate();
+            climate.tick(5, false, false, false, snow ? 0 : 0.75, 0, 0, true, snow ? 0.75 : 0, settings);
+            climate.wetCommand.set(Climate.level(climate.automaticWet), 30, false);
+            assertEquals(Climate.Const.PERMANENT, climate.remaining(true));
+            climate.tick(0.05, false, false, false, 0, 0, 0, true, 0, settings);
+            assertEquals(29.95, climate.remaining(true), 1e-8);
+        }
+        climate = new Climate();
+        climate.tick(5, false, true, false, 0, 0, 0, true, 0, settings);
+        climate.dryCommand.set(Climate.level(climate.automaticDry), 30, false);
+        assertEquals(Climate.Const.PERMANENT, climate.remaining(false));
+        climate.tick(0.05, false, false, false, 0, 0, 0, true, 0, settings);
+        assertEquals(29.95, climate.remaining(false), 1e-8);
     }
 }

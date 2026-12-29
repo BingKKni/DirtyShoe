@@ -100,6 +100,12 @@ public final class PlayerSimulation {
         resetWashSessions();
     }
 
+    // 本地配置接管护甲开关时清除旧存档的覆盖状态
+    public void applyLocalArmorCheck(boolean enabled) {
+        soil.armorOverride = SoilState.ArmorOverride.FOLLOW;
+        setArmorCheck(enabled);
+    }
+
     // 发生传送、重生或切维度时清除位移参考点、跳跃状态与全部清洗会话
     public void teleport() {
         hasPrevious = false;

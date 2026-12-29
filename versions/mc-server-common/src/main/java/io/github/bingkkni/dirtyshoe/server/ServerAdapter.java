@@ -14,6 +14,7 @@ import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.function.BiConsumer;
 import java.util.function.Consumer;
+import net.minecraft.commands.CommandSourceStack;
 import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.server.MinecraftServer;
 import net.minecraft.server.level.ServerPlayer;
@@ -146,7 +147,29 @@ public abstract class ServerAdapter implements DirtyShoeServerCore.ServerBridge 
     // 首次下发指令树时玩家可能尚未入表，直接使用指令源实体且不跨服授权
     public final boolean canUseCommand(ServerPlayer player, DirtyPermission permission) {
         return player != null && permission != null && player.level().getServer() == server
-            && (!isMultiplayer() || isAdmin(player) || checkPermission(player, permission));
+            && (!isMultiplayer() || checkPermission(player, permission));
+    }
+
+    // 隔离不同游戏版本的非玩家管理员命令权限接口
+    abstract boolean canManageSource(CommandSourceStack source);
+
+    // 为选择器求值创建临时来源，不改变玩家实体自身权限
+    abstract CommandSourceStack selectorSource(CommandSourceStack source);
+
+    // 返回当前在线玩家的游戏名
+    @Override
+    public final String getPlayerName(UUID uuid) {
+        ServerPlayer target = player(uuid);
+
+        return target == null ? uuid.toString() : target.getName().getString();
+    }
+
+    // 通过原版命令管理器刷新客户端指令树
+    @Override
+    public final void syncCommands(UUID uuid) {
+        ServerPlayer target = player(uuid);
+
+        if (target != null) server.getCommands().sendCommands(target);
     }
 
     // 核心执行时重新查找在线实体并检查管理员权限

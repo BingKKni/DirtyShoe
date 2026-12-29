@@ -1,6 +1,9 @@
 package io.github.bingkkni.dirtyshoe.core;
 
 import io.github.bingkkni.dirtyshoe.core.physics.SoilLayer;
+import io.github.bingkkni.dirtyshoe.core.physics.SoilState;
+import io.github.bingkkni.dirtyshoe.core.physics.Climate;
+import io.github.bingkkni.dirtyshoe.core.physics.PlayerSimulation;
 import io.github.bingkkni.dirtyshoe.core.protocol.DirtyShoeCodec;
 import io.github.bingkkni.dirtyshoe.core.protocol.DirtyShoeCodec.ClientServerPersistenceData;
 import io.github.bingkkni.dirtyshoe.core.protocol.DirtyShoeCodec.PlayerPersistenceData;
@@ -91,10 +94,10 @@ class StorageTest {
         assertTrue(firstSave.get(Const.WAIT_SECONDS, TimeUnit.SECONDS));
         assertTrue(secondSave.get(Const.WAIT_SECONDS, TimeUnit.SECONDS));
         assertFalse(DirtyShoeCodec.decodePlayerData(between.get(Const.WAIT_SECONDS, TimeUnit.SECONDS)).armorCheck());
-        assertTrue(storage.loadPlayer(id, false).armorCheck());
+        assertFalse(storage.loadPlayer(id, false).armorCheck());
         assertTrue(storage.loadPlayer(id).inner().isEmpty());
         assertTrue(storage.savePlayer(id, first));
-        assertFalse(storage().loadPlayer(id, true).armorCheck());
+        assertTrue(storage().loadPlayer(id, true).armorCheck());
     }
 
     // 目录不是文件夹时禁止把旧档当成权威数据，目录恢复也必须先重新校验
@@ -230,14 +233,39 @@ class StorageTest {
         Path file = client.path("example.org", id);
 
         AtomicFiles.writeAtomic(file, bad);
-        assertNull(client.load(" EXAMPLE.ORG/ ", id));
+        assertNull(client.load(" EXAMPLE.ORG/ ", id, true));
         assertFalse(client.save("example.org", id, data));
         assertFalse(client.saveAsync("example.org:25565", id, data).get(Const.WAIT_SECONDS, TimeUnit.SECONDS));
         assertArrayEquals(bad, Files.readAllBytes(file));
         assertTrue(client.save("other.org", id, data));
         assertTrue(client.save("example.org", UUID.randomUUID(), data));
         AtomicFiles.writeAtomic(file, DirtyShoeCodec.encodeClientServerData(data));
-        assertNotNull(client.load("example.org", id));
+        assertNotNull(client.load("example.org", id, true));
         assertTrue(client.saveAsync("example.org", id, data).get(Const.WAIT_SECONDS, TimeUnit.SECONDS));
+    }
+    // 配置与重载共用的本地入口清除旧覆盖，重新载入后仍跟随全局开关
+    @Test
+    void localArmorApplicationClearsLegacyDisable() {
+        UUID id = UUID.randomUUID();
+        SoilState soil = new SoilState(1);
+        Climate climate = new Climate();
+        PlayerSimulation simulation = new PlayerSimulation(soil, climate, 2);
+        ClientLocalStorage storage = new ClientLocalStorage(temp, (message, error) -> { throw new AssertionError(error); });
+        ClientServerPersistenceData loaded;
+
+        soil.armorOverride = SoilState.ArmorOverride.DISABLE;
+        soil.armorCheck = false;
+        assertTrue(storage.save("test.org", id, new ClientServerPersistenceData(PlayerPersistenceData.capture(soil, climate), null, null)));
+        loaded = storage.load("test.org", id, true);
+        assertFalse(loaded.player().armorCheck());
+        assertEquals(SoilState.ArmorOverride.DISABLE, loaded.player().armorOverride());
+        simulation.applyLocalArmorCheck(true);
+        assertTrue(storage.save("test.org", id, new ClientServerPersistenceData(PlayerPersistenceData.capture(soil, climate), null, null)));
+        loaded = storage.load("test.org", id, true);
+        assertTrue(loaded.player().armorCheck());
+        assertEquals(SoilState.ArmorOverride.FOLLOW, loaded.player().armorOverride());
+        simulation.applyLocalArmorCheck(false);
+        assertFalse(soil.armorCheck);
+        assertEquals(SoilState.ArmorOverride.FOLLOW, soil.armorOverride);
     }
 }
