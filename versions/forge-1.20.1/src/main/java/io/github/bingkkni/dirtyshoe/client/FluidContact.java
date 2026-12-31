@@ -44,7 +44,7 @@ public final class FluidContact {
         Vec3 offset;
 
         if (p == null || mc.level == null) return MediumContact.Const.EMPTY;
-        checkFluid = p.isInWater() || p.isInLava() || ContactGrid.hasWaterCauldronNearby(mc.level, p.getBoundingBox());
+        checkFluid = p.isInWater() || p.isInLava() || ContactGrid.hasFireOrCauldronNearby(mc.level, p.getBoundingBox());
         checkSnow = !p.isSpectator() && (p.isInPowderSnow || ContactGrid.hasSnowNearby(mc.level, p.getBoundingBox()));
         if (!checkFluid && !checkSnow) return MediumContact.Const.EMPTY;
         if (!(mc.getEntityRenderDispatcher().getRenderer(p) instanceof PlayerRenderer playerRenderer)) {
@@ -78,7 +78,7 @@ public final class FluidContact {
     }
 
     // 依据群系标签与客户端配置判断水体是否属于浑水
-    static boolean dirtyBiome(Holder<Biome> biome, GroundRules rules) {
+    public static boolean dirtyBiome(Holder<Biome> biome, GroundRules rules) {
         return biome.is(Const.FORGE_SWAMPS) || biome.is(Const.C_SWAMPS) || biome.is(Const.DIRTY)
             || (!rules.dirtyWaterBiomes().isEmpty()
                 && biome.unwrapKey().map(k -> rules.dirtyWaterBiomes().contains(k.location().toString())).orElse(false));

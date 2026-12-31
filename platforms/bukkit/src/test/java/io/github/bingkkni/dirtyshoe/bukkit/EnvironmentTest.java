@@ -15,6 +15,7 @@ import org.bukkit.World;
 import org.bukkit.block.Biome;
 import org.bukkit.block.Block;
 import org.bukkit.block.data.Levelled;
+import org.bukkit.block.data.Lightable;
 import org.bukkit.block.data.Waterlogged;
 import org.bukkit.block.data.type.Snow;
 import org.bukkit.entity.Player;
@@ -52,6 +53,7 @@ class EnvironmentTest {
         Block above = mock(Block.class);
         Snow snow = mock(Snow.class);
         Levelled level = mock(Levelled.class);
+        Lightable campfire = mock(Lightable.class);
         Waterlogged wet = mock(Waterlogged.class);
         Cell cell;
 
@@ -79,6 +81,18 @@ class EnvironmentTest {
         assertEquals(Medium.WATER | Medium.DIRTY_WATER, cell.fluid);
         when(block.getType()).thenReturn(Material.LAVA);
         assertEquals(Medium.LAVA, sample(environment, world).fluid);
+        for (Material fire : List.of(Material.FIRE, Material.SOUL_FIRE)) {
+            when(block.getType()).thenReturn(fire);
+            assertEquals(11, sample(environment, world).fireTop);
+        }
+        when(block.getBlockData()).thenReturn(campfire);
+        for (Material fire : List.of(Material.CAMPFIRE, Material.SOUL_CAMPFIRE)) {
+            when(block.getType()).thenReturn(fire);
+            when(campfire.isLit()).thenReturn(false);
+            assertEquals(false, sample(environment, world).fire);
+            when(campfire.isLit()).thenReturn(true);
+            assertEquals(11, sample(environment, world).fireTop);
+        }
         when(block.getType()).thenReturn(Material.OAK_SLAB);
         when(block.getBlockData()).thenReturn(wet);
         when(wet.isWaterlogged()).thenReturn(true);

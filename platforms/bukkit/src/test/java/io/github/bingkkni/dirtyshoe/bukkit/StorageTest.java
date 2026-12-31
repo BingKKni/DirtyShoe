@@ -10,6 +10,8 @@ import com.mongodb.client.result.UpdateResult;
 import com.zaxxer.hikari.HikariDataSource;
 import de.bwaldvogel.mongo.MongoServer;
 import de.bwaldvogel.mongo.backend.memory.MemoryBackend;
+import io.github.bingkkni.dirtyshoe.core.storage.DirtyShoeConfig.RainSettings;
+import io.github.bingkkni.dirtyshoe.core.physics.Climate;
 import io.github.bingkkni.dirtyshoe.core.physics.SoilLayer;
 import io.github.bingkkni.dirtyshoe.core.physics.SoilState;
 import io.github.bingkkni.dirtyshoe.core.protocol.DirtyShoeCodec;
@@ -132,9 +134,11 @@ class StorageTest {
 
     // 用接触次数记录单调递增的进度
     private static PlayerPersistenceData progress(long contacts) {
+        Climate climate = new Climate();
         PlayerPersistenceData empty = PlayerPersistenceData.empty();
 
-        return new PlayerPersistenceData(empty.inner(), empty.outer(), empty.climate(), true, SoilState.ArmorOverride.FOLLOW, contacts, 0, 0, 0);
+        climate.tick(0.25, false, false, true, true, false, 0, 0, 0, true, 0, new RainSettings());
+        return new PlayerPersistenceData(empty.inner(), empty.outer(), climate.snapshot(), true, SoilState.ArmorOverride.FOLLOW, contacts, 0, 0, 0);
     }
 
     // 验证真实嵌入式数据库的首次初始化和跨连接交接
@@ -189,6 +193,7 @@ class StorageTest {
             assertTrue(first.savePlayerAsync(id, progress(2), true).join());
             UnlockBus.receive("unlock:" + id, next::wake);
             assertEquals(2, handoff.get(5, TimeUnit.SECONDS).contacts());
+            assertEquals(progress(2).climate(), handoff.join().climate());
             assertFalse(first.savePlayer(id, progress(0)));
             assertFalse(next.write(id, 0, new byte[]{1}, true, System.currentTimeMillis()));
             assertTrue(next.savePlayerAsync(id, progress(3), true).join());

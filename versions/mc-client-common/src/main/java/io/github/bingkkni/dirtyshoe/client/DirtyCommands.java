@@ -38,9 +38,24 @@ public final class DirtyCommands {
 
     private static final CommandDispatcher<Object> LOCAL = new CommandDispatcher<>(); // 仅解析本模组指令
     private static final Object SOURCE = new Object(); // 本地指令不依赖平台来源
+    private static volatile Extension extension; // 可选客户端兼容指令扩展
+
+    // 可选客户端扩展指令回调，允许在发送拦截与帮助菜单中按需接入额外子命令
+    public interface Extension {
+        // 返回 true 表示当前扩展已消费该输入并取消原版发送
+        boolean intercept(String input);
+
+        // 返回 true 表示当前环境允许在帮助菜单中展示血渍子命令
+        boolean showBloodHelp();
+    }
 
     static {
         LOCAL.register(buildCommandTree());
+    }
+
+    // 注册或清除可选客户端兼容指令扩展
+    public static void setExtension(Extension ext) {
+        extension = ext;
     }
 
     // 分离指令校验和实际会话操作
@@ -163,8 +178,11 @@ public final class DirtyCommands {
         return 1;
     }
 
-    // 发送入口只接管单边指令，成功或失败都取消原始发送
+    // 发送入口先交由可选扩展处理，再接管单边指令并取消原始发送
     public static boolean intercept(String input) {
+        Extension ext = extension;
+
+        if (ext != null && ext.intercept(input)) return true;
         return intercept(input, DirtyShoeSession.localCommands(), LOCAL,
             () -> rawLine(DirtyMessages.invalidSyntax(CLIENT_TR)));
     }
@@ -200,13 +218,17 @@ public final class DirtyCommands {
         }
     }
 
-    // 单边模式仅展示客户端具备的指令
+    // 单边模式仅展示客户端具备的指令，扩展授权时追加血渍条目
     static void printHelp() {
-        for (String line : DirtyMessages.help(CLIENT_TR, false)) rawLine(line);
+        Extension ext = extension;
+
+        for (String line : DirtyMessages.help(CLIENT_TR, false, permission -> true, ext != null && ext.showBloodHelp())) {
+            rawLine(line);
+        }
     }
 
     // 消息统一使用原版聊天栏样式
-    static void rawLine(String message) {
+    public static void rawLine(String message) {
         Minecraft mc = Minecraft.getInstance();
 
         if (mc.player != null) DirtyShoeSession.showChat(mc.player, DirtyShoeServerCommands.legacy(message));

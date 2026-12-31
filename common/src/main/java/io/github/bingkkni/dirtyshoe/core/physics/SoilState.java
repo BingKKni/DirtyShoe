@@ -20,7 +20,7 @@ public final class SoilState {
         public static final int CHANNEL_HIGH = 1; // 高覆盖上限浑水浸染预算通道
         public static final float MIN_MANUAL_DEPTH = Math.nextUp(SoilLayer.Const.DIRTY_THRESHOLD); // 保住既有落点的最小非零指令浓度
         public static final float SEDIMENT_MIX = 0.38f; // 群系水色混入泥垢基准色的比例
-        public static final double WALK_DIVISOR = 32.0; // 行走距离换算为沾灰预算的基准除数
+        public static final double WALK_DIVISOR = 16.0; // 行走距离换算为沾灰预算的基准除数
         public static final double WALK_START_HEIGHT = 3.0; // 最初可被行走扬尘触及的高度
         public static final double WALK_CONTACTS_PER_HEIGHT = 45.0; // 扬尘每升高一格所需的接触次数
         public static final double MANUAL_ACTIVE_WEIGHT = Arrays.stream(LegPixel.GROUND_WEIGHTS).sum() * 0.5; // 估算扩散与饱和期间仍可命中的平均总权重
@@ -32,6 +32,7 @@ public final class SoilState {
         public static final double SPREAD_RATIO = 0.35; // 优先向未脏像素扩散的覆盖率阈值
         public static final double WASH_STEP_DISTANCE = 0.5; // 每次结算清洗预算所需的移动步长
         public static final double WASH_MAX_VISIT = 0.05; // 单轮访问单个像素最多洗去的浓度
+        public static final double STEP_EPSILON = 1e-9; // 清洗步距的舍入容差
         public static final double WASH_EPSILON = 1e-7; // 预算与阈值比较的浮点容差
 
         private Const() {}
@@ -223,6 +224,7 @@ public final class SoilState {
         if (!Double.isFinite(distance) || distance <= 0.0 || !Double.isFinite(multiplier) || multiplier <= 0.0) return;
         // 提取有界操作次数，丢弃超出上限的整数积压与溢出余量
         dustBudget += distance * multiplier * Const.COLOR_MAX_MULTIPLIER / Const.WALK_DIVISOR;
+        // 限制本次可执行的沾灰次数
         operations = Math.min(Const.MAX_WALK_OPERATIONS, (int) dustBudget);
         // 仅保留不足一次沾染的预算
         dustBudget = Double.isFinite(dustBudget) ? dustBudget % 1.0 : 0.0;
@@ -238,6 +240,7 @@ public final class SoilState {
                 // 统计可接触范围内已有污渍的像素比例
                 total++;
                 coveredPixels[i] = exp.dirty(i);
+                // 统计已覆盖的落点
                 if (coveredPixels[i]) covered++;
                 layer = target(i);
                 if (!layer.exists(i) || layer.depth[i] >= Const.SATURATION_LIMIT) continue;
@@ -245,6 +248,7 @@ public final class SoilState {
                 candidates[count++] = i;
                 // 分别累计全部和未被遮挡像素的着地权重
                 sum += LegPixel.GROUND_WEIGHTS[i];
+                // 累计未覆盖落点的采样权重
                 if (!coveredPixels[i]) cleanSum += LegPixel.GROUND_WEIGHTS[i];
             }
             // 低覆盖时只向干净像素扩散
@@ -256,6 +260,7 @@ public final class SoilState {
             // 通过拒绝采样应用像素原色倍率，避免改变不同颜色像素之间的抽中分布
             if (random.nextDouble() <= SoilLayer.colorMultiplier(layer.original[chosen]) / Const.COLOR_MAX_MULTIPLIER) {
                 layer.hit(chosen, SoilLayer.Const.DEFAULT_TINT_RGB, true);
+                // 饱和前累计有效接触次数
                 if (contacts < Long.MAX_VALUE) contacts++;
             }
         }
@@ -301,13 +306,16 @@ public final class SoilState {
             if (!mask[i]) continue;
             exp = exposed(i);
             if (!exp.exists(i)) continue;
+            // 记录接触落点并推进样本计数
             contactPixels[count++] = i;
+            // 累计已染色的接触像素数
             if (exp.dirty(i)) covered++;
         }
         // 按覆盖上限区分静止与移动两条独立预算通道并累积浸染预算
         channel = cap <= 0.5 ? Const.CHANNEL_LOW : Const.CHANNEL_HIGH;
         // 按可用像素数和目标增量累积染色预算
         stainBudgets[channel] += count * coverageIncrease * Const.COLOR_MAX_MULTIPLIER;
+        // 限制当前通道的浸染次数
         operations = Math.min(Const.MAX_STAIN_OPERATIONS, (int) stainBudgets[channel]);
         // 不将限流丢弃的操作转移到后续帧
         stainBudgets[channel] = Double.isFinite(stainBudgets[channel]) ? stainBudgets[channel] % 1.0 : 0.0;
@@ -340,10 +348,16 @@ public final class SoilState {
         }
     }
 
-    // 按各层有效面积只补足或移除差额，保留其余污渍的位置与深浅
+    // 按默认灰尘材质调整各层有效面积覆盖率
     public void setCoverage(double value) {
+        setCoverage(value, StainMaterial.Const.DEFAULT_DUST);
+    }
+
+    // 按各层有效面积只补足或移除差额，新沾区域采用指定材质并保留既有污渍
+    public void setCoverage(double value, StainMaterial material) {
         int current;
         int target;
+        StainMaterial active = material == null ? StainMaterial.Const.DEFAULT_DUST : material;
         List<Landing> spots;
 
         if (!(value >= 0.0 && value <= 1.0)) return;
@@ -362,10 +376,10 @@ public final class SoilState {
                 // 褪去较晚才会沾灰的落点，优先留下鞋底和低处污渍
                 for (int n = target; n < current; n++) layer.clear(spots.get(n).pixel);
             } else {
-                // 新沾区域沿用本层平均深浅，干净图层则从普通行走的首击开始
+                // 新沾区域沿用本层平均深浅，干净图层则采用传入材质的初始浓度
                 adjustDepth(layer, spots.subList(0, target - current),
-                    current == 0 ? SoilLayer.Const.FIRST_HIT_DEPTH : layer.concentration(),
-                    current == 0 ? SoilLayer.Const.MAX_DEPTH : 1.0);
+                    current == 0 ? active.initialDepth() : layer.concentration(),
+                    current == 0 ? SoilLayer.Const.MAX_DEPTH : 1.0, active);
             }
         }
     }
@@ -379,9 +393,56 @@ public final class SoilState {
             if (layer.concentration() == 0.0) continue;
             any = true;
             if (value == 0.0 || value == 1.0) layer.setDepth((float) value);
-            else adjustDepth(layer, landings(layer, true), Math.max(Const.MIN_MANUAL_DEPTH, value), 1.0);
+            else adjustDepth(layer, landings(layer, true), Math.max(Const.MIN_MANUAL_DEPTH, value), 1.0,
+                StainMaterial.Const.DEFAULT_DUST);
         }
         return any;
+    }
+
+    // 计算当前最外露有效像素中已沾污的面积比例
+    public double exposedCoverage() {
+        int total = 0;
+        int dirty = 0;
+        SoilLayer exp;
+
+        for (int i = 0; i < LegPixel.Const.COUNT; i++) {
+            exp = exposed(i);
+            if (!exp.exists(i)) continue;
+            total++;
+            if (exp.dirty(i)) dirty++;
+        }
+        // 以全部外露有效像素数归一化脏像素占比
+        return total == 0 ? 0.0 : (double) dirty / total;
+    }
+
+    // 计算当前最外露有效脏污像素的平均浓度
+    public double exposedConcentration() {
+        int count = 0;
+        double sum = 0.0;
+        SoilLayer exp;
+
+        for (int i = 0; i < LegPixel.Const.COUNT; i++) {
+            exp = exposed(i);
+            if (exp.exists(i) && exp.dirty(i)) {
+                // 仅累计最外露可见污渍浓度
+                sum += exp.depth[i];
+                count++;
+            }
+        }
+        // 无外露脏像素时返回零
+        return count == 0 ? 0.0 : sum / count;
+    }
+
+    // 按固定腿部像素基数计算皮肤本体脏污占比，忽略外层裤腿显隐开关
+    public double bodyCoverage() {
+        int dirty = 0;
+
+        for (int i = 0; i < LegPixel.Const.COUNT; i++) {
+            // 刻意不检查外层显隐开关，防止隐藏裤腿绕过覆盖率统计
+            if ((inner.exists(i) && inner.dirty(i)) || (outer.exists(i) && outer.dirty(i))) dirty++;
+        }
+        // 使用完整腿部网格像素总数作分母
+        return (double) dirty / LegPixel.Const.COUNT;
     }
 
     // 按行走扬尘高度和材质附着率生成无放回的加权命中顺序
@@ -411,7 +472,7 @@ public final class SoilState {
     }
 
     // 按目标均值调整深浅，保留原有反差占可用范围的比例，避免反复调节后变成纯色
-    private static void adjustDepth(SoilLayer layer, List<Landing> spots, double target, double ceiling) {
+    private static void adjustDepth(SoilLayer layer, List<Landing> spots, double target, double ceiling, StainMaterial material) {
         double min = 1.0;
         double max = 0.0;
         double sum = 0.0;
@@ -438,7 +499,7 @@ public final class SoilState {
                 && (!uniform || spots.size() == 1 || target <= Const.SAVED_DEPTH_STEP + Const.DEPTH_TOLERANCE
                     || target >= 1.0 - Const.DEPTH_TOLERANCE)) return;
         if (spots.size() == 1) {
-            layer.setPixelDepth(spots.get(0).pixel, (float) target);
+            layer.setPixelDepth(spots.get(0).pixel, (float) target, material);
             return;
         }
         if (uniform) {
@@ -454,15 +515,20 @@ public final class SoilState {
         for (Landing spot : spots) {
             source = uniform ? spot.tone() : layer.depth[spot.pixel];
             // 围绕均值缩放，既不改变深浅次序，也不会让浅污渍跌出可见范围
-            layer.setPixelDepth(spot.pixel, (float) (target + (source - mean) * scale));
+            layer.setPixelDepth(spot.pixel, (float) (target + (source - mean) * scale), material);
         }
     }
 
     // 对所有参与模拟的图层执行一次跳跃抖落浮尘
-    public void shake() {
-        for (SoilLayer layer : layers()) {
-            layer.shake();
-        }
+    public void shake(double multiplier) {
+        // 将抖落倍率换算为不超过剩余浮尘总量的比例
+        float fraction = Math.min(1.0f, (float) (SoilLayer.Const.SHAKE_DECAY * multiplier));
+
+        if (!Double.isFinite(multiplier) || !(fraction > 0.0f)) return;
+        if (armorCheck && boots != null) boots.shake(fraction);
+        if (armorCheck && leggings != null) leggings.shake(fraction);
+        outer.shake(fraction);
+        inner.shake(fraction);
     }
 
     // 单次清洗介质接触会话，累计入水基准污渍量并按移动步长分批淡化
@@ -485,11 +551,13 @@ public final class SoilState {
 
         // 记录新接触到清洗介质的脏污像素并将其浓度纳入本次清洗基准总量
         public void observe(List<SoilLayer> layers, boolean[] mask) {
-            boolean changed = !active.equals(layers);
+            boolean changed = active != layers && !active.equals(layers);
             boolean[] marked;
+            SoilLayer layer;
             SoilState owner;
 
-            for (SoilLayer layer : layers) {
+            for (int k = 0; k < layers.size(); k++) {
+                layer = layers.get(k);
                 owner = layer.outerOwner;
                 if (owner == null) continue;
                 changed |= armorCheck != owner.armorCheck || leftOuter != owner.leftOuter || rightOuter != owner.rightOuter;
@@ -504,7 +572,8 @@ public final class SoilState {
                 base = budget = travel = 0.0;
             }
 
-            for (SoilLayer layer : layers) {
+            for (int k = 0; k < layers.size(); k++) {
+                layer = layers.get(k);
                 if (layer.isEmpty()) continue;
                 marked = seen.computeIfAbsent(layer, ignored -> new boolean[LegPixel.Const.COUNT]);
                 for (int i = 0; i < Math.min(mask.length, LegPixel.Const.COUNT); i++) {
@@ -519,30 +588,61 @@ public final class SoilState {
 
         // 按累计移动步长结算清洗预算并随机分散淡化最外层污渍，返回彻底洗净的像素数
         public int wash(List<SoilLayer> layers, boolean[] mask, double distance, double fraction) {
-            int steps;
             int removed = 0;
             int candidateCount;
             int swapIndex;
             int pixelIndex;
+            double stepDistance = Const.WASH_STEP_DISTANCE;
+            double steps;
+            double remainder;
+            double perStep;
+            double maximum;
             double before;
             boolean left = false;
             SoilLayer layer;
 
             if (!Double.isFinite(distance) || distance < 0.0 || !Double.isFinite(fraction) || fraction <= 0.0) return 0;
             observe(layers, mask);
-            // 累计移动距离，每满一个清洗步长即按基准污渍总量追加一次清洗预算
-            travel += distance;
-            // 提取完整清洗步数并保留剩余距离
-            steps = (int) Math.floor((travel + 1e-9) / Const.WASH_STEP_DISTANCE);
-            travel = Math.max(0.0, travel - steps * Const.WASH_STEP_DISTANCE) % Const.WASH_STEP_DISTANCE;
-            if (steps == 0) return 0;
-            // 清洗量不必超过全部参与层的理论总浓度
-            budget = Math.min((double) layers.size() * LegPixel.Const.COUNT, budget + base * fraction * steps);
+            if (fraction > 1.0) {
+                // 超过整层清洗量时缩短触发距离，单步只清洗一份基准量
+                stepDistance = Math.max(PlayerSimulation.Const.MOVE_EPSILON, Const.WASH_STEP_DISTANCE / fraction);
+                fraction = 1.0;
+            }
+            // 先拆出新距离的余量，避免长距离吞掉已累计的零头
+            remainder = travel + distance % stepDistance;
+            // 提取新旧余量合并后凑出的完整步数
+            steps = Math.floor(remainder / stepDistance);
+            // 保留不足整步的距离供后续清洗使用
+            travel = remainder % stepDistance;
+            // 仅在接近下一步时提前结算，避免容差累积
+            if (stepDistance - travel <= Const.STEP_EPSILON) {
+                // 补计因舍入误差未满的最后一步
+                steps++;
+                travel = 0.0;
+            }
+            // 按接触基准和单步清洗比例换算预算
+            perStep = base * fraction;
+            // 判断距离换算成步数是否会溢出
+            if (distance >= Double.MAX_VALUE * stepDistance) {
+                // 改用原始距离作为计费单位数
+                steps = distance;
+                // 将每步预算换算为单位距离预算
+                perStep /= stepDistance;
+            } else {
+                // 累加本次位移中不含余量的完整清洗步数
+                steps += Math.floor(distance / stepDistance);
+            }
+            if (steps == 0 || perStep == 0.0) return 0;
+            // 以所有图层的像素总数限制清洗容量
+            maximum = (double) layers.size() * LegPixel.Const.COUNT;
+            // 累计清洗预算，超过剩余容量时直接封顶
+            budget = perStep >= (maximum - budget) / steps ? maximum : budget + perStep * steps;
             // 每轮按需随机抽取接触区像素并限制单次访问扣减量，让污渍均匀自然淡出
             while (budget > Const.WASH_EPSILON) {
                 candidateCount = 0;
                 for (int i = 0; i < Math.min(mask.length, LegPixel.Const.COUNT); i++) {
                     if (mask[i] && outermostDirty(layers, i) != null) {
+                        // 收集可清洗像素并累计候选数量
                         candidates[candidateCount++] = i;
                     }
                 }
@@ -557,6 +657,7 @@ public final class SoilState {
                     if (layer == null) continue;
                     // 扣除实际洗去的浓度并更新剩余清洗预算
                     budget = Math.max(0.0, budget - layer.wash(pixelIndex, Math.min(Const.WASH_MAX_VISIT, budget)));
+                    // 仅累计已完全洗净的落点
                     if (!layer.dirty(pixelIndex)) removed++;
                 }
                 if (budget >= before) break;
@@ -571,7 +672,8 @@ public final class SoilState {
             if (!left) {
                 base = 0.0;
                 budget = 0.0;
-                seen.clear();
+                // 保留当前图层对应的标记数组，仅清零像素记录避免清水行走稳态反复分配
+                seen.forEach((ignored, marked) -> Arrays.fill(marked, false));
             }
             return removed;
         }

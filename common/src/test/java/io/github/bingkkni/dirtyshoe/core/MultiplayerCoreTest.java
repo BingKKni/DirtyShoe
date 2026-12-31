@@ -13,6 +13,7 @@ import io.github.bingkkni.dirtyshoe.core.protocol.DirtyShoeProtocol;
 import io.github.bingkkni.dirtyshoe.core.server.DirtyShoeServerCore;
 import io.github.bingkkni.dirtyshoe.core.server.PermissionBridge;
 import io.github.bingkkni.dirtyshoe.core.server.ServerI18n;
+import io.github.bingkkni.dirtyshoe.core.session.ClientSessionState;
 import io.github.bingkkni.dirtyshoe.core.session.DirtyMessages;
 import io.github.bingkkni.dirtyshoe.core.session.PluginArmorMemory;
 import io.github.bingkkni.dirtyshoe.core.storage.AtomicFiles;
@@ -23,9 +24,11 @@ import io.github.bingkkni.dirtyshoe.core.storage.DirtyStorage;
 import io.github.bingkkni.dirtyshoe.core.storage.WorldDirtyStorage;
 import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
-import java.io.DataOutputStream;
 import java.io.DataInputStream;
+import java.io.DataOutputStream;
 import java.io.IOException;
+import java.lang.ref.WeakReference;
+import java.lang.reflect.Field;
 import java.net.InetSocketAddress;
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
@@ -53,6 +56,8 @@ import org.junit.jupiter.api.io.TempDir;
 import static io.github.bingkkni.dirtyshoe.core.protocol.DirtyShoeCodec.ClientServerPersistenceData;
 import static io.github.bingkkni.dirtyshoe.core.protocol.DirtyShoeCodec.EquippedArmorSnapshot;
 import static io.github.bingkkni.dirtyshoe.core.protocol.DirtyShoeCodec.PlayerPersistenceData;
+import static io.github.bingkkni.dirtyshoe.core.protocol.DirtyShoeProtocol.ClientFeaturePolicy;
+import static io.github.bingkkni.dirtyshoe.core.protocol.DirtyShoeProtocol.ClientFeatures;
 import static io.github.bingkkni.dirtyshoe.core.protocol.DirtyShoeProtocol.ClientHello;
 import static io.github.bingkkni.dirtyshoe.core.protocol.DirtyShoeProtocol.Message;
 import static io.github.bingkkni.dirtyshoe.core.protocol.DirtyShoeProtocol.RemoteClear;
@@ -214,11 +219,12 @@ class MultiplayerCoreTest {
         int dimensionReads;
         int nextArmorSerial = 1;
         int failOpcode;
+        int samples;
+        int setPermissionReads;
         boolean multiplayer = true;
         boolean reload;
         boolean distanceFallback;
         boolean rejectClear;
-        int samples;
         final Set<UUID> online = new LinkedHashSet<>();
         final Set<UUID> fake = new HashSet<>();
         final Set<UUID> ops = new HashSet<>();
@@ -262,8 +268,8 @@ class MultiplayerCoreTest {
             inputs.put(id, new DirtyShoeServerCore.PlayerTickInput(
                 x, y, z, 0.0f, 0.0f, 0.0f, 0.5f,
                 true, false, false, false, false, false, true, false,
-                true, true, 0.0f, 1.0f, 1.5, 0.0, 0.0, 0.0, config.rain,
-                checkFluid, checkSnow, hasBoots, hasLeggings, lookup, false, false
+                true, true, 0.0f, 1.0f, 1.5, 0.0, 0.0, 0.0, config.rain, config.actions,
+                checkFluid, checkSnow, hasBoots, hasLeggings, lookup, false, false, false
             ));
         }
 
@@ -272,8 +278,8 @@ class MultiplayerCoreTest {
             inputs.put(id, new DirtyShoeServerCore.PlayerTickInput(
                 0.5, 64.0, 0.5, 0.0f, 0.0f, 0.0f, 0.0f,
                 true, false, false, false, false, false, true, false,
-                true, true, 0.0f, 1.0f, 1.0, rain, 0.0, 0.0, config.rain,
-                false, false, false, false, null, false, false
+                true, true, 0.0f, 1.0f, 1.0, rain, 0.0, 0.0, config.rain, config.actions,
+                false, false, false, false, null, false, false, false
             ));
         }
 
@@ -326,6 +332,7 @@ class MultiplayerCoreTest {
         public boolean hasPermission(UUID id, DirtyPermission p) {
             Map<DirtyPermission, Boolean> map;
 
+            if (p == DirtyPermission.SET) setPermissionReads++;
             map = perms.get(id);
             if (map != null && map.containsKey(p)) return map.get(p);
             return ops.contains(id) || p.defaultAllowInMultiplayer;
@@ -567,7 +574,7 @@ class MultiplayerCoreTest {
         bridge.perms.put(id, nodes);
         handshake(core, id, null);
         assertFalse(core.hasPermission(id, DirtyPermission.HELP));
-        assertTrue(DirtyMessages.help(core.translator(id), true, permission -> core.hasPermission(id, permission)).isEmpty());
+        assertTrue(DirtyMessages.help(core.translator(id), true, permission -> core.hasPermission(id, permission), false).isEmpty());
         assertTrue(bridge.commandSyncs.isEmpty());
         core.tick();
         assertTrue(bridge.commandSyncs.isEmpty());
@@ -610,7 +617,7 @@ class MultiplayerCoreTest {
                 case SET, SET_OTHERS, EFFECT, EFFECT_OTHERS -> 2;
                 default -> 1;
             };
-            lines = DirtyMessages.help(tr, true, candidate -> candidate == permission);
+            lines = DirtyMessages.help(tr, true, candidate -> candidate == permission, false);
             assertEquals(expected, lines.size(), permission.node);
             assertEquals(permission == DirtyPermission.ARMOR_CHECK_OTHERS || permission == DirtyPermission.SET_OTHERS
                 || permission == DirtyPermission.EFFECT_OTHERS, lines.stream().anyMatch(line -> line.contains("<targets>")), permission.node);
@@ -647,8 +654,8 @@ class MultiplayerCoreTest {
 
         c.wetCommand.set(5, Climate.Const.PERMANENT, false);
         c.dryCommand.set(2, 17.3, false);
-        c.tick(0.37, true, true, true, 1.0, 0.0, 0.65, false, 0.5, new RainSettings());
-        c.tick(0.11, false, false, true, 0.75, 0.0, 0.4, true, 0.3, new RainSettings());
+        c.tick(0.37, true, true, false, false, true, 1.0, 0.0, 0.65, false, 0.5, new RainSettings());
+        c.tick(0.11, false, false, false, false, true, 0.75, 0.0, 0.4, true, 0.3, new RainSettings());
         return c;
     }
 
@@ -768,9 +775,9 @@ class MultiplayerCoreTest {
         assertTrue(core.isAuthenticated(id));
     }
 
-    // 验证全部六种 v2 协议消息往返编码、可选遮罩与方向白名单
+    // 验证全部八种 v2 协议消息往返编码、可选遮罩、扩展能力与方向白名单
     @Test
-    void protocolV2RoundTripsAllSixMessagesAndRejectsDisallowedOpcodes() throws Exception {
+    void protocolV2RoundTripsAllEightMessagesAndRejectsDisallowedOpcodes() throws Exception {
         UUID id = UUID.randomUUID();
         SoilLayer inner = full(1);
         SoilLayer outer = full(2);
@@ -782,9 +789,11 @@ class MultiplayerCoreTest {
             new ServerHello(DirtyShoeProtocol.Const.PROTOCOL_VERSION),
             new ClientHello(DirtyShoeProtocol.Const.PROTOCOL_VERSION, mask),
             new SkinUpdate(mask),
-            new SelfState(snap, 1.5, 2.25, 1.2, true),
+            new SelfState(snap, 1.5, 2.25, 1.2, true, 0.75, 0.25),
             new RemoteVisual(id, true, inner, outer, "boots", boots, "legs", legs, 3),
-            new RemoteClear(id)
+            new RemoteClear(id),
+            new ClientFeatures(DirtyShoeProtocol.Feature.BLOOD_COMMANDS),
+            new ClientFeaturePolicy(DirtyShoeProtocol.Feature.BLOOD_COMMANDS, 3)
         );
         byte[] encoded;
         byte[] oversized = new byte[DirtyShoeProtocol.Const.MAX_C2S_BYTES];
@@ -812,6 +821,8 @@ class MultiplayerCoreTest {
                 assertEquals(1.5, s.ground());
                 assertEquals(2.25, s.currentMultiplier());
                 assertEquals(1.2, s.dirtRateMultiplier());
+                assertEquals(0.75, s.scopedWet());
+                assertEquals(0.25, s.scopedDry());
             } else if (decoded instanceof RemoteVisual v) {
                 assertEquals(id, v.playerUuid());
                 assertTrue(v.armorCheck());
@@ -823,16 +834,25 @@ class MultiplayerCoreTest {
                 assertLayer(legs, v.leggingsVisual(), true);
             } else if (decoded instanceof RemoteClear c) {
                 assertEquals(id, c.playerUuid());
+            } else if (decoded instanceof ClientFeatures f) {
+                assertEquals(DirtyShoeProtocol.Feature.BLOOD_COMMANDS, f.flags());
+                assertTrue(DirtyShoeProtocol.decodeClient(encoded) instanceof ClientFeatures);
+                assertThrows(IOException.class, () -> DirtyShoeProtocol.decodeServer(DirtyShoeProtocol.encode(f)));
+            } else if (decoded instanceof ClientFeaturePolicy p) {
+                assertEquals(DirtyShoeProtocol.Feature.BLOOD_COMMANDS, p.allowedFlags());
+                assertEquals(3, p.revision());
+                assertTrue(DirtyShoeProtocol.decodeServer(encoded) instanceof ClientFeaturePolicy);
+                assertThrows(IOException.class, () -> DirtyShoeProtocol.decodeClient(DirtyShoeProtocol.encode(p)));
             }
         }
         noMask = (ClientHello) DirtyShoeProtocol.decodeClient(DirtyShoeProtocol.encode(new ClientHello(2, null)));
         assertNull(noMask.skinMask());
         assertThrows(IOException.class, () -> DirtyShoeProtocol.decodeClient(DirtyShoeProtocol.encode(new ServerHello(2))));
         assertThrows(IOException.class, () -> DirtyShoeProtocol.decodeClient(DirtyShoeProtocol.encode(new RemoteClear(id))));
-        assertThrows(IOException.class, () -> DirtyShoeProtocol.decodeClient(DirtyShoeProtocol.encode(new SelfState(snap, 1, 1, 1, true))));
+        assertThrows(IOException.class, () -> DirtyShoeProtocol.decodeClient(DirtyShoeProtocol.encode(new SelfState(snap, 1, 1, 1, true, 0.0, 0.0))));
         oversized[0] = DirtyShoeProtocol.Opcode.SKIN_UPDATE;
         assertThrows(IOException.class, () -> DirtyShoeProtocol.decodeClient(oversized));
-        assertThrows(IOException.class, () -> DirtyShoeProtocol.decode(new byte[]{7, 0}));
+        assertThrows(IOException.class, () -> DirtyShoeProtocol.decode(new byte[]{9, 0}));
     }
 
     // 只构造公共版本头及无法按本版布局解读的任意后缀
@@ -1180,8 +1200,8 @@ class MultiplayerCoreTest {
         bridge.inputs.put(player, new DirtyShoeServerCore.PlayerTickInput(
             0.5, 64.3, 0.5, 0.0f, 0.0f, 0.0f, 0.05f,
             true, false, false, false, false, false, true, false,
-            true, true, 0.0f, 1.0f, 1.0, 0.0, 0.0, 0.0, bridge.config.rain,
-            true, false, true, false, cauldron, false, false
+            true, true, 0.0f, 1.0f, 1.0, 0.0, 0.0, 0.0, bridge.config.rain, bridge.config.actions,
+            true, false, true, false, cauldron, false, false, false
         ));
         core.tick();
         for (int i = 0; i < 160 && bridge.clearedIds.isEmpty(); i++) {
@@ -1191,8 +1211,8 @@ class MultiplayerCoreTest {
             bridge.inputs.put(player, new DirtyShoeServerCore.PlayerTickInput(
                 x, 64.3, 0.5, 0.0f, 0.0f, i * 0.2f, 0.05f,
                 true, false, false, false, false, false, true, false,
-                true, true, 0.0f, 1.0f, 1.0, 0.0, 0.0, 0.0, bridge.config.rain,
-                true, false, true, false, cauldron, false, false
+                true, true, 0.0f, 1.0f, 1.0, 0.0, 0.0, 0.0, bridge.config.rain, bridge.config.actions,
+                true, false, true, false, cauldron, false, false, false
             ));
             core.tick();
         }
@@ -1498,6 +1518,55 @@ class MultiplayerCoreTest {
         assertArrayEquals(bad, Files.readAllBytes(storage.playerPath(id)));
     }
 
+    // 离开火格后仍在燃烧，等级不变也应立即同步接触标志
+    @Test
+    void burningContactSync() throws Exception {
+        FakeBridge bridge = new FakeBridge();
+        DirtyShoeServerCore core = core(bridge);
+        UUID id = bridge.add();
+        Climate.Snapshot snapshot;
+
+        handshake(core, id, null);
+        for (boolean fire : List.of(true, false)) {
+            bridge.clear();
+            bridge.inputs.put(id, new DirtyShoeServerCore.PlayerTickInput(
+                0.5, 64, 0.5, 0, 0, 0, 0,
+                true, false, false, false, false, false, true, false,
+                true, true, 0, 1, 1, 0, 0, 0, bridge.config.rain, bridge.config.actions,
+                fire, false, false, false, (x, y, z, cell) -> cell.setFire(y), false, false, true
+            ));
+            core.tick();
+            snapshot = bridge.last(id, SelfState.class).climate();
+            assertEquals(fire, snapshot.wasFire());
+            assertTrue(snapshot.wasOnFire());
+            assertEquals(0.5, snapshot.fireProtection());
+            assertEquals(core.playerData(id).climate(), snapshot);
+        }
+        bridge.stand(id, 0);
+        core.tick();
+        assertFalse(bridge.last(id, SelfState.class).climate().wasOnFire());
+    }
+
+    // 普通雨和雷暴连续切换时，即使等级不变也要立即下发
+    @Test
+    void thunderSwitchSyncsBeforePeriodicUpdate() throws Exception {
+        FakeBridge bridge = new FakeBridge();
+        DirtyShoeServerCore core = core(bridge);
+        UUID id = bridge.add();
+        SelfState state;
+
+        handshake(core, id, null);
+        for (double rain : List.of(0.5, 1.0, 0.5)) {
+            bridge.clear();
+            bridge.stand(id, rain);
+            core.tick();
+            state = (SelfState) DirtyShoeProtocol.decodeServer(DirtyShoeProtocol.encode(bridge.last(id, SelfState.class)));
+            assertTrue(state.climate().wasRain());
+            assertEquals(rain == 1, state.climate().wasThunder());
+            assertEquals(core.playerData(id).climate(), state.climate());
+        }
+    }
+
     // 静止时只保存实际变化的环境或倒计时，干净玩家的空转时钟不能创建无意义存档
     @Test
     void stationaryClimateAndFiniteTimersSurviveAutosaveLogoutAndRestart() throws Exception {
@@ -1533,6 +1602,8 @@ class MultiplayerCoreTest {
         assertFalse(Files.exists(storage.playerPath(clean)));
         assertEquals(core.playerData(rainy).climate(), storage.loadPlayer(rainy).climate());
         assertEquals(core.playerData(manual).climate(), storage.loadPlayer(manual).climate());
+        // 保证避雨后仍有足够的降雨残留用于验证存盘
+        for (int i = 0; i < interval; i++) core.tick();
         bridge.stand(rainy, 0.0);
         for (int i = 0; i < interval; i++) core.tick();
         savedRain = core.playerData(rainy).climate();
@@ -1800,8 +1871,8 @@ class MultiplayerCoreTest {
         b.restore(a.snapshot());
         assertEquals(a.snapshot(), b.snapshot());
         for (int i = 0; i < 40; i++) {
-            a.tick(0.05, i < 10, i > 30, false, 0.75, 0.0, 0.65, i % 2 == 0, 0.3, new RainSettings());
-            b.tick(0.05, i < 10, i > 30, false, 0.75, 0.0, 0.65, i % 2 == 0, 0.3, new RainSettings());
+            a.tick(0.05, i < 10, i > 30, false, false, false, 0.75, 0.0, 0.65, i % 2 == 0, 0.3, new RainSettings());
+            b.tick(0.05, i < 10, i > 30, false, false, false, 0.75, 0.0, 0.65, i % 2 == 0, 0.3, new RainSettings());
             assertEquals(a.snapshot(), b.snapshot());
         }
         beforeClear = a.snapshot();
@@ -1955,11 +2026,11 @@ class MultiplayerCoreTest {
         Climate climate = new Climate();
         SelfState state;
 
-        climate.tick(0.25, false, false, false, 0, 3, 0, true, 0, new RainSettings());
+        climate.tick(0.25, false, false, false, false, false, 0, 3, 0, true, 0, new RainSettings());
         climate.wetCommand.set(2, 60, true);
         climate.dryCommand.set(1, 60, true);
         climate.refresh();
-        state = new SelfState(climate.snapshot(), 1, 1, 1, true);
+        state = new SelfState(climate.snapshot(), 1, 1, 1, true, 0.0, 0.0);
         assertEquals(state, DirtyShoeProtocol.decodeServer(DirtyShoeProtocol.encode(state)));
         assertEquals(2, DirtyShoeProtocol.Const.PROTOCOL_VERSION);
         assertEquals(1, DirtyShoeCodec.Const.FORMAT_VERSION);
@@ -2043,8 +2114,10 @@ class MultiplayerCoreTest {
     @Test
     void climateMarkerSeparatesLegacyAndExtendedFiles() throws IOException {
         int marker;
+        byte[] previous;
         byte[] legacy = DirtyShoeCodec.decompress(legacyFile(false, 0, false));
         byte[] current;
+        Climate.Snapshot fire;
         PlayerPersistenceData data = DirtyShoeCodec.decodePlayerData(DirtyShoeCodec.compress(legacy));
 
         assertFalse(data.armorCheck());
@@ -2052,8 +2125,28 @@ class MultiplayerCoreTest {
         current = DirtyShoeCodec.decompress(DirtyShoeCodec.encodePlayerData(data));
         // 从旧版尾部跳过护甲开关、接触计数和预算字段
         marker = legacy.length - 1 - Long.BYTES - 3 * Double.BYTES;
-        assertEquals(28, current.length - legacy.length);
-        assertEquals(DirtyShoeCodec.Const.EXTENDED_CLIMATE_MARKER, Byte.toUnsignedInt(current[marker]));
+        // 仅移除雷暴标志，保留火焰段与护甲后的数据
+        previous = Arrays.copyOf(current, current.length - 1);
+        // 将护甲开关及预算对齐到火焰存档的偏移
+        System.arraycopy(current, marker + 38, previous, marker + 37, current.length - marker - 38);
+        previous[marker] = (byte) DirtyShoeCodec.Const.FIRE_CLIMATE_MARKER;
+        assertPlayer(data, DirtyShoeCodec.decodePlayerData(DirtyShoeCodec.compress(previous)));
+        // 旧火焰段的余热和接触标志不能被误读为雷暴
+        ByteBuffer.wrap(previous).position(marker + 27).putDouble(0.6).put((byte) 1).put((byte) 1);
+        fire = DirtyShoeCodec.decodePlayerData(DirtyShoeCodec.compress(previous)).climate();
+        assertEquals(0.6, fire.fireProtection());
+        assertTrue(fire.wasFire());
+        assertTrue(fire.wasOnFire());
+        assertFalse(fire.wasThunder());
+        // 移除火焰和雷暴段并还原旧扩展标记
+        previous = Arrays.copyOf(current, current.length - 11);
+        // 跳过火焰段，将护甲开关、接触计数和预算移至旧版偏移
+        System.arraycopy(current, marker + 38, previous, marker + 27, current.length - marker - 38);
+        previous[marker] = (byte) DirtyShoeCodec.Const.EXTENDED_CLIMATE_MARKER;
+        assertPlayer(data, DirtyShoeCodec.decodePlayerData(DirtyShoeCodec.compress(previous)));
+        // 用新旧存档长度差校验完整气候扩展段的大小
+        assertEquals(39, current.length - legacy.length);
+        assertEquals(DirtyShoeCodec.Const.THUNDER_CLIMATE_MARKER, Byte.toUnsignedInt(current[marker]));
         assertPlayer(data, DirtyShoeCodec.decodePlayerData(DirtyShoeCodec.compress(current)));
         assertThrows(IOException.class, () -> DirtyShoeCodec.decodePlayerData(
             DirtyShoeCodec.compress(Arrays.copyOf(legacy, legacy.length + 11))));
@@ -2066,9 +2159,19 @@ class MultiplayerCoreTest {
         current[marker + 17] = 2;
         assertThrows(IOException.class, () -> DirtyShoeCodec.decodePlayerData(DirtyShoeCodec.compress(current)));
         current[marker + 17] = 0;
-        // 恢复粒子标志后定位护甲字段并注入非法值
-        current[marker + 27] = 2;
+        // 从扩展段起点定位雷暴标志并注入非法值
+        current[marker + 37] = 2;
         assertThrows(IOException.class, () -> DirtyShoeCodec.decodePlayerData(DirtyShoeCodec.compress(current)));
+        // 恢复扩展段内的雷暴标志
+        current[marker + 37] = 0;
+        // 在紧随雷暴标志的护甲字段注入非法值
+        current[marker + 38] = 2;
+        assertThrows(IOException.class, () -> DirtyShoeCodec.decodePlayerData(DirtyShoeCodec.compress(current)));
+    }
+
+    // 截断帧必须被拒绝，失败时报告实际帧长
+    private static void assertRejectedSelfState(byte[] frame) {
+        assertThrows(IOException.class, () -> DirtyShoeProtocol.decodeServer(frame), "帧长 " + frame.length);
     }
 
     // 伪造上行压缩包必须在解压时被拦截
@@ -2090,14 +2193,27 @@ class MultiplayerCoreTest {
             DirtyShoeCodec.writeClimate(out, new Climate().snapshot());
             for (int i = 0; i < 3; i++) out.writeDouble(1);
             out.writeBoolean(false);
+            out.writeDouble(0.0);
+            out.writeDouble(0.0);
         }
         state = body.toByteArray();
         assertTrue(DirtyShoeProtocol.decodeServer(state) instanceof SelfState);
+        assertEquals(188, state.length);
+        // 遍历所有非空前缀，包含截断后与旧帧等长的情况
+        for (int removed = 1; removed < state.length; removed++) {
+            // 从完整帧尾部裁去指定字节数
+            assertRejectedSelfState(Arrays.copyOf(state, state.length - removed));
+        }
         assertThrows(IOException.class, () -> DirtyShoeProtocol.decodeServer(Arrays.copyOf(state, state.length + 1)));
-        assertThrows(IOException.class, () -> DirtyShoeProtocol.decodeServer(Arrays.copyOf(state, state.length - 11)));
-        state[state.length - 1] = 2;
+        // 跳过尾部两个临时气候双精度字段，验证显示标志仅接受布尔编码
+        state[state.length - 17] = 2;
         assertThrows(IOException.class, () -> DirtyShoeProtocol.decodeServer(state));
-        state[state.length - 1] = 0;
+        state[state.length - 17] = 0;
+        // 指标与临时气候之前的雷暴标志只接受布尔编码
+        state[state.length - 42] = 2;
+        assertThrows(IOException.class, () -> DirtyShoeProtocol.decodeServer(state));
+        // 从帧尾跳过临时气候、显示标志和指标，恢复雷暴标志
+        state[state.length - 42] = 0;
         // 跳过帧头和气候段开头的连续浮点字段
         state[2 + 6 * Double.BYTES] = 2;
         assertThrows(IOException.class, () -> DirtyShoeProtocol.decodeServer(state));
@@ -2114,13 +2230,15 @@ class MultiplayerCoreTest {
         for (double decay : new double[]{0.003, 0, Double.MIN_VALUE}) {
             settings.rainWetDecay = decay;
             source = new Climate();
-            source.tick(1, false, false, false, 1, 0, 0, true, 0, settings);
-            source.tick(0.1, false, false, false, 0, 0, 0, true, 0, settings);
-            if (decay == 0.003) assertTrue(source.remaining(true) > 0);
+            source.tick(1, false, false, false, false, false, 1, 0, 0, true, 0, settings);
+            source.tick(0.1, false, false, false, false, false, 0, 0, 0, true, 0, settings);
+            // 极小正衰减的时长超出浮点范围时仍保留有限倒计时
+            if (decay == Double.MIN_VALUE) assertEquals(Double.MAX_VALUE, source.remaining(true));
+            else if (decay > 0.0) assertTrue(source.remaining(true) > 0);
             else assertEquals(Climate.Const.PERMANENT, source.remaining(true));
             restored.restore(source.snapshot());
             assertEquals(source.remaining(true), restored.remaining(true));
-            wire = (SelfState) DirtyShoeProtocol.decodeServer(DirtyShoeProtocol.encode(new SelfState(source.snapshot(), 1, 1, 1, true)));
+            wire = (SelfState) DirtyShoeProtocol.decodeServer(DirtyShoeProtocol.encode(new SelfState(source.snapshot(), 1, 1, 1, true, 0.0, 0.0)));
             restored.restore(wire.climate());
             assertEquals(decay, restored.snapshot().rainDecay());
             assertEquals(source.remaining(true), restored.remaining(true));
@@ -2817,8 +2935,8 @@ class MultiplayerCoreTest {
         bridge.inputs.put(id, new DirtyShoeServerCore.PlayerTickInput(
             0.5, 64, 0.5, 0, 0, 0, 0,
             true, false, false, false, false, false, true, false,
-            true, true, 0, 1, 1, 0, 0, 0, bridge.config.rain,
-            true, false, false, false, water, true, false));
+            true, true, 0, 1, 1, 0, 0, 0, bridge.config.rain, bridge.config.actions,
+            true, false, false, false, water, true, false, false));
         core.tick();
         core.saveDirty();
         storage.flushPending();
@@ -2854,5 +2972,479 @@ class MultiplayerCoreTest {
             assertNotEquals(1, input.readInt());
             assertEquals(-1, input.read());
         }
+    }
+
+    // 验证扩展能力帧校验、SelfState 临时气候越界拒绝与普通客户端零额外策略包
+    @Test
+    void featureNegotiationAndScopedStateValidation() throws Exception {
+        byte[] selfFrame;
+        FakeBridge bridge = new FakeBridge();
+        DirtyShoeServerCore core = core(bridge);
+        UUID plain = bridge.add();
+        UUID blood = bridge.add();
+        UUID early = bridge.add();
+        UUID mismatched = bridge.add();
+        Map<DirtyPermission, Boolean> perms = new EnumMap<>(DirtyPermission.class);
+        List<ClientFeaturePolicy> policies;
+        List<String> bloodOnlyHelp;
+        DirtyMessages.Translator tr;
+
+        assertThrows(IOException.class, () -> DirtyShoeProtocol.encode(new ClientFeatures(2)));
+        assertThrows(IOException.class, () -> DirtyShoeProtocol.encode(new ClientFeaturePolicy(2, 1)));
+        assertThrows(IOException.class, () -> DirtyShoeProtocol.encode(new ClientFeaturePolicy(0, -1)));
+        assertThrows(IOException.class, () -> DirtyShoeProtocol.decodeClient(new byte[]{
+            DirtyShoeProtocol.Opcode.CLIENT_FEATURES, 0, 0, 0, 0, 2
+        }));
+        assertThrows(IOException.class, () -> DirtyShoeProtocol.decodeServer(new byte[]{
+            DirtyShoeProtocol.Opcode.CLIENT_FEATURE_POLICY, 0, 0, 0, 0, 0, -1, -1, -1, -1
+        }));
+        for (double badWet : List.of(-0.1, Climate.Const.MAX_WET + 0.1, Double.NaN, Double.POSITIVE_INFINITY)) {
+            assertThrows(IOException.class, () -> DirtyShoeProtocol.encode(
+                new SelfState(new Climate().snapshot(), 1.0, 1.0, 1.0, true, badWet, 0.0)));
+        }
+        for (double badDry : List.of(-0.1, 1.1, Double.NaN, Double.NEGATIVE_INFINITY)) {
+            assertThrows(IOException.class, () -> DirtyShoeProtocol.encode(
+                new SelfState(new Climate().snapshot(), 1.0, 1.0, 1.0, true, 0.0, badDry)));
+        }
+        selfFrame = DirtyShoeProtocol.encode(new SelfState(new Climate().snapshot(), 1.0, 1.0, 1.0, true, 0.5, 0.25));
+        assertEquals(0.5, ((SelfState) DirtyShoeProtocol.decodeServer(selfFrame)).scopedWet());
+        assertEquals(0.25, ((SelfState) DirtyShoeProtocol.decodeServer(selfFrame)).scopedDry());
+
+        for (DirtyPermission p : DirtyPermission.values()) perms.put(p, p == DirtyPermission.HELP);
+        bridge.perms.put(blood, perms);
+        handshake(core, plain, null);
+        assertTrue(bridge.sent.getOrDefault(plain, List.of()).stream().noneMatch(ClientFeaturePolicy.class::isInstance));
+        assertTrue(core.commandHelp(plain));
+        assertTrue(bridge.chats.get(plain).stream().noneMatch(line -> line.contains("bloodcoverage")));
+
+        handshake(core, blood, null);
+        core.onPayload(blood, DirtyShoeProtocol.encode(new ClientFeatures(DirtyShoeProtocol.Feature.BLOOD_COMMANDS)));
+        policies = bridge.sent.get(blood).stream().filter(ClientFeaturePolicy.class::isInstance)
+            .map(ClientFeaturePolicy.class::cast).toList();
+        assertEquals(1, policies.size());
+        assertEquals(DirtyShoeProtocol.Feature.NONE, policies.get(0).allowedFlags());
+        assertEquals(1, policies.get(0).revision());
+        assertTrue(core.commandHelp(blood));
+        assertTrue(bridge.chats.getOrDefault(blood, List.of()).isEmpty());
+
+        perms.put(DirtyPermission.SET, true);
+        core.tick();
+        policies = bridge.sent.get(blood).stream().filter(ClientFeaturePolicy.class::isInstance)
+            .map(ClientFeaturePolicy.class::cast).toList();
+        assertEquals(2, policies.size());
+        assertEquals(DirtyShoeProtocol.Feature.BLOOD_COMMANDS, policies.get(1).allowedFlags());
+        assertEquals(2, policies.get(1).revision());
+        bridge.chats.remove(blood);
+        assertTrue(core.commandHelp(blood));
+        assertEquals(4, bridge.chats.get(blood).size());
+        assertTrue(bridge.chats.get(blood).get(2).contains("bloodcoverage"));
+        assertTrue(bridge.chats.get(blood).get(3).contains("bloodconcentration"));
+
+        perms.put(DirtyPermission.SET, false);
+        core.tick();
+        policies = bridge.sent.get(blood).stream().filter(ClientFeaturePolicy.class::isInstance)
+            .map(ClientFeaturePolicy.class::cast).toList();
+        assertEquals(3, policies.size());
+        assertEquals(DirtyShoeProtocol.Feature.NONE, policies.get(2).allowedFlags());
+        assertEquals(3, policies.get(2).revision());
+        bridge.chats.remove(blood);
+        assertTrue(core.commandHelp(blood));
+        assertTrue(bridge.chats.getOrDefault(blood, List.of()).isEmpty());
+
+        // 早到能力声明在入场握手后生效，失配玩家不得接收策略包
+        bridge.ops.add(early);
+        core.onPayload(early, DirtyShoeProtocol.encode(new ClientFeatures(DirtyShoeProtocol.Feature.BLOOD_COMMANDS)));
+        handshake(core, early, null);
+        policies = bridge.sent.get(early).stream().filter(ClientFeaturePolicy.class::isInstance)
+            .map(ClientFeaturePolicy.class::cast).toList();
+        assertEquals(1, policies.size());
+        assertEquals(DirtyShoeProtocol.Feature.BLOOD_COMMANDS, policies.get(0).allowedFlags());
+
+        core.onPayload(mismatched, DirtyShoeProtocol.encode(new ClientFeatures(DirtyShoeProtocol.Feature.BLOOD_COMMANDS)));
+        core.onPayload(mismatched, foreignHello(DirtyShoeProtocol.Opcode.CLIENT_HELLO, Const.LOWER));
+        core.onPlayerJoin(mismatched);
+        assertTrue(bridge.sent.getOrDefault(mismatched, List.of()).stream().noneMatch(ClientFeaturePolicy.class::isInstance));
+        core.onPlayerLeave(mismatched);
+        core.tick();
+
+        // 验证无 SET 权限时菜单仍可在显式要求时紧接 current/armorcheck 输出血渍指令与文案助手
+        tr = DirtyMessages.translator("en_us");
+        bloodOnlyHelp = DirtyMessages.help(tr, true, p -> p == DirtyPermission.CURRENT, true);
+        assertEquals(3, bloodOnlyHelp.size());
+        assertTrue(bloodOnlyHelp.get(1).contains("bloodcoverage"));
+        assertTrue(bloodOnlyHelp.get(2).contains("bloodconcentration"));
+        assertTrue(DirtyMessages.setBloodCoverage(tr, 0.5).contains("50%"));
+        assertTrue(DirtyMessages.setBloodConcentration(tr, 0.25).contains("25%"));
+        assertTrue(DirtyMessages.noBlood(tr).contains("blood"));
+    }
+
+    // 非法扩展能力标志必须整体拒绝，不得截断成有效能力位
+    @Test
+    void invalidClientFeaturesAreRejectedWithoutTruncation() throws Exception {
+        FakeBridge bridge = new FakeBridge();
+        DirtyShoeServerCore core = core(bridge);
+        UUID early = bridge.add();
+        UUID active = bridge.add();
+
+        bridge.ops.add(early);
+        bridge.ops.add(active);
+        core.onMessage(early, new ClientFeatures(3));
+        handshake(core, early, null);
+        assertTrue(bridge.sent.get(early).stream().noneMatch(ClientFeaturePolicy.class::isInstance));
+        assertTrue(core.commandHelp(early));
+        assertTrue(bridge.chats.get(early).stream().noneMatch(line -> line.contains("bloodcoverage")));
+
+        handshake(core, active, null);
+        bridge.clear();
+        core.onMessage(active, new ClientFeatures(3));
+        assertTrue(bridge.sent.get(active).stream().noneMatch(ClientFeaturePolicy.class::isInstance));
+        assertTrue(core.commandHelp(active));
+        assertTrue(bridge.chats.get(active).stream().noneMatch(line -> line.contains("bloodcoverage")));
+    }
+
+    // 帮助菜单在未认证、异步加载中或策略未成功下发时不得展示血渍扩展指令
+    @Test
+    void commandHelpHidesBloodCommandsUntilPolicyDelivered() throws Exception {
+        FakeBridge bridge = new FakeBridge();
+        AsyncStorage storage = new AsyncStorage();
+        DirtyShoeServerCore core = new DirtyShoeServerCore(bridge, storage);
+        UUID loading = bridge.add();
+        UUID unauth = bridge.add();
+        UUID failed = bridge.add();
+
+        bridge.ops.add(loading);
+        bridge.ops.add(unauth);
+        bridge.ops.add(failed);
+        core.onMessage(loading, new ClientFeatures(DirtyShoeProtocol.Feature.BLOOD_COMMANDS));
+        core.onPlayerJoin(loading);
+        assertTrue(core.commandHelp(loading));
+        assertTrue(bridge.chats.get(loading).stream().noneMatch(line -> line.contains("bloodcoverage")));
+
+        core = core(bridge);
+        core.onMessage(unauth, new ClientFeatures(DirtyShoeProtocol.Feature.BLOOD_COMMANDS));
+        core.onPlayerJoin(unauth);
+        assertTrue(core.commandHelp(unauth));
+        assertTrue(bridge.chats.get(unauth).stream().noneMatch(line -> line.contains("bloodcoverage")));
+
+        core.onMessage(failed, new ClientFeatures(DirtyShoeProtocol.Feature.BLOOD_COMMANDS));
+        bridge.failOpcode = DirtyShoeProtocol.Opcode.CLIENT_FEATURE_POLICY;
+        handshake(core, failed, null);
+        assertTrue(bridge.sent.get(failed).stream().noneMatch(ClientFeaturePolicy.class::isInstance));
+        assertTrue(core.commandHelp(failed));
+        assertTrue(bridge.chats.get(failed).stream().noneMatch(line -> line.contains("bloodcoverage")));
+
+        bridge.failOpcode = 0;
+        core.tick();
+        bridge.chats.remove(failed);
+        assertEquals(1, bridge.sent.get(failed).stream().filter(ClientFeaturePolicy.class::isInstance).count());
+        assertTrue(core.commandHelp(failed));
+        assertTrue(bridge.chats.get(failed).stream().anyMatch(line -> line.contains("bloodcoverage")));
+    }
+
+    // 异步加载超时后挂起回调不得继续持有整份原会话引用
+    @Test
+    void timedOutAsyncLoadDoesNotRetainSession() throws Exception {
+        FakeBridge bridge = new FakeBridge();
+        AsyncStorage storage = new AsyncStorage();
+        DirtyShoeServerCore core = new DirtyShoeServerCore(bridge, storage);
+        UUID id = bridge.add();
+        Field sessionsField = DirtyShoeServerCore.class.getDeclaredField("sessions");
+        Map<?, ?> sessions;
+        WeakReference<Object> sessionRef;
+
+        sessionsField.setAccessible(true);
+        sessions = (Map<?, ?>) sessionsField.get(core);
+        core.onPlayerJoin(id);
+        sessionRef = new WeakReference<>(sessions.get(id));
+        assertNotNull(sessionRef.get());
+        for (int i = 0; i < DirtyShoeServerCore.Const.LOAD_TIMEOUT_TICKS; i++) core.tick();
+        assertEquals(0, core.sessionCount());
+        for (int i = 0; i < 10 && sessionRef.get() != null; i++) {
+            System.gc();
+            Thread.sleep(10L);
+        }
+        assertNull(sessionRef.get());
+        storage.player.complete(PlayerPersistenceData.empty());
+        core.tick();
+        assertEquals(0, core.sessionCount());
+    }
+
+    // 供端到端策略回归测试驱动的轻量客户端会话
+    private static final class TestClientSession extends ClientSessionState {
+        private int features = DirtyShoeProtocol.Feature.BLOOD_COMMANDS;
+        private boolean ready = true;
+        private final List<Message> outbox = new ArrayList<>();
+
+        // 构造声明血渍指令能力的测试客户端会话
+        private TestClientSession(Path dir) {
+            super(new ClientLocalStorage(dir, (msg, err) -> { throw new AssertionError(msg, err); }),
+                new SoilState(1L), new Climate(), new PluginArmorMemory());
+        }
+
+        // 返回通道是否可写
+        @Override
+        protected boolean canSend() {
+            return ready;
+        }
+
+        // 暂存待发送到服务端的消息
+        @Override
+        public boolean send(Message message) {
+            return ready && outbox.add(message);
+        }
+
+        // 无需清理显示缓存
+        @Override
+        protected void resetDisplay() {}
+
+        // 不应触发协议失配警告
+        @Override
+        protected void warnMismatch(int serverProtocol) {
+            throw new AssertionError("Unexpected mismatch: " + serverProtocol);
+        }
+
+        // 声明当前测试配置的可选扩展能力
+        @Override
+        protected int declaredClientFeatures() {
+            return features;
+        }
+
+        // 暴露受保护的策略接收入口供服务端模拟帧调用
+        private void receivePolicy(ClientFeaturePolicy policy) {
+            handleFeaturePolicy(policy);
+        }
+    }
+
+    // 将客户端待发消息送入服务端并把服务端新增策略回放给客户端
+    private static void flushClientPolicy(DirtyShoeServerCore core, FakeBridge bridge, UUID id,
+                                          TestClientSession client, int[] cursor) throws IOException {
+        List<Message> inbox;
+        Message message;
+
+        while (!client.outbox.isEmpty()) {
+            core.onPayload(id, DirtyShoeProtocol.encode(client.outbox.remove(0)));
+        }
+        inbox = bridge.sent.get(id);
+        while (cursor[0] < inbox.size()) {
+            message = inbox.get(cursor[0]++);
+            if (message instanceof ServerHello hello) client.handleServerHello(hello);
+            else if (message instanceof ClientFeaturePolicy policy) client.receivePolicy(policy);
+        }
+        while (!client.outbox.isEmpty()) {
+            core.onPayload(id, DirtyShoeProtocol.encode(client.outbox.remove(0)));
+        }
+        while (cursor[0] < inbox.size()) {
+            message = inbox.get(cursor[0]++);
+            if (message instanceof ServerHello hello) client.handleServerHello(hello);
+            else if (message instanceof ClientFeaturePolicy policy) client.receivePolicy(policy);
+        }
+    }
+
+    // 入场后下个游戏刻前撤销设置权限时，迟到握手必须按实时权限拒绝发错授权
+    @Test
+    void lateClientHelloChecksLiveSetPermission() throws Exception {
+        FakeBridge bridge = new FakeBridge();
+        DirtyShoeServerCore core = core(bridge);
+        UUID id = bridge.add();
+        Map<DirtyPermission, Boolean> perms = new EnumMap<>(DirtyPermission.class);
+        List<ClientFeaturePolicy> policies;
+
+        for (DirtyPermission p : DirtyPermission.values()) {
+            perms.put(p, p == DirtyPermission.HELP || p == DirtyPermission.SET);
+        }
+        bridge.perms.put(id, perms);
+        core.onPayload(id, DirtyShoeProtocol.encode(new ClientFeatures(DirtyShoeProtocol.Feature.BLOOD_COMMANDS)));
+        core.onPlayerJoin(id);
+        assertFalse(core.isAuthenticated(id));
+        perms.put(DirtyPermission.SET, false);
+        core.onPayload(id, DirtyShoeProtocol.encode(new ClientHello(DirtyShoeProtocol.Const.PROTOCOL_VERSION, null)));
+        assertTrue(core.isAuthenticated(id));
+        policies = bridge.sent.get(id).stream().filter(ClientFeaturePolicy.class::isInstance)
+            .map(ClientFeaturePolicy.class::cast).toList();
+        assertEquals(1, policies.size());
+        assertEquals(DirtyShoeProtocol.Feature.NONE, policies.get(0).allowedFlags());
+        bridge.chats.remove(id);
+        assertTrue(core.commandHelp(id));
+        assertTrue(bridge.chats.getOrDefault(id, List.of()).stream().noneMatch(line -> line.contains("bloodcoverage")));
+    }
+
+    // 上行持续阻塞时仍要通过恢复的下行撤销旧授权
+    @Test
+    void channelRebuildWithBlockedUplinkRevokesStaleGrant() throws Exception {
+        int revision;
+        int[] cursor = {0};
+        FakeBridge bridge = new FakeBridge();
+        DirtyShoeServerCore core = core(bridge);
+        UUID id = bridge.add();
+        Map<DirtyPermission, Boolean> perms = new EnumMap<>(DirtyPermission.class);
+        TestClientSession client = new TestClientSession(temp.resolve("blocked-uplink"));
+        ClientFeaturePolicy policy;
+
+        perms.put(DirtyPermission.SET, true);
+        bridge.perms.put(id, perms);
+        core.onPlayerJoin(id);
+        flushClientPolicy(core, bridge, id, client, cursor);
+        assertTrue(client.hasAllowedFeature(DirtyShoeProtocol.Feature.BLOOD_COMMANDS));
+        revision = client.featurePolicyRevision();
+
+        client.ready = false;
+        bridge.cannotSend.add(id);
+        core.channelChanged(id, false);
+        perms.put(DirtyPermission.SET, false);
+        core.tick();
+        bridge.cannotSend.remove(id);
+        core.channelChanged(id, true);
+        for (int i = 0; i < 3; i++) {
+            core.tick();
+            flushClientPolicy(core, bridge, id, client, cursor);
+        }
+
+        policy = bridge.last(id, ClientFeaturePolicy.class);
+        assertEquals(DirtyShoeProtocol.Feature.NONE, policy.allowedFlags());
+        assertTrue(policy.revision() > revision);
+        assertEquals(policy.revision(), client.featurePolicyRevision());
+        assertFalse(client.ready);
+        assertFalse(client.hasAllowedFeature(DirtyShoeProtocol.Feature.BLOOD_COMMANDS));
+    }
+
+    // 通道重建期间撤权后客户端恢复应答，服务端仍须准确补发撤权策略
+    @Test
+    void channelRebuildDeliversPendingRevocationAfterClientRecovers() throws Exception {
+        int[] cursor = {0};
+        FakeBridge bridge = new FakeBridge();
+        DirtyShoeServerCore core = core(bridge);
+        UUID id = bridge.add();
+        Map<DirtyPermission, Boolean> perms = new EnumMap<>(DirtyPermission.class);
+        TestClientSession client = new TestClientSession(temp.resolve("client-rebuild"));
+
+        for (DirtyPermission p : DirtyPermission.values()) {
+            perms.put(p, p == DirtyPermission.HELP || p == DirtyPermission.SET);
+        }
+        bridge.perms.put(id, perms);
+        core.onPlayerJoin(id);
+        flushClientPolicy(core, bridge, id, client, cursor);
+        assertTrue(core.isAuthenticated(id));
+        assertTrue(client.hasAllowedFeature(DirtyShoeProtocol.Feature.BLOOD_COMMANDS));
+
+        // 通道重建期间客户端暂无法回复握手，此时服务端撤销设置权限
+        client.ready = false;
+        core.channelChanged(id, false);
+        perms.put(DirtyPermission.SET, false);
+        core.tick();
+        assertTrue(client.hasAllowedFeature(DirtyShoeProtocol.Feature.BLOOD_COMMANDS));
+
+        // 通道恢复后重新完成握手与能力声明，客户端必须收到撤权策略
+        client.ready = true;
+        core.channelChanged(id, true);
+        flushClientPolicy(core, bridge, id, client, cursor);
+        assertTrue(core.isAuthenticated(id));
+        assertFalse(client.hasAllowedFeature(DirtyShoeProtocol.Feature.BLOOD_COMMANDS));
+    }
+
+    // 同游戏刻重复或交替上报能力声明被合并防放大，且下个游戏刻收敛到最新授权
+    @Test
+    void repeatedClientFeaturesCoalesceWithinSameTickAndConvergeNextTick() throws Exception {
+        int sentPolicies;
+        FakeBridge bridge = new FakeBridge();
+        DirtyShoeServerCore core = core(bridge);
+        UUID id = bridge.add();
+        Map<DirtyPermission, Boolean> perms = new EnumMap<>(DirtyPermission.class);
+        ClientFeaturePolicy latest;
+
+        for (DirtyPermission p : DirtyPermission.values()) {
+            perms.put(p, p == DirtyPermission.HELP || p == DirtyPermission.SET);
+        }
+        bridge.perms.put(id, perms);
+        handshake(core, id, null);
+        bridge.clear();
+        bridge.setPermissionReads = 0;
+
+        for (int i = 0; i < 40; i++) {
+            // 根据最低位交替声明和撤回能力，验证同刻策略合并
+            core.onPayload(id, DirtyShoeProtocol.encode(new ClientFeatures(
+                (i & 1) == 1 ? DirtyShoeProtocol.Feature.BLOOD_COMMANDS : DirtyShoeProtocol.Feature.NONE)));
+        }
+        assertEquals(1, bridge.setPermissionReads);
+        assertEquals(1, bridge.count(id, ClientFeaturePolicy.class));
+        assertEquals(DirtyShoeProtocol.Feature.BLOOD_COMMANDS, bridge.last(id, ClientFeaturePolicy.class).allowedFlags());
+
+        core.tick();
+        bridge.clear();
+        bridge.setPermissionReads = 0;
+        for (int i = 0; i < 40; i++) {
+            core.onPayload(id, DirtyShoeProtocol.encode(new ClientFeatures(DirtyShoeProtocol.Feature.BLOOD_COMMANDS)));
+        }
+        assertEquals(0, bridge.setPermissionReads);
+        assertEquals(0, bridge.count(id, ClientFeaturePolicy.class));
+
+        perms.put(DirtyPermission.SET, false);
+        core.tick();
+        sentPolicies = bridge.count(id, ClientFeaturePolicy.class);
+        latest = bridge.last(id, ClientFeaturePolicy.class);
+        assertEquals(1, sentPolicies);
+        assertEquals(DirtyShoeProtocol.Feature.NONE, latest.allowedFlags());
+    }
+
+    // 同游戏刻内能力声明从启用撤回再恢复后，下一游戏刻服务端须递增修订号重新下发授权
+    @Test
+    void sameTickFeatureBounceReconvergesPolicyNextTick() throws Exception {
+        int[] cursor = {0};
+        FakeBridge bridge = new FakeBridge();
+        DirtyShoeServerCore core = core(bridge);
+        UUID id = bridge.add();
+        Map<DirtyPermission, Boolean> perms = new EnumMap<>(DirtyPermission.class);
+        TestClientSession client = new TestClientSession(temp.resolve("client-bounce"));
+        ClientFeaturePolicy latest;
+
+        for (DirtyPermission p : DirtyPermission.values()) {
+            perms.put(p, p == DirtyPermission.HELP || p == DirtyPermission.SET);
+        }
+        bridge.perms.put(id, perms);
+        core.onPlayerJoin(id);
+        flushClientPolicy(core, bridge, id, client, cursor);
+        assertTrue(core.isAuthenticated(id));
+        assertTrue(client.hasAllowedFeature(DirtyShoeProtocol.Feature.BLOOD_COMMANDS));
+        assertEquals(1, client.featurePolicyRevision());
+
+        // 同一服务端游戏刻内撤回后再立即恢复能力，客户端先收敛为未授权
+        bridge.clear();
+        cursor[0] = 0;
+        client.features = DirtyShoeProtocol.Feature.NONE;
+        client.sendClientFeaturesIfNeeded();
+        assertFalse(client.hasAllowedFeature(DirtyShoeProtocol.Feature.BLOOD_COMMANDS));
+        client.features = DirtyShoeProtocol.Feature.BLOOD_COMMANDS;
+        client.sendClientFeaturesIfNeeded();
+        flushClientPolicy(core, bridge, id, client, cursor);
+        assertEquals(0, bridge.count(id, ClientFeaturePolicy.class));
+        assertFalse(client.hasAllowedFeature(DirtyShoeProtocol.Feature.BLOOD_COMMANDS));
+
+        // 下一游戏刻服务端应递增修订号重新授予能力并让客户端恢复授权
+        core.tick();
+        flushClientPolicy(core, bridge, id, client, cursor);
+        latest = bridge.last(id, ClientFeaturePolicy.class);
+        assertEquals(new ClientFeaturePolicy(DirtyShoeProtocol.Feature.BLOOD_COMMANDS, 2), latest);
+        assertTrue(client.hasAllowedFeature(DirtyShoeProtocol.Feature.BLOOD_COMMANDS));
+        assertEquals(2, client.featurePolicyRevision());
+    }
+
+    // 帮助菜单展示血渍指令时只查询一次设置权限
+    @Test
+    void commandHelpQueriesSetPermissionOnce() throws Exception {
+        FakeBridge bridge = new FakeBridge();
+        DirtyShoeServerCore core = core(bridge);
+        UUID id = bridge.add();
+        Map<DirtyPermission, Boolean> perms = new EnumMap<>(DirtyPermission.class);
+
+        for (DirtyPermission p : DirtyPermission.values()) {
+            perms.put(p, p == DirtyPermission.HELP || p == DirtyPermission.SET);
+        }
+        bridge.perms.put(id, perms);
+        handshake(core, id, null);
+        core.onPayload(id, DirtyShoeProtocol.encode(new ClientFeatures(DirtyShoeProtocol.Feature.BLOOD_COMMANDS)));
+        bridge.clear();
+        bridge.setPermissionReads = 0;
+        assertTrue(core.commandHelp(id));
+        assertEquals(1, bridge.setPermissionReads);
+        assertTrue(bridge.chats.get(id).stream().anyMatch(line -> line.contains("bloodcoverage")));
     }
 }

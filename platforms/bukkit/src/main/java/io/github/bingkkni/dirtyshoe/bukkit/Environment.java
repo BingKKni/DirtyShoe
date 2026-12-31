@@ -4,11 +4,14 @@ import io.github.bingkkni.dirtyshoe.core.physics.LegKinematics.Cell;
 import io.github.bingkkni.dirtyshoe.core.physics.LegKinematics.Medium;
 import io.github.bingkkni.dirtyshoe.core.physics.LegKinematics;
 import io.github.bingkkni.dirtyshoe.core.physics.MediumContact;
+import io.github.bingkkni.dirtyshoe.core.physics.PlayerSimulation;
+import io.github.bingkkni.dirtyshoe.core.server.DirtyShoeServerCore;
 import io.github.bingkkni.dirtyshoe.core.storage.DirtyShoeConfig;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.function.Supplier;
 import org.bukkit.Bukkit;
 import org.bukkit.HeightMap;
 import org.bukkit.Keyed;
@@ -19,6 +22,7 @@ import org.bukkit.World;
 import org.bukkit.block.Block;
 import org.bukkit.block.data.BlockData;
 import org.bukkit.block.data.Levelled;
+import org.bukkit.block.data.Lightable;
 import org.bukkit.block.data.Waterlogged;
 import org.bukkit.block.data.type.Snow;
 
@@ -37,18 +41,36 @@ final class Environment {
     }
 
     private final DirtyShoeConfig config;
+    private final Supplier<DirtyShoeServerCore> coreSupplier;
     private final Map<Material, Double> factors = new HashMap<>();
 
     // 重载时连同缓存整体替换
     Environment(DirtyShoeConfig config) {
-        this.config = config;
+        this(config, () -> null);
     }
 
-    // 只在首次遇到材质时遍历已注册方块标签
+    // 绑定配置与可选的服务端核心以接入公开 API 环境规则
+    Environment(DirtyShoeConfig config, Supplier<DirtyShoeServerCore> coreSupplier) {
+        this.config = config;
+        this.coreSupplier = coreSupplier;
+    }
+
+    // 清空静态方块倍率缓存以立即生效 API 覆写变化
+    void clearCache() {
+        factors.clear();
+    }
+
+    // 优先命中公开 API 静态方块覆写，否则首次遇到材质时遍历已注册方块标签
     private double factor(Material material) {
         String id = material.getKey().toString();
+        Double override;
+        DirtyShoeServerCore active = coreSupplier.get();
         List<String> tags = new ArrayList<>();
 
+        override = active == null ? null : active.customGroundFactor(id);
+        if (override != null && Double.isFinite(override)) {
+            return Math.max(0.0, Math.min(PlayerSimulation.RuntimeModifiers.Const.MAX_DIRT_MULTIPLIER, override));
+        }
         if (!config.blocks.containsKey(id)) {
             for (Tag<Material> tag : Bukkit.getTags(Tag.REGISTRY_BLOCKS, Material.class)) {
                 if (tag.isTagged(material)) tags.add(tag.getKey().toString());
@@ -129,12 +151,15 @@ final class Environment {
     // 不为边界采样加载新区块
     void fill(World world, int x, int y, int z, Cell out) {
         int level;
+        int defaultColor;
         boolean lava;
+        boolean defaultDirty;
         Block block;
         Block above;
         Material type;
         BlockData data;
         String biome;
+        DirtyShoeServerCore active;
 
         // 将方块横坐标映射为区块坐标
         if (y < world.getMinHeight() || y >= world.getMaxHeight() || !world.isChunkLoaded(x >> 4, z >> 4)) return;
@@ -142,6 +167,11 @@ final class Environment {
         type = block.getType();
         if (type.isAir()) return;
         data = block.getBlockData();
+        if (type == Material.FIRE || type == Material.SOUL_FIRE
+                || (type == Material.CAMPFIRE || type == Material.SOUL_CAMPFIRE) && data instanceof Lightable lit && lit.isLit()) {
+            out.setFire(y);
+            return;
+        }
         if (type == Material.POWDER_SNOW) {
             out.powderSnow = true;
             // 细雪占满整格
@@ -173,10 +203,17 @@ final class Environment {
         }
         if (lava) return;
         biome = biome(block.getBiome());
-        if (config.dirtyWaterBiomes.contains(biome)) {
+        defaultDirty = config.dirtyWaterBiomes.contains(biome);
+        defaultColor = defaultDirty
+            ? (biome.equals("minecraft:mangrove_swamp") ? Const.MANGROVE : MediumContact.Const.DEFAULT_WATER_COLOR) : 0;
+        active = coreSupplier.get();
+        if (active != null && active.hasWaterRules()) {
+            active.applyWaterDecision(BukkitBridge.semanticDimension(world), world.getUID().toString(),
+                x, y, z, defaultDirty, defaultColor, out);
+        } else if (defaultDirty) {
             // 浑水同时参与普通水接触和染色
             out.fluid |= Medium.DIRTY_WATER;
-            out.waterColor = biome.equals("minecraft:mangrove_swamp") ? Const.MANGROVE : MediumContact.Const.DEFAULT_WATER_COLOR;
+            out.waterColor = defaultColor;
         }
     }
 }

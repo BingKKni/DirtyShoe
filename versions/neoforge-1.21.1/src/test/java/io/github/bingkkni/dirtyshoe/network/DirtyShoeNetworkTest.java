@@ -135,33 +135,50 @@ final class DirtyShoeNetworkTest {
     @Test
     void routeByActualPacketFlow() throws IOException, ReflectiveOperationException {
         byte[] oversized = new byte[DirtyShoeProtocol.Const.MAX_C2S_BYTES];
+        byte[] expectedHello;
+        byte[] expectedPolicy;
         DirtyShoePayload client = new DirtyShoePayload(DirtyShoeProtocol.encode(
             new DirtyShoeProtocol.ClientHello(DirtyShoeProtocol.Const.PROTOCOL_VERSION, null)));
+        DirtyShoePayload features = new DirtyShoePayload(DirtyShoeProtocol.encode(
+            new DirtyShoeProtocol.ClientFeatures(DirtyShoeProtocol.Feature.BLOOD_COMMANDS)));
         DirtyShoePayload server = new DirtyShoePayload(DirtyShoeProtocol.encode(
             new DirtyShoeProtocol.ServerHello(DirtyShoeProtocol.Const.PROTOCOL_VERSION)));
+        DirtyShoePayload policy = new DirtyShoePayload(DirtyShoeProtocol.encode(
+            new DirtyShoeProtocol.ClientFeaturePolicy(DirtyShoeProtocol.Feature.BLOOD_COMMANDS, 1)));
         ServerCommonPacketListener sender;
         ClientPayloadContext receiver;
         IPayloadHandler<DirtyShoePayload> handler = registeredHandler();
         AtomicReference<Connection> received = new AtomicReference<>();
+        AtomicReference<byte[]> receivedBytes = new AtomicReference<>();
 
+        expectedHello = server.data().clone();
+        expectedPolicy = policy.data().clone();
         try (var upstream = new TestConnection(PacketFlow.SERVERBOUND); var downstream = new TestConnection(PacketFlow.CLIENTBOUND)) {
             sender = (ServerCommonPacketListener) upstream.listener;
             receiver = new ClientPayloadContext((ClientCommonPacketListener) downstream.listener, DirtyShoePayload.TYPE.id());
             assertEquals(Integer.toString(DirtyShoeProtocol.Const.PROTOCOL_VERSION), ChannelAttributes.getPayloadSetup(upstream).getChannel(ConnectionProtocol.PLAY, DirtyShoePayload.TYPE.id()).chosenVersion());
             ClientPacketDispatch.register((connection, bytes) -> {
-                assertArrayEquals(server.data(), bytes);
                 assertTrue(received.compareAndSet(null, connection));
+                assertTrue(receivedBytes.compareAndSet(null, bytes));
             });
             oversized[0] = DirtyShoeProtocol.Opcode.CLIENT_HELLO;
             NetworkRegistry.handleModdedPayload(sender, new DirtyShoePayload(oversized).toVanillaServerbound());
             NetworkRegistry.handleModdedPayload(sender, server.toVanillaServerbound());
+            NetworkRegistry.handleModdedPayload(sender, policy.toVanillaServerbound());
             handler.handle(client, receiver);
+            handler.handle(features, receiver);
             assertNull(received.get());
+            assertNull(receivedBytes.get());
             assertEquals(0, upstream.playerReads);
             NetworkRegistry.handleModdedPayload(sender, client.toVanillaServerbound());
-            assertEquals(1, upstream.playerReads);
+            NetworkRegistry.handleModdedPayload(sender, features.toVanillaServerbound());
+            assertEquals(2, upstream.playerReads);
             handler.handle(server, receiver);
+            assertSame(downstream, received.getAndSet(null));
+            assertArrayEquals(expectedHello, receivedBytes.getAndSet(null));
+            handler.handle(policy, receiver);
             assertSame(downstream, received.get());
+            assertArrayEquals(expectedPolicy, receivedBytes.get());
         } finally {
             ClientPacketDispatch.register((connection, bytes) -> {});
         }

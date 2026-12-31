@@ -5,7 +5,7 @@ import net.minecraft.client.gui.screens.Screen;
 import net.minecraft.network.chat.Component;
 
 // 对接本代客户端入口与维度标识
-abstract class ConfigScreenBase extends Screen {
+abstract class ConfigScreenBase extends ConfigTabScreen {
     final GroundRules rules = ClientRuntime.configRules();
 
     // 标题由共用配置界面提供

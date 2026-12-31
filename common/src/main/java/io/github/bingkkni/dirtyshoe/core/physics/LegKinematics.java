@@ -87,8 +87,17 @@ public final class LegKinematics {
         public double fluidTop;
         public double fluidInset;
         public double snowTop;
+        public double fireTop;
+        public boolean fire;
         public boolean snow;
         public boolean powderSnow;
+
+        // 火焰与点燃的营火均按整格火焰高度判定
+        public void setFire(int by) {
+            fire = true;
+            // 将火格顶面换算为世界高度
+            fireTop = by + 1.0;
+        }
 
         // 重置槽位为空气无接触状态
         public void reset() {
@@ -97,6 +106,8 @@ public final class LegKinematics {
             fluidTop = 0.0;
             fluidInset = 0.0;
             waterColor = MediumContact.Const.DEFAULT_WATER_COLOR;
+            fire = false;
+            fireTop = 0.0;
             snow = false;
             powderSnow = false;
             snowTop = 0.0;
@@ -161,6 +172,7 @@ public final class LegKinematics {
             double edge;
             MediumContact result = null;
             Cell cell;
+            Cell fireCell;
 
             // 槽位对象可以复用，世界和方块状态只能在本次采样中命中
             size = cursor = 0;
@@ -189,6 +201,14 @@ public final class LegKinematics {
                 // 液体按真实像素高度判定，只有跨格时才需要另查方块
                 probeY = floor(y);
                 if (probeY != by) cell = lookupCell(bx, probeY, bz, lookup);
+                // 火焰复用流体采样开关，但不参与飞溅扩展
+                // 整格边界上的像素也可能恰好落在下方火焰顶面
+                fireCell = !cell.fire && y == probeY ? lookupCell(bx, probeY - 1, bz, lookup) : cell;
+                if (fireCell.fire && y <= fireCell.fireTop) {
+                    if (result == null) result = new MediumContact();
+                    result.fire[i] = true;
+                    result.hasFire = true;
+                }
                 if (!insideFluid(cell, x, y, z, bx, bz, cell.fluidTop)) {
                     // 向下探测飞溅带所在方块
                     by = floor(y - splash);

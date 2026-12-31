@@ -45,6 +45,11 @@ public final class GroundRules {
         return config.dirtyWaterBiomes;
     }
 
+    // 获取配置中的动作清洗与浸染倍率设置
+    public DirtyShoeConfig.ActionSettings actions() {
+        return config.actions;
+    }
+
     // 为主菜单和世界内配置界面创建隔离草稿
     ConfigEditorModel editor() {
         return new ConfigEditorModel(config);

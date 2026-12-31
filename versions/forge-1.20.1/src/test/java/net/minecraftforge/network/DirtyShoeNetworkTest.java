@@ -204,7 +204,11 @@ final class DirtyShoeNetworkTest {
         assertThrows(IllegalArgumentException.class, () -> DirtyShoeNetwork.sendToPlayer(null, oversized));
         assertThrows(IllegalArgumentException.class, () -> DirtyShoeNetwork.sendToPlayer(null, allowed));
         assertNull(dispatch(NetworkDirection.PLAY_TO_SERVER, new byte[] { DirtyShoeProtocol.Opcode.SERVER_HELLO, 0 }).pending);
+        assertNull(dispatch(NetworkDirection.PLAY_TO_SERVER, new byte[] { DirtyShoeProtocol.Opcode.CLIENT_FEATURE_POLICY, 0 }).pending);
         assertNull(dispatch(NetworkDirection.PLAY_TO_CLIENT, new byte[] { DirtyShoeProtocol.Opcode.CLIENT_HELLO, 0 }).pending);
+        assertNull(dispatch(NetworkDirection.PLAY_TO_CLIENT, new byte[] { DirtyShoeProtocol.Opcode.CLIENT_FEATURES, 0 }).pending);
+        assertNotNull(dispatch(NetworkDirection.PLAY_TO_SERVER, new byte[] { DirtyShoeProtocol.Opcode.CLIENT_FEATURES, 0 }).pending);
+        assertNotNull(dispatch(NetworkDirection.PLAY_TO_CLIENT, new byte[] { DirtyShoeProtocol.Opcode.CLIENT_FEATURE_POLICY, 0 }).pending);
         assertNull(dispatch(NetworkDirection.PLAY_TO_CLIENT, new byte[] { DirtyShoeProtocol.Opcode.SERVER_HELLO, -1 }).pending);
         assertNull(dispatch(NetworkDirection.PLAY_TO_SERVER, new byte[1]).pending);
         assertNull(dispatch(NetworkDirection.PLAY_TO_CLIENT, new byte[1]).pending);

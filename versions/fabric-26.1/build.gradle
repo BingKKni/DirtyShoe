@@ -14,6 +14,7 @@ sourceSets {
             rootProject.file('versions/mc-server-common/src/main/java'),
             rootProject.file('versions/mc-server-common/src/brigadier/java'),
             rootProject.file('versions/mc-client-common/src/main/java'),
+            rootProject.file('versions/mc-client-common/src/tabs/java'),
             rootProject.file('versions/mc-client-common/src/modern/java'),
             rootProject.file('versions/mc-client-common/src/screen/java'),
             rootProject.file('versions/fabric-26-common/src/main/java'),

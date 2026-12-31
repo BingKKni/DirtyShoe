@@ -3,7 +3,7 @@
   "id": "dirtyshoe",
   "version": "${version}",
   "name": "DirtyShoe",
-  "description": "Simulates natural dust and stain buildup on feet, legs, and armor, washed away by water and snow. Type /dirtyshoe for commands.",
+  "description": "Simulates dust buildup on feet and leg armor and washing by water and snow.",
   "authors": ["BingKKni"],
   "environment": "*",
   "entrypoints": { "modmenu": ["io.github.bingkkni.dirtyshoe.client.ModMenuIntegration"], "main": ["io.github.bingkkni.dirtyshoe.DirtyShoeMod"], "client": ["io.github.bingkkni.dirtyshoe.DirtyShoeClient"] },

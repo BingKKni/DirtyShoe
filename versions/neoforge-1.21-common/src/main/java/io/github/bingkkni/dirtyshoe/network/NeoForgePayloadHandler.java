@@ -31,8 +31,9 @@ final class NeoForgePayloadHandler {
     // 操作码仅用于选择编解码容量，不能作为消息的实际来源
     private static PacketFlow flow(int opcode) {
         return switch (opcode) {
-            case Opcode.CLIENT_HELLO, Opcode.SKIN_UPDATE -> PacketFlow.SERVERBOUND;
-            case Opcode.SERVER_HELLO, Opcode.SELF_STATE, Opcode.REMOTE_VISUAL, Opcode.REMOTE_CLEAR -> PacketFlow.CLIENTBOUND;
+            case Opcode.CLIENT_HELLO, Opcode.SKIN_UPDATE, Opcode.CLIENT_FEATURES -> PacketFlow.SERVERBOUND;
+            case Opcode.SERVER_HELLO, Opcode.SELF_STATE, Opcode.REMOTE_VISUAL, Opcode.REMOTE_CLEAR,
+                Opcode.CLIENT_FEATURE_POLICY -> PacketFlow.CLIENTBOUND;
             default -> null;
         };
     }
@@ -71,7 +72,7 @@ final class NeoForgePayloadHandler {
     // 本地连接可能不经过编解码器，入队前仍按实际方向校验帧头和长度
     private static boolean valid(byte[] data, PacketFlow flow) {
         if (data == null || data.length < Const.HEADER_BYTES || Byte.toUnsignedInt(data[1]) > DirtyShoeProtocol.Const.COMPRESS_ON) return false;
-        if (flow(data[0]) != flow) return false;
+        if (flow(Byte.toUnsignedInt(data[0])) != flow) return false;
         return flow == PacketFlow.SERVERBOUND
             ? data.length < DirtyShoeProtocol.Const.MAX_C2S_BYTES
             : data.length <= DirtyShoeCodec.Const.MAX_ENCODED_BYTES;

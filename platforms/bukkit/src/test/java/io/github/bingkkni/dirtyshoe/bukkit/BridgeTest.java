@@ -14,6 +14,7 @@ import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
 import java.util.logging.Logger;
@@ -27,6 +28,7 @@ import org.bukkit.event.player.PlayerCommandSendEvent;
 import org.bukkit.persistence.PersistentDataContainer;
 import org.bukkit.persistence.PersistentDataType;
 import org.bukkit.plugin.Plugin;
+import org.yaml.snakeyaml.Yaml;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
@@ -36,6 +38,7 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.eq;
@@ -71,6 +74,90 @@ class BridgeTest {
         when(player.getUniqueId()).thenReturn(id);
         when(player.isOnline()).thenReturn(true);
         when(player.getLocale()).thenReturn("zh_cn");
+    }
+
+    // 已生成的主模板跟随客户端语言，管理员覆写与分语言模板保持原文
+    @Test
+    void upgradeMessages() throws IOException {
+        Path main = directory.resolve("messages.yml");
+        String key = "dirtyshoe.command.invalid_level";
+        Yaml yaml = new Yaml();
+        Map<String, String> legacy = Map.of(
+            "dirtyshoe.command.invalid_level", "§cLevel must be an integer between 0 and 255.",
+            "dirtyshoe.command.invalid_duration", "§cEnter a non-negative whole number of seconds (0 clears the effect) or infinity.",
+            "dirtyshoe.command.targets_result", "§fApplied to §a%1$s§f players; skipped §e%2$s§f unavailable/dead, §e%3$s§f without dirt.",
+            "dirtyshoe.command.targets_failed", "§cNo players changed; skipped %2$s unavailable/dead, %3$s without dirt.",
+            "dirtyshoe.command.save_failed", "§cFailed to save configuration; please check write permissions for plugins/DirtyShoe/config.yml.",
+            "dirtyshoe.menu.effect", "Set Wet/Dry (0 to clear)",
+            "dirtyshoe.menu.effect_arg", "<seconds|infinity>"
+        );
+        Map<String, String> messages = yaml.load(Files.readString(main));
+        Settings settings;
+
+        messages.putAll(legacy);
+        Files.writeString(main, yaml.dump(messages));
+        settings = Settings.read(directory);
+        assertEquals("follow_client", settings.physics().messageMode);
+        for (String locale : List.of("zh_cn", "en_us")) {
+            for (String name : legacy.keySet()) {
+                assertEquals(ServerI18n.tr(locale, name), settings.messages().format(locale, name), name);
+            }
+        }
+        messages.put(key, legacy.get(key) + "!");
+        Files.writeString(main, yaml.dump(messages));
+        Files.writeString(Files.createDirectory(directory.resolve("lang")).resolve("zh_cn.yml"), yaml.dump(legacy));
+        settings = Settings.read(directory);
+        assertEquals(messages.get(key), settings.messages().format("en_us", key));
+        assertEquals(legacy.get(key), settings.messages().format("zh_cn", key));
+    }
+
+    // 省略动作子项可升级，显式空值在所有层级均非法
+    @Test
+    void rejectExplicitNulls() throws IOException {
+        Path config = directory.resolve("config.yml");
+
+        Files.writeString(config, "actions: {lavaWash: 2}");
+        assertEquals(1.0, Settings.read(directory).physics().actions.sprintDirt);
+        for (String input : List.of("actions: null", "actions: {sprintDirt: null}", "armorCheck: ~",
+                "storage: {type: null}", "redis: {enabled: null}", "dirtyWaterBiomes: [null]", "blocks: {stone: null}")) {
+            Files.writeString(config, input);
+            assertThrows(IllegalArgumentException.class, () -> Settings.read(directory), input);
+        }
+    }
+
+    // 插件模板与共享默认翻译逐项一致，旧配置和完整倍率均可加载
+    @Test
+    void actionSettingsAndMessages() throws IOException {
+        Path config = directory.resolve("config.yml");
+        Yaml yaml = new Yaml();
+        Map<String, Object> values = yaml.load(Files.readString(config));
+        Map<String, String> messages = yaml.load(Files.readString(directory.resolve("messages.yml")));
+        Settings settings;
+
+        assertEquals(56, messages.size());
+        messages.forEach((key, value) -> assertEquals(ServerI18n.tr("en_us", key), value, key));
+        settings = Settings.read(directory);
+        assertEquals(0.4, settings.physics().dimensionClimate("minecraft:the_end").dry);
+        assertEquals(0.65, settings.physics().dimensionClimate("minecraft:the_nether").dry);
+        assertEquals(0.005, settings.physics().rain.rainWetGain);
+        assertEquals(0.01, settings.physics().rain.thunderWetGain);
+        assertEquals(0.75, settings.physics().rain.rainWetCap);
+        assertEquals(0.75, settings.physics().rain.thunderWetCap);
+        assertEquals(1, settings.physics().actions.fireWash);
+        assertEquals(14, ((Map<?, ?>) values.get("actions")).size());
+        assertEquals(1.0, Settings.read(directory).physics().actions.waterWalkWash);
+        Files.writeString(config, "armorCheck: true\n");
+        assertEquals(1.0, Settings.read(directory).physics().actions.sprintDirt);
+        Files.writeString(config, "actions: {dryJumpShake: 200, sprintDirt: 0, lavaWash: 1000, fireWash: 777}\n");
+        settings = Settings.read(directory);
+        assertEquals(200, settings.physics().actions.dryJumpShake);
+        assertEquals(0, settings.physics().actions.sprintDirt);
+        assertEquals(1000, settings.physics().actions.lavaWash);
+        assertEquals(777, settings.physics().actions.fireWash);
+        for (String rule : List.of("dryJumpShake: 201", "sprintDirt: -1", "lavaWash: 1001", "fireWash: 1001", "snowWash: '1'", "unknown: 1")) {
+            Files.writeString(config, "actions: {" + rule + "}\n");
+            assertThrows(IllegalArgumentException.class, () -> Settings.read(directory));
+        }
     }
 
     // 原版选择器与精确名字均交由平台解析，授权必须在整组修改前完成

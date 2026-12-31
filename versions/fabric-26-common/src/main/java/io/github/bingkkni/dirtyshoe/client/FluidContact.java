@@ -38,7 +38,7 @@ public final class FluidContact {
         PoseStack pose;
 
         if (p == null || mc.level == null) return MediumContact.Const.EMPTY;
-        checkFluid = p.isInWater() || p.isInLava() || ContactGrid.hasWaterCauldronNearby(mc.level, p.getBoundingBox());
+        checkFluid = p.isInWater() || p.isInLava() || ContactGrid.hasFireOrCauldronNearby(mc.level, p.getBoundingBox());
         checkSnow = !p.isSpectator() && (p.isInPowderSnow || ContactGrid.hasSnowNearby(mc.level, p.getBoundingBox()));
         if (!checkFluid && !checkSnow) return MediumContact.Const.EMPTY;
         if (!(mc.getEntityRenderDispatcher().getRenderer(p) instanceof AvatarRenderer avatar)) return MediumContact.Const.EMPTY;

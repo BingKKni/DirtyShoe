@@ -148,7 +148,8 @@ public final class DirtyShoeEngine implements AutoCloseable {
             player.getX(), player.getY(), player.getZ(),
             player.onGround(), false, player.isSprinting(), player.isSwimming(),
             player.isSpectator(), canMove, leftOuter, rightOuter,
-            groundFactor, rainLevel, dimension.wet, dimension.dry, rules.config.rain, dirtRateMultiplier, currentContact
+            groundFactor, rainLevel, dimension.wet, dimension.dry, rules.config.rain, rules.config.actions,
+            dirtRateMultiplier, currentContact, player.isOnFire(), PlayerSimulation.RuntimeModifiers.Const.NONE
         ));
         contact = simulation.contact;
         inWater = simulation.inWater;

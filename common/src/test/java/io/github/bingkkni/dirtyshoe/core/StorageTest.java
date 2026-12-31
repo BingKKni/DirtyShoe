@@ -1,5 +1,6 @@
 package io.github.bingkkni.dirtyshoe.core;
 
+import io.github.bingkkni.dirtyshoe.core.storage.DirtyShoeConfig.RainSettings;
 import io.github.bingkkni.dirtyshoe.core.physics.SoilLayer;
 import io.github.bingkkni.dirtyshoe.core.physics.SoilState;
 import io.github.bingkkni.dirtyshoe.core.physics.Climate;
@@ -253,10 +254,12 @@ class StorageTest {
         ClientLocalStorage storage = new ClientLocalStorage(temp, (message, error) -> { throw new AssertionError(error); });
         ClientServerPersistenceData loaded;
 
+        climate.tick(0.25, false, false, true, true, false, 0, 0, 0, true, 0, new RainSettings());
         soil.armorOverride = SoilState.ArmorOverride.DISABLE;
         soil.armorCheck = false;
         assertTrue(storage.save("test.org", id, new ClientServerPersistenceData(PlayerPersistenceData.capture(soil, climate), null, null)));
         loaded = storage.load("test.org", id, true);
+        assertEquals(climate.snapshot(), loaded.player().climate());
         assertFalse(loaded.player().armorCheck());
         assertEquals(SoilState.ArmorOverride.DISABLE, loaded.player().armorOverride());
         simulation.applyLocalArmorCheck(true);
@@ -267,5 +270,23 @@ class StorageTest {
         simulation.applyLocalArmorCheck(false);
         assertFalse(soil.armorCheck);
         assertEquals(SoilState.ArmorOverride.FOLLOW, soil.armorOverride);
+    }
+
+    // 本地存档恢复雷暴中的火焰余热及其倒计时
+    @Test
+    void thunderCoolingSurvivesLocalStorage() {
+        UUID id = UUID.randomUUID();
+        Climate climate = new Climate();
+        Climate restored = new Climate();
+        ClientLocalStorage storage = new ClientLocalStorage(temp, (message, error) -> { throw new AssertionError(error); });
+
+        climate.tick(2, false, false, true, false, false, 0, 0, 0, true, 0, new RainSettings());
+        climate.tick(0.25, false, false, false, true, false, 1, 0, 0, true, 0, new RainSettings());
+        assertTrue(storage.save("test.org", id, new ClientServerPersistenceData(
+            PlayerPersistenceData.capture(new SoilState(1), climate), null, null)));
+        restored.restore(storage.load("test.org", id, true).player().climate());
+        assertTrue(restored.snapshot().wasThunder());
+        assertEquals(climate.snapshot(), restored.snapshot());
+        assertEquals(1.5, restored.remaining(false));
     }
 }

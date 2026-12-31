@@ -1,5 +1,12 @@
 package io.github.bingkkni.dirtyshoe.core.server;
 
+import io.github.bingkkni.dirtyshoe.api.DirtyShoeApi;
+import io.github.bingkkni.dirtyshoe.api.environment.WaterDecision;
+import io.github.bingkkni.dirtyshoe.api.event.StateChange;
+import io.github.bingkkni.dirtyshoe.api.event.WashContext;
+import io.github.bingkkni.dirtyshoe.api.event.WashDecision;
+import io.github.bingkkni.dirtyshoe.api.modifier.ModifierContext;
+import io.github.bingkkni.dirtyshoe.api.state.PlayerSnapshot;
 import io.github.bingkkni.dirtyshoe.core.physics.Climate;
 import io.github.bingkkni.dirtyshoe.core.physics.LegKinematics;
 import io.github.bingkkni.dirtyshoe.core.physics.MediumContact;
@@ -51,6 +58,7 @@ public final class DirtyShoeServerCore {
         public static final double VISUAL_RANGE_SQ = 96.0 * 96.0; // 未接跟踪事件时的回退同步距离平方
         public static final String REQUIRED_MOD_REASON =
             "This server requires DirtyShoe mod (protocol v2). / 此服务器需要安装对应版本的 DirtyShoe（物理灰尘）模组才能加入。"; // 强制装端缺装踢出文案
+        private static final DirtyShoeConfig DEFAULT_CONFIG = new DirtyShoeConfig(); // 适配器未提供配置时的默认只读回退
 
         private Const() {}
     }
@@ -89,13 +97,15 @@ public final class DirtyShoeServerCore {
         double dimensionWet,
         double dimensionDry,
         DirtyShoeConfig.RainSettings rainSettings,
+        DirtyShoeConfig.ActionSettings actions,
         boolean checkFluid,
         boolean checkSnow,
         boolean hasBoots,
         boolean hasLeggings,
         LegKinematics.BlockLookup mediumLookup,
         boolean inWater,
-        boolean visuallySwimming
+        boolean visuallySwimming,
+        boolean onFire
     ) {}
 
     // 各加载器服务端适配器实现的平台桥接接口
@@ -207,12 +217,59 @@ public final class DirtyShoeServerCore {
 
         // 返回服务端当前生效的全局配置
         default DirtyShoeConfig getConfig() {
-            return DEFAULT_CONFIG;
+            return Const.DEFAULT_CONFIG;
         }
+
+        // 判断当前调用是否位于平台主线程
+        default boolean isPrimaryThread() {
+            return true;
+        }
+
+        // 获取供公开 API 使用的语义维度标识
+        default String getSemanticDimensionKey(UUID player) {
+            return getDimensionKey(player);
+        }
+
+        // 失效服务端静态方块倍率缓存
+        default void invalidateGroundCache() {}
+
+        // 判断平台事件总线是否存在清洗事件监听器
+        default boolean hasPlatformWashListeners() {
+            return false;
+        }
+
+        // 触发平台原生清洗事件并返回决策
+        default WashDecision firePlatformWash(WashContext context) {
+            return WashDecision.Const.DEFAULT;
+        }
+
+        // 判断平台事件总线是否存在状态变化监听器
+        default boolean hasPlatformStateListeners() {
+            return false;
+        }
+
+        // 分发平台原生状态变化事件
+        default void firePlatformStateChange(StateChange change) {}
+
+        // 判断平台事件总线是否存在玩家就绪监听器
+        default boolean hasPlatformReadyListeners() {
+            return false;
+        }
+
+        // 分发平台原生玩家就绪事件
+        default void firePlatformPlayerReady(UUID playerId, PlayerSnapshot snapshot) {}
+
+        // 判断平台事件总线是否存在玩家卸载监听器
+        default boolean hasPlatformUnloadListeners() {
+            return false;
+        }
+
+        // 分发平台原生玩家卸载事件
+        default void firePlatformPlayerUnload(UUID playerId) {}
     }
 
     // 单个在线玩家的服务端权威会话、物理模拟与视野同步缓存
-    private static final class Session {
+    static final class Session {
         int pending = Const.HANDSHAKE_TIMEOUT_TICKS;
         int loadRemaining = Const.LOAD_TIMEOUT_TICKS;
         int lastSelfStateTick;
@@ -222,29 +279,41 @@ public final class DirtyShoeServerCore {
         int lastDryLevel = -1;
         int lastWetManual = -1;
         int lastDryManual = -1;
+        int clientFeatures;
+        int sentAllowedFeatures;
+        int featurePolicyRevision;
+        int lastPermissionTick = -1;
+        int lastPolicyTick = -1;
         long revision;
+        long stateRevision;
         long permissionVisibility;
         long selfSentRevision = -1L;
         long lastInnerVersion = -1L;
         long lastOuterVersion = -1L;
         long lastBootsVersion = -1L;
         long lastLeggingsVersion = -1L;
+        final long sessionId; // 当前会话的单调唯一编号，用于自动失效旧会话作用域修饰器
         double lastGround = Double.NaN;
         double lastMultiplier = Double.NaN;
         double lastDirtRate = Double.NaN;
+        double lastScopedWet = Double.NaN;
+        double lastScopedDry = Double.NaN;
         boolean lastWetPermanent;
         boolean lastDryPermanent;
         boolean lastShowHudEffects;
+        boolean featurePolicySent;
+        boolean awaitingFeatureDeclaration;
         boolean loading;
+        boolean readyNotified;
         boolean permissionsInitialized;
         boolean frozen;
-        Object generation;
         boolean pendingDeath;
         boolean helloSent;
         boolean helloReceived;
         boolean authenticated;
         boolean protocolMismatch;
         boolean dead;
+        boolean abortedStep;
         boolean hasBoots;
         boolean hasLeggings;
         boolean visualDirty = true;
@@ -252,10 +321,14 @@ public final class DirtyShoeServerCore {
         String leggingsId;
         String dimension;
         double[] position;
+        byte[] cachedVisualBytes;
+        Object generation;
+        final Object loadToken = new Object(); // 区分同一玩家的不同异步加载会话，避免回调持有整份会话
         SkinMask lastSkinMask;
         SkinMask pendingMask;
         Climate.Snapshot savedClimate;
-        byte[] cachedVisualBytes;
+        Climate.Snapshot sentClimate;
+        PlayerSnapshot lastObservedSnapshot;
         final SoilState soil;
         final Climate climate = new Climate();
         final PlayerSimulation simulation;
@@ -265,7 +338,8 @@ public final class DirtyShoeServerCore {
         final Map<UUID, Long> seen = new HashMap<>();
 
         // 初始化玩家会话并预先应用标准 64x32 护甲默认遮罩
-        Session(long seed, boolean legacyCrouchPivot) {
+        Session(long sessionId, long seed, boolean legacyCrouchPivot) {
+            this.sessionId = sessionId;
             this.soil = new SoilState(seed);
             // 将物理步进与皮肤沉积的随机序列分开
             this.simulation = new PlayerSimulation(soil, climate, seed ^ 0x9e3779b97f4a7c15L);
@@ -281,17 +355,25 @@ public final class DirtyShoeServerCore {
     // 以对象身份区分同一护甲的连续请求
     private record ArmorRequest(int deadline) {}
 
-    private static final DirtyShoeConfig DEFAULT_CONFIG = new DirtyShoeConfig(); // 适配器未提供配置时的默认只读回退
-    private int ticks;
-    private boolean batchingVisuals;
+    int ticks;
     private int armorIdCooldown;
     private long armorRevision;
     private long version;
+    private long nextSessionId;
+    private boolean batchingVisuals;
     private boolean armorSaving;
-    private final ServerBridge bridge;
+    private UUID samplingId;
+    private Session samplingSession;
+    private LegKinematics.BlockLookup samplingLookup;
+    private final LegKinematics.BlockLookup guardedLookup = (x, y, z, cell) -> {
+        if (samplingActive()) samplingLookup.lookup(x, y, z, cell);
+    };
+    final ServerBridge bridge;
     private final DirtyStorage storage;
-    private final Map<UUID, Session> sessions = new LinkedHashMap<>();
+    private final ServerApiImpl api;
+    final Map<UUID, Session> sessions = new LinkedHashMap<>();
     private final Map<UUID, DirtyShoeProtocol.ClientHello> earlyHellos = new HashMap<>();
+    private final Map<UUID, Integer> earlyFeatures = new HashMap<>();
     private final Map<UUID, Set<UUID>> tracked = new HashMap<>();
     private final Map<UUID, Object> pendingGenerations = new HashMap<>();
     private final Map<UUID, DirtyShoeCodec.PlayerPersistenceData> pendingPlayers = new HashMap<>();
@@ -300,15 +382,66 @@ public final class DirtyShoeServerCore {
     private final Map<String, Integer> emptyArmor = new LinkedHashMap<>();
     private final Map<String, Long> dirtyArmor = new HashMap<>();
     private final Map<String, SoilLayer> armorSoil;
+    private final Map<UUID, Boolean> unloading = new HashMap<>();
     private final ConcurrentLinkedQueue<PlayerWrite> completedWrites = new ConcurrentLinkedQueue<>();
     private final ConcurrentLinkedQueue<Runnable> completedLoads = new ConcurrentLinkedQueue<>();
-    private final Set<UUID> dirtyPlayers = new HashSet<>();
+    final Set<UUID> dirtyPlayers = new HashSet<>();
 
     // 构造服务端核心状态机并加载世界级护甲脏污字典
     public DirtyShoeServerCore(ServerBridge bridge, DirtyStorage storage) {
         this.bridge = bridge;
         this.storage = storage;
+        this.api = new ServerApiImpl(this);
         this.armorSoil = storage.supportsLazyArmorLoad() ? new LinkedHashMap<>(16, 0.75f, true) : storage.loadArmor();
+    }
+
+    // 返回绑定本核心实例的服务端公开 API
+    public DirtyShoeApi api() {
+        return api;
+    }
+
+    // 停服时关闭公开 API 并释放外部注册对象引用
+    public void close() {
+        api.close();
+    }
+
+    // 查询指定方块是否存在 API 静态倍率覆写
+    public Double customGroundFactor(String blockId) {
+        return api.customGroundFactor(blockId);
+    }
+
+    // 判断当前是否存在动态水体分类规则
+    public boolean hasWaterRules() {
+        return api.hasWaterRules();
+    }
+
+    // 按方块格求值动态水体分类规则
+    public WaterDecision evaluateWater(String dimensionKey, String worldKey, int bx, int by, int bz,
+                                       boolean defaultDirty, int defaultWaterColor) {
+        return api.evaluateWater(dimensionKey, worldKey, bx, by, bz, defaultDirty, defaultWaterColor);
+    }
+
+    // 应用动态水体分类结果到单格流体采样槽位
+    public void applyWaterDecision(String dimensionKey, String worldKey, int bx, int by, int bz,
+                                   boolean defaultDirty, int defaultColor, LegKinematics.Cell out) {
+        int color = defaultColor;
+        boolean dirty = defaultDirty;
+        WaterDecision decision = api.evaluateWater(dimensionKey, worldKey, bx, by, bz, defaultDirty, defaultColor);
+
+        if (decision.mode() == WaterDecision.Mode.CLEAN) {
+            dirty = false;
+            color = 0;
+        } else if (decision.mode() == WaterDecision.Mode.DIRTY) {
+            dirty = true;
+            color = decision.waterColor();
+        }
+        if (dirty) {
+            // 同时标记水体与浑水位，使接触采样区分浸染与清洗
+            out.fluid = LegKinematics.Medium.WATER | LegKinematics.Medium.DIRTY_WATER;
+            out.waterColor = color;
+        } else {
+            out.fluid = LegKinematics.Medium.WATER;
+        }
     }
 
     // 统计当前全部在线会话数（含纯净原版客户端）
@@ -406,42 +539,65 @@ public final class DirtyShoeServerCore {
         return (key, args) -> messages.format(locale, key, args);
     }
 
-    // 判断玩家是否有权执行指定权限节点对应的命令
+    // 查询平台权限前后均确认核心处于开放状态
     public boolean hasPermission(UUID uuid, DirtyPermission permission) {
-        if (permission == null || uuid == null) return false;
-        if (!bridge.isMultiplayer()) return true;
-        return bridge.hasPermission(uuid, permission);
+        boolean multiplayer;
+        boolean allowed;
+
+        if (api.isClosed() || permission == null || uuid == null) return false;
+        multiplayer = bridge.isMultiplayer();
+        if (api.isClosed()) return false;
+        allowed = !multiplayer || bridge.hasPermission(uuid, permission);
+        return !api.isClosed() && allowed;
     }
 
-    // 将联机模式与全部权限编码为会话可见性位图
+    // 刷新在线玩家权限位图并在可见性变化时同步客户端命令树，全程防护关闭态与会话替换
     private void refreshPermissions(UUID uuid, Session session, boolean force) {
-        long visibility = bridge.isMultiplayer() ? 1L : 0L;
+        long visibility;
 
+        if (api.isClosed() || sessions.get(uuid) != session) return;
+        visibility = bridge.isMultiplayer() ? 1L : 0L;
+        if (api.isClosed() || sessions.get(uuid) != session) return;
         for (DirtyPermission permission : DirtyPermission.values()) {
-            // 权限编码各自占用独立位，最低位保留给联机模式
+            // 将当前权限编码写入可见性位图
             if (hasPermission(uuid, permission)) visibility |= 1L << permission.code;
+            if (api.isClosed() || sessions.get(uuid) != session) return;
         }
-        if (force || session.permissionsInitialized && visibility != session.permissionVisibility) bridge.syncCommands(uuid);
+        if (force || session.permissionsInitialized && visibility != session.permissionVisibility) {
+            bridge.syncCommands(uuid);
+            if (api.isClosed() || sessions.get(uuid) != session) return;
+        }
         session.permissionVisibility = visibility;
         session.permissionsInitialized = true;
+        session.lastPermissionTick = ticks;
     }
 
     // 重登优先恢复最新待写快照，不能让尚在队列中的离场存档被旧磁盘数据覆盖
     public void onPlayerJoin(UUID uuid) {
+        Integer earlyFeature;
         Session session;
         DirtyShoeCodec.PlayerPersistenceData loaded;
 
-        if (uuid == null || !bridge.isRealPlayer(uuid)) return;
-        if (sessions.containsKey(uuid)) onPlayerLeave(uuid);
+        if (uuid == null || api.isClosed() || !bridge.isRealPlayer(uuid)) return;
+        // 卸载监听器重入登录时延迟到旧会话全部卸载通知完成后再执行，防止就绪早于卸载
+        if (unloading.replace(uuid, true) != null) return;
+        if (sessions.containsKey(uuid)) {
+            onPlayerLeave(uuid);
+            // 卸载回调可能已重入建立同玩家新会话或关闭核心，禁止覆盖旧表项
+            if (sessions.containsKey(uuid) || api.isClosed() || !bridge.isRealPlayer(uuid)) return;
+        }
         drainPlayerWrites();
-        // 混合玩家标识与本次入场时间生成独立随机种子
-        session = new Session(uuid.getMostSignificantBits() ^ uuid.getLeastSignificantBits() ^ System.nanoTime(),
+        // 混合玩家标识与本次入场时间生成独立随机种子，并分配单调会话编号
+        session = new Session(++nextSessionId,
+            uuid.getMostSignificantBits() ^ uuid.getLeastSignificantBits() ^ System.nanoTime(),
             bridge.legacyCrouchPivot());
         sessions.put(uuid, session);
+        earlyFeature = earlyFeatures.remove(uuid);
+        if (earlyFeature != null) session.clientFeatures = earlyFeature;
         loaded = pendingPlayers.get(uuid);
+        session.loading = true;
+        if (earlyHellos.containsKey(uuid)) onMessage(uuid, earlyHellos.remove(uuid));
         if (storage.supportsAsyncPlayerLoad()) {
-            session.loading = true;
-            if (earlyHellos.containsKey(uuid)) onMessage(uuid, earlyHellos.remove(uuid));
             // 待写且未标脏表示离场写入尚未返回，等待其释放租约或确认失败
             if (loaded == null || dirtyPlayers.contains(uuid)) resumeJoin(uuid, session);
             return;
@@ -451,6 +607,7 @@ public final class DirtyShoeServerCore {
 
     // 写入失败且租约仍有效时沿用本地进度，保留脏标记供下次重试
     private void resumeJoin(UUID uuid, Session session) {
+        Object loadToken = session.loadToken;
         DirtyShoeCodec.PlayerPersistenceData snapshot = pendingPlayers.get(uuid);
 
         if (snapshot != null && storage.ownsPlayerLock(uuid) && pendingGenerations.get(uuid) == storage.lockGeneration(uuid)) {
@@ -460,10 +617,18 @@ public final class DirtyShoeServerCore {
         if (snapshot != null) discardSnapshot(uuid);
         try {
             storage.loadWithLease(uuid, bridge.getConfig().armorCheck).whenComplete((data, error) ->
-                completedLoads.add(() -> finishLoad(uuid, session, data, error)));
+                completedLoads.add(() -> finishCurrentLoad(uuid, loadToken, data, error)));
         } catch (RuntimeException ex) {
             finishLoad(uuid, session, null, ex);
         }
+    }
+
+    // 仅在当前仍等待同一加载令牌时恢复会话，防止超时或离场后异步回调滞留整份会话引用
+    private void finishCurrentLoad(UUID uuid, Object loadToken, DirtyStorage.PlayerLoad load, Throwable error) {
+        Session session = sessions.get(uuid);
+
+        if (session == null || !session.loading || session.loadToken != loadToken) return;
+        finishLoad(uuid, session, load, error);
     }
 
     // 仅允许原会话接收结果，加载失败时禁止以空数据继续
@@ -501,13 +666,8 @@ public final class DirtyShoeServerCore {
         applyPlayer(uuid, session, data);
     }
 
-    // 主线程恢复玩家并处理提前到达的握手
+    // 主线程恢复玩家完整数据并在就绪后开放平台命令树同步回调
     private void applyPlayer(UUID uuid, Session session, DirtyShoeCodec.PlayerPersistenceData loaded) {
-        DirtyShoeProtocol.ClientHello hello;
-
-        session.loading = false;
-        refreshPermissions(uuid, session, false);
-        if (storage.supportsAsyncPlayerLoad()) bridge.syncCommands(uuid);
         loaded.applyTo(session.soil, session.climate);
         syncArmorCheck(session);
         session.savedClimate = loaded.climate();
@@ -519,16 +679,27 @@ public final class DirtyShoeServerCore {
         session.lastWetParticleLevel = session.climate.wetParticleLevel();
         session.lastInnerVersion = session.soil.inner.version;
         session.lastOuterVersion = session.soil.outer.version;
-        refreshArmorBindings(uuid, session, false, false);
-        hello = earlyHellos.remove(uuid);
-        if (hello != null) onMessage(uuid, hello);
-        else advanceHandshake(uuid, session);
+        session.loading = false;
+        if (!refreshCommandArmor(uuid, session)) return;
+        refreshPermissions(uuid, session, false);
+        if (sessions.get(uuid) != session || api.isClosed() || !writable(uuid)) return;
+        advanceHandshake(uuid, session);
+        if (session.authenticated && !storage.supportsAsyncPlayerLoad()) reconcileVisuals();
+        session.readyNotified = true;
+        api.onPlayerReady(uuid, session);
+        if (storage.supportsAsyncPlayerLoad()
+                && sessions.get(uuid) == session
+                && !api.isClosed()
+                && writable(uuid)) {
+            bridge.syncCommands(uuid);
+        }
     }
 
     // 记录玩家起跳起点以支持显式跳跃事件接入
     public void onPlayerJump(UUID uuid) {
         Session session = sessions.get(uuid);
 
+        if (api.isClosed()) return;
         if (session != null && !session.loading && !session.dead && writable(uuid)) session.simulation.jump();
     }
 
@@ -538,6 +709,7 @@ public final class DirtyShoeServerCore {
         Session targetSession = sessions.get(target);
         String dimension;
 
+        if (api.isClosed()) return;
         if (viewer == null || target == null || viewer.equals(target)) return;
         if (viewerSession != null && targetSession != null) {
             dimension = bridge.getDimensionKey(viewer);
@@ -554,6 +726,7 @@ public final class DirtyShoeServerCore {
         Session viewerSession = sessions.get(viewer);
         Set<UUID> targets = tracked.get(viewer);
 
+        if (api.isClosed()) return;
         if (viewer == null || target == null || viewer.equals(target)) return;
         if (targets != null) {
             targets.remove(target);
@@ -574,6 +747,7 @@ public final class DirtyShoeServerCore {
 
     // 接收来自网络的原始字节负载并按严格方向白名单解码分发
     public void onPayload(UUID uuid, byte[] payload) {
+        if (api.isClosed()) return;
         if (uuid == null || !bridge.isRealPlayer(uuid) || isProtocolMismatch(uuid)) return;
         try {
             onMessage(uuid, DirtyShoeProtocol.decodeClient(payload));
@@ -582,11 +756,13 @@ public final class DirtyShoeServerCore {
         }
     }
 
-    // 分发客户端上行消息：仅处理握手响应与皮肤遮罩更新
+    // 分发客户端上行消息：处理握手响应、皮肤遮罩更新与扩展能力声明
     public void onMessage(UUID uuid, DirtyShoeProtocol.Message message) {
+        int flags;
         Session session = sessions.get(uuid);
         DirtyShoeProtocol.ClientHello early;
 
+        if (api.isClosed()) return;
         if (uuid == null || !bridge.isRealPlayer(uuid) || session != null && (session.protocolMismatch || !session.loading && !writable(uuid))) return;
         if (message instanceof DirtyShoeProtocol.ClientHello hello) {
             if (hello.protocolVersion() <= 0) return;
@@ -596,6 +772,7 @@ public final class DirtyShoeServerCore {
                 if (early != null && early.protocolVersion() != DirtyShoeProtocol.Const.PROTOCOL_VERSION) return;
                 if (hello.protocolVersion() != DirtyShoeProtocol.Const.PROTOCOL_VERSION) {
                     earlyHellos.put(uuid, new DirtyShoeProtocol.ClientHello(hello.protocolVersion(), null));
+                    earlyFeatures.remove(uuid);
                 } else if (early == null || hello.skinMask() != null) {
                     earlyHellos.put(uuid, hello);
                 }
@@ -607,6 +784,9 @@ public final class DirtyShoeServerCore {
                 session.authenticated = false;
                 session.helloReceived = false;
                 session.pendingMask = null;
+                session.clientFeatures = DirtyShoeProtocol.Feature.NONE;
+                session.sentAllowedFeatures = DirtyShoeProtocol.Feature.NONE;
+                session.featurePolicySent = false;
                 session.seen.clear();
                 advanceHandshake(uuid, session);
                 return;
@@ -630,6 +810,23 @@ public final class DirtyShoeServerCore {
             if (session.authenticated) applySkinMask(session, update.skinMask());
             // 认证前只暂存最新遮罩，首次握手可能晚于换肤消息
             else session.pendingMask = update.skinMask();
+        } else if (message instanceof DirtyShoeProtocol.ClientFeatures features) {
+            flags = features.flags();
+            // 拒绝包含未知能力位的声明，避免截断后误作有效能力
+            if ((flags & ~DirtyShoeProtocol.Feature.KNOWN_MASK) != 0) return;
+            if (session == null) {
+                early = earlyHellos.get(uuid);
+                if (early == null || early.protocolVersion() == DirtyShoeProtocol.Const.PROTOCOL_VERSION) {
+                    earlyFeatures.put(uuid, flags);
+                }
+                return;
+            }
+            session.awaitingFeatureDeclaration = false;
+            if (session.clientFeatures == flags) return;
+            // 能力集合发生变化后作废旧策略送达记录，确保同刻回摆仍能收敛至最新授权
+            session.featurePolicySent = false;
+            session.clientFeatures = flags;
+            if (session.authenticated) maybeSendFeaturePolicy(uuid, session);
         }
     }
 
@@ -647,20 +844,71 @@ public final class DirtyShoeServerCore {
         session.pendingMask = null;
         session.authenticated = true;
         bridge.logInfo("DirtyShoe handshake complete: " + uuid);
+        maybeSendFeaturePolicy(uuid, session);
     }
 
-    // 皮肤遮罩只影响后续物理选点，不在视觉包内，不能因其变化重复广播全量污渍
-    private static void applySkinMask(Session session, SkinMask mask) {
+    // 按发送时的实时权限计算能力策略，并合并同一游戏刻的重复发送
+    private void maybeSendFeaturePolicy(UUID uuid, Session session) {
+        int allowed = DirtyShoeProtocol.Feature.NONE;
+        int nextRevision;
+        boolean canSet;
+
+        if (session.clientFeatures == DirtyShoeProtocol.Feature.NONE
+                && session.sentAllowedFeatures == DirtyShoeProtocol.Feature.NONE) return;
+        if (!session.authenticated || session.protocolMismatch || session.lastPolicyTick == ticks) return;
+        session.lastPolicyTick = ticks;
+        canSet = hasPermission(uuid, DirtyPermission.SET);
+        if (api.isClosed() || sessions.get(uuid) != session || !session.authenticated || session.protocolMismatch) return;
+        // 通道恢复后保留仍有效的旧授权，失权时立即发送撤销策略
+        if (session.awaitingFeatureDeclaration && canSet) return;
+        // 查权返回后再按当前声明过滤可授权能力，防止回调重入撤回能力后仍发出旧授权
+        if (canSet) allowed = session.clientFeatures & DirtyShoeProtocol.Feature.BLOOD_COMMANDS;
+        if (session.featurePolicySent && allowed == session.sentAllowedFeatures) return;
+        // 仅成功提交后递增修订号，发送失败留待下一游戏刻重试
+        nextRevision = session.featurePolicyRevision == Integer.MAX_VALUE ? 1 : session.featurePolicyRevision + 1;
+        if (!send(uuid, new DirtyShoeProtocol.ClientFeaturePolicy(allowed, nextRevision))) return;
+        session.awaitingFeatureDeclaration = false;
+        session.sentAllowedFeatures = allowed;
+        session.featurePolicyRevision = nextRevision;
+        session.featurePolicySent = true;
+    }
+
+    // 应用客户端皮肤遮罩前同步动态监听器的状态基线，并在平台权威控制裤腿显隐时保留平台状态
+    private void applySkinMask(Session session, SkinMask mask) {
+        boolean left = session.soil.leftOuter;
+        boolean right = session.soil.rightOuter;
+
         if (mask == null || mask.equals(session.lastSkinMask)) return;
+        api.syncStateBaseline();
         session.lastSkinMask = mask;
         mask.applyTo(session.soil);
+        if (!bridge.usesSkinMaskParts()) {
+            session.soil.leftOuter = left;
+            session.soil.rightOuter = right;
+        }
     }
 
-    // 同步存储无需租约，异步会话只能在持锁期间修改装备
+    // 同步存储无需租约，异步会话只能在开放且持锁期间修改装备
     public boolean writable(UUID uuid) {
         Session session = sessions.get(uuid);
 
-        return session != null && !session.loading && hasLease(uuid, session);
+        return !api.isClosed() && session != null && !session.loading && hasLease(uuid, session);
+    }
+
+    // 判定目标会话是否仍为当前在线、未中止、未死亡、未关闭且可写的有效步进上下文
+    boolean isStepActive(UUID uuid, Session session) {
+        return session != null
+            && !session.abortedStep
+            && !api.isClosed()
+            && sessions.get(uuid) == session
+            && !session.loading
+            && !session.dead
+            && writable(uuid);
+    }
+
+    // 独立环境查询不绑定玩家会话，玩家介质采样期间逐条复核当前会话存活状态
+    boolean samplingActive() {
+        return samplingSession == null || isStepActive(samplingId, samplingSession);
     }
 
     // 失锁后永久冻结本次会话，重新获得同一玩家租约也不能复用旧状态
@@ -669,6 +917,7 @@ public final class DirtyShoeServerCore {
         if (!session.frozen && (!storage.ownsPlayerLock(uuid) || session.generation != storage.lockGeneration(uuid))) {
             session.frozen = true;
             session.authenticated = false;
+            api.onSessionDestroyed(session.sessionId);
         }
         return !session.frozen;
     }
@@ -677,11 +926,20 @@ public final class DirtyShoeServerCore {
     public void channelChanged(UUID uuid, boolean registered) {
         Session session = sessions.get(uuid);
 
+        if (api.isClosed()) return;
         if (session == null || !session.loading && !writable(uuid)) return;
+        // 保留尚未确认撤销的旧授权，等待客户端重新声明能力
+        if (session.featurePolicySent) {
+            session.awaitingFeatureDeclaration = session.sentAllowedFeatures != DirtyShoeProtocol.Feature.NONE;
+            session.clientFeatures = DirtyShoeProtocol.Feature.NONE;
+        }
         session.authenticated = false;
         session.helloSent = false;
         session.selfSentRevision = -1L;
         session.lastWetLevel = -1;
+        session.lastScopedWet = Double.NaN;
+        session.lastScopedDry = Double.NaN;
+        session.featurePolicySent = false;
         session.seen.clear();
         if (registered) advanceHandshake(uuid, session);
     }
@@ -691,13 +949,26 @@ public final class DirtyShoeServerCore {
         Runnable completion;
         Session session;
         PlayerTickInput input;
-        Set<UUID> online = new HashSet<>(bridge.getOnlinePlayers());
-        DirtyShoeConfig config = bridge.getConfig();
+        PlayerSimulation.RuntimeModifiers modifiers;
+        Set<UUID> online;
+        DirtyShoeConfig config;
 
+        if (api.isClosed()) return;
+        // 本帧所有会话在平台回调前统一复位，保留异步就绪或跨玩家回调写入的中止标记
+        for (Session active : sessions.values()) active.abortedStep = false;
+        online = new HashSet<>(bridge.getOnlinePlayers());
+        if (api.isClosed()) return;
+        config = bridge.getConfig();
+        if (api.isClosed()) return;
         ticks++;
+        api.syncStateBaseline();
+        if (api.isClosed()) return;
         // 查询失败仅临时冻结，退避结束后由仍穿戴该物品的玩家触发重试
         if (!failedArmor.isEmpty()) failedArmor.values().removeIf(deadline -> ticks - deadline >= 0);
-        while ((completion = completedLoads.poll()) != null) completion.run();
+        while ((completion = completedLoads.poll()) != null) {
+            completion.run();
+            if (api.isClosed()) return;
+        }
         for (String id : storage.drainArmorConflicts()) {
             removeEvicted(List.of(id));
             for (var entry : sessions.entrySet()) {
@@ -711,8 +982,11 @@ public final class DirtyShoeServerCore {
         if (armorIdCooldown > 0) armorIdCooldown--;
         drainPlayerWrites();
         earlyHellos.keySet().retainAll(online);
+        if (!earlyFeatures.isEmpty()) earlyFeatures.keySet().retainAll(online);
         for (UUID uuid : List.copyOf(sessions.keySet())) {
+            if (api.isClosed()) return;
             session = sessions.get(uuid);
+            if (session == null) continue;
             if (!online.contains(uuid) || !bridge.isRealPlayer(uuid)) {
                 onPlayerLeave(uuid);
                 continue;
@@ -726,7 +1000,9 @@ public final class DirtyShoeServerCore {
                 bridge.disconnectPlayer(uuid, "DirtyShoe player lease lost");
                 continue;
             }
-            refreshPermissions(uuid, session, false);
+            if (session.lastPermissionTick != ticks) refreshPermissions(uuid, session, false);
+            if (api.isClosed()) return;
+            if (sessions.get(uuid) != session || !writable(uuid)) continue;
             if (!session.authenticated) {
                 advanceHandshake(uuid, session);
                 // 所有未完成握手的真实玩家共用超时预算，重复敲门不能续期
@@ -737,23 +1013,36 @@ public final class DirtyShoeServerCore {
                 }
             }
             syncArmorCheck(session);
-            if (!session.dead) {
+            if (!session.dead && !session.abortedStep) {
                 input = bridge.samplePlayer(uuid);
+                if (!isStepActive(uuid, session)) continue;
                 if (input != null) {
                     if (input.dead()) {
                         onPlayerDeath(uuid);
                         continue;
                     }
                     stepSession(uuid, session, input, config);
+                    // 外部回调可能触发离场、死亡、失锁或重登，跳过失效会话的后续粒子与同步
+                    if (!isStepActive(uuid, session)) continue;
                 } else {
+                    // 未采到环境输入时仅按仍挂载的会话修饰器刷新临时气候
+                    modifiers = api.buildRuntimeModifiers(uuid, session, null, null);
+                    session.climate.setScoped(modifiers.scopedWet(), modifiers.scopedDry());
                     tickManualEffectsOnly(session);
                 }
                 updateParticles(session);
+                if (input == null && api.hasStateListeners()) {
+                    api.notifyStateChangeIfChanged(uuid, session, StateChange.Cause.CONFIG, false);
+                    if (!isStepActive(uuid, session)) continue;
+                }
             }
-            if (session.authenticated && !session.protocolMismatch && !session.dead) {
-                maybeSendSelfState(uuid, session, false);
+            if (session.authenticated && !session.protocolMismatch) {
+                maybeSendFeaturePolicy(uuid, session);
+                if (api.isClosed()) return;
+                if (current(uuid, session) && !session.dead) maybeSendSelfState(uuid, session, false);
             }
         }
+        if (api.isClosed()) return;
         reconcileVisuals();
         // 加载中仅为等待离场写入的重登会话续租，首次读取尚未取得租约
         storage.renewLocks(sessions.entrySet().stream()
@@ -769,14 +1058,22 @@ public final class DirtyShoeServerCore {
         double dustBefore = session.soil.dustBudget();
         double stain0Before = session.soil.stainBudget(SoilState.Const.CHANNEL_LOW);
         double stain1Before = session.soil.stainBudget(SoilState.Const.CHANNEL_HIGH);
+        double groundFactor = input.groundFactor();
         boolean moving;
+        boolean needContext;
+        UUID previousSamplingId = samplingId;
+        Session previousSamplingSession = samplingSession;
+        LegKinematics.BlockLookup previousLookup = samplingLookup;
         SkinMask mask = bridge.usesSkinMaskParts() ? session.lastSkinMask : null;
         LegKinematics.Pose pose;
         MediumContact contact;
+        ModifierContext modifierContext;
+        PlayerSimulation.RuntimeModifiers modifiers;
 
         session.hasBoots = input.hasBoots();
         session.hasLeggings = input.hasLeggings();
         refreshArmorBindings(uuid, session, input.hasBoots(), input.hasLeggings());
+        if (!isStepActive(uuid, session)) return;
         if ((input.checkFluid() || input.checkSnow()) && input.mediumLookup() != null) {
             moving = session.simulation.isMovingTo(input.x(), input.y(), input.z());
             pose = new LegKinematics.Pose(
@@ -784,18 +1081,38 @@ public final class DirtyShoeServerCore {
                 input.bodyRot(), input.xRot(), input.walkPos(), input.walkSpeed(),
                 input.crouching(), input.swimming(), input.inWater(), input.swimAmount(), input.scale(), input.visuallySwimming()
             );
-            contact = session.sampler.sample(pose, moving, input.checkSnow(), input.checkFluid(), input.mediumLookup());
+            samplingId = uuid;
+            samplingSession = session;
+            samplingLookup = input.mediumLookup();
+            try {
+                contact = session.sampler.sample(pose, moving, input.checkSnow(), input.checkFluid(), guardedLookup);
+            } finally {
+                // 恢复外层采样上下文，避免重入覆盖查询对象
+                samplingLookup = previousLookup;
+                samplingId = previousSamplingId;
+                samplingSession = previousSamplingSession;
+            }
+            if (!isStepActive(uuid, session)) return;
         } else {
             contact = MediumContact.Const.EMPTY;
         }
+        needContext = api.hasGroundRules() || api.hasModifiersFor(session.sessionId);
+        modifierContext = needContext ? api.buildModifierContext(uuid, input) : null;
+        if (api.hasGroundRules()) {
+            groundFactor = api.evaluateGroundFactor(uuid, session, modifierContext, groundFactor);
+            if (!isStepActive(uuid, session)) return;
+        }
+        modifiers = api.buildRuntimeModifiers(uuid, session, input, modifierContext);
+        if (!isStepActive(uuid, session)) return;
         session.simulation.step(new PlayerSimulation.StepInput(
             input.x(), input.y(), input.z(),
             input.onGround(), input.jumping(), input.sprinting(), input.swimming(),
             input.spectator(), input.canMove(), mask == null ? input.leftOuter() : mask.leftOuter,
             mask == null ? input.rightOuter() : mask.rightOuter,
-            input.groundFactor(), input.rain(), input.dimensionWet(), input.dimensionDry(), input.rainSettings(),
-            config.dirtRateMultiplier, contact
+            groundFactor, input.rain(), input.dimensionWet(), input.dimensionDry(), input.rainSettings(), input.actions(),
+            config.dirtRateMultiplier, contact, input.onFire(), modifiers
         ));
+        if (!isStepActive(uuid, session)) return;
         markSkinChanges(uuid, session);
         if (contactsBefore != session.soil.contacts()
                 || dustBefore != session.soil.dustBudget()
@@ -805,6 +1122,7 @@ public final class DirtyShoeServerCore {
         }
         syncArmorSlot(uuid, session, Slot.BOOTS, input.hasBoots());
         syncArmorSlot(uuid, session, Slot.LEGGINGS, input.hasLeggings());
+        if (api.hasStateListeners()) api.notifyStateChangeIfChanged(uuid, session, StateChange.Cause.PHYSICS, false);
     }
 
     // 皮肤污渍确有变更才登记玩家存档，护甲独立保存
@@ -831,8 +1149,9 @@ public final class DirtyShoeServerCore {
         String boots;
         String leggings;
 
-        if (!writable(uuid)) return;
+        if (!current(uuid, session)) return;
         ids = bridge.getEquippedArmorIds(uuid);
+        if (!current(uuid, session)) return;
         boots = ids != null && ids.length > Slot.BOOTS ? DirtyShoeCodec.normalizeArmorId(ids[Slot.BOOTS]) : null;
         leggings = ids != null && ids.length > Slot.LEGGINGS ? DirtyShoeCodec.normalizeArmorId(ids[Slot.LEGGINGS]) : null;
         if (!Objects.equals(boots, session.bootsId)
@@ -942,7 +1261,9 @@ public final class DirtyShoeServerCore {
         } else {
             armorSoil.put(id, DirtyShoeCodec.PlayerPersistenceData.sanitizeLayer(layer));
         }
-        for (var entry : sessions.entrySet()) {
+        for (var entry : List.copyOf(sessions.entrySet())) {
+            if (api.isClosed()) return;
+            if (sessions.get(entry.getKey()) != entry.getValue()) continue;
             rebindLoadedArmor(entry.getKey(), entry.getValue(), id);
         }
     }
@@ -950,10 +1271,12 @@ public final class DirtyShoeServerCore {
     // 只重新绑定仍佩戴该物品的会话
     private void rebindLoadedArmor(UUID uuid, Session session, String id) {
         if (!writable(uuid) || !bridge.isRealPlayer(uuid) || (!id.equals(session.bootsId) && !id.equals(session.leggingsId))) return;
-        refreshArmorBindings(uuid, session, session.hasBoots, session.hasLeggings);
+        api.syncStateBaseline();
+        if (!refreshCommandArmor(uuid, session)) return;
         session.visualDirty = true;
         // 护甲加载完成后将刷新时刻移出节流窗口
         session.lastVisualTick = ticks - Const.VISUAL_INTERVAL_TICKS;
+        if (api.hasStateListeners()) api.notifyStateChangeIfChanged(uuid, session, StateChange.Cause.ARMOR, false);
     }
 
     // 根据护甲标签与穿戴状态绑定权威层或干净临时层
@@ -1092,14 +1415,16 @@ public final class DirtyShoeServerCore {
     }
 
     // 等级与手动命令立即同步，活动倒计时及连续倍率按间隔更新，失败时保留上次成功记录
-    private boolean maybeSendSelfState(UUID uuid, Session session, boolean force) {
-        int wetLevel = Climate.level(session.climate.wet);
-        int dryLevel = Climate.level(session.climate.dry);
+    boolean maybeSendSelfState(UUID uuid, Session session, boolean force) {
+        int wetLevel = session.climate.effectiveWetLevel();
+        int dryLevel = session.climate.effectiveDryLevel();
         int wetManual = session.climate.wetCommand.level;
         int dryManual = session.climate.dryCommand.level;
         double ground = session.simulation.ground;
         double multiplier = session.simulation.currentMultiplier;
         double dirtRate = bridge.getConfig().dirtRateMultiplier;
+        double scopedWet = session.climate.scopedWet();
+        double scopedDry = session.climate.scopedDry();
         double wetRemaining = session.climate.remaining(true);
         double dryRemaining = session.climate.remaining(false);
         boolean wetPermanent = wetRemaining < 0.0;
@@ -1107,26 +1432,32 @@ public final class DirtyShoeServerCore {
         boolean showHudEffects = bridge.getConfig().showHudEffects;
         boolean discreteChanged;
         boolean periodic;
+        Climate.Snapshot snapshot;
 
-        discreteChanged = wetLevel != session.lastWetLevel
+        discreteChanged = session.climate.sourceChanged(session.sentClimate)
+            || wetLevel != session.lastWetLevel
             || showHudEffects != session.lastShowHudEffects
             || dryLevel != session.lastDryLevel
             || wetManual != session.lastWetManual
             || dryManual != session.lastDryManual
             || wetPermanent != session.lastWetPermanent
             || dryPermanent != session.lastDryPermanent
-            || Double.compare(dirtRate, session.lastDirtRate) != 0;
+            || Double.compare(dirtRate, session.lastDirtRate) != 0
+            || Double.compare(scopedWet, session.lastScopedWet) != 0
+            || Double.compare(scopedDry, session.lastScopedDry) != 0;
         // 权威客户端不自行扣减时钟，环境遮盖下的有限手动效果也需同步剩余量
-        periodic = wetRemaining > 0.0 || dryRemaining > 0.0
+        periodic = wetRemaining > 0.0 || dryRemaining > 0.0 || session.climate.heatChanged(session.sentClimate)
             || session.climate.wetCommand.remaining > 0.0 || session.climate.dryCommand.remaining > 0.0
             || Double.compare(ground, session.lastGround) != 0
             || Double.compare(multiplier, session.lastMultiplier) != 0;
         // 连续变化按上次成功发送时间节流，离散变化立即下发
         if (!force && !discreteChanged
                 && (!periodic || ticks - session.lastSelfStateTick < Const.SELF_STATE_INTERVAL_TICKS)) return true;
-        if (!send(uuid, new DirtyShoeProtocol.SelfState(session.climate.snapshot(), ground, multiplier, dirtRate, showHudEffects))) {
+        snapshot = session.climate.snapshot();
+        if (!send(uuid, new DirtyShoeProtocol.SelfState(snapshot, ground, multiplier, dirtRate, showHudEffects, scopedWet, scopedDry))) {
             return false;
         }
+        session.sentClimate = snapshot;
         session.lastSelfStateTick = ticks;
         session.lastWetLevel = wetLevel;
         session.lastDryLevel = dryLevel;
@@ -1138,6 +1469,8 @@ public final class DirtyShoeServerCore {
         session.lastMultiplier = multiplier;
         session.lastDirtRate = dirtRate;
         session.lastShowHudEffects = showHudEffects;
+        session.lastScopedWet = scopedWet;
+        session.lastScopedDry = scopedDry;
         return true;
     }
 
@@ -1207,7 +1540,7 @@ public final class DirtyShoeServerCore {
     }
 
     // 水花档位改变时绕过常规视觉节流
-    private void updateParticles(Session session) {
+    void updateParticles(Session session) {
         int level = session.climate.wetParticleLevel();
 
         if (level == session.lastWetParticleLevel) return;
@@ -1218,10 +1551,11 @@ public final class DirtyShoeServerCore {
     }
 
     // 服务端配置与玩家覆写共同决定护甲检测并立即放行视觉同步
-    private boolean syncArmorCheck(Session session) {
+    boolean syncArmorCheck(Session session) {
         boolean effective = SoilState.ArmorOverride.resolve(session.soil.armorOverride, bridge.getConfig().armorCheck);
 
         if (session.soil.armorCheck == effective) return false;
+        api.syncStateBaseline();
         session.simulation.setArmorCheck(effective);
         session.visualDirty = true;
         // 将生效值变更的同步时钟移出节流窗口
@@ -1230,7 +1564,7 @@ public final class DirtyShoeServerCore {
     }
 
     // 命令修改须立即可见，不等待下一次物理变化的合并窗口
-    private void publishCommandVisual(Session session) {
+    void publishCommandVisual(Session session) {
         if (!session.visualDirty) return;
         // 将上次刷新时间移出节流窗口，仅对本次操作的目标放行
         session.lastVisualTick = ticks - Const.VISUAL_INTERVAL_TICKS;
@@ -1278,6 +1612,7 @@ public final class DirtyShoeServerCore {
     public boolean command(UUID uuid, String... args) {
         CommandInput.Effect effect;
 
+        if (api.isClosed()) return false;
         if (args.length == 1 && "reload".equals(args[0])) return commandReload(uuid);
         if (uuid == null) {
             bridge.logInfo(DirtyMessages.playerOnly(translator(null)));
@@ -1319,10 +1654,14 @@ public final class DirtyShoeServerCore {
 
     // 重载反馈交给实际执行来源并主动刷新在线玩家命令树
     public boolean commandReload(UUID uuid, Consumer<String> reply) {
+        boolean denied;
         boolean success;
         String message;
 
-        if (uuid != null && (!writable(uuid) || !hasPermission(uuid, DirtyPermission.RELOAD))) {
+        if (api.isClosed()) return false;
+        denied = uuid != null && (!writable(uuid) || !hasPermission(uuid, DirtyPermission.RELOAD));
+        if (api.isClosed()) return false;
+        if (denied) {
             reply.accept(DirtyMessages.denied(translator(uuid)));
             return false;
         }
@@ -1333,16 +1672,33 @@ public final class DirtyShoeServerCore {
             success = false;
         }
         if (success) {
-            for (var entry : sessions.entrySet()) {
+            if (api.isClosed()) return false;
+            api.syncStateBaseline();
+            for (var entry : List.copyOf(sessions.entrySet())) {
+                if (sessions.get(entry.getKey()) != entry.getValue()) continue;
                 if (!entry.getValue().loading) refreshPermissions(entry.getKey(), entry.getValue(), true);
-                if (!writable(entry.getKey())) continue;
+                if (api.isClosed()) return false;
+                if (sessions.get(entry.getKey()) != entry.getValue() || !writable(entry.getKey())) continue;
                 syncArmorCheck(entry.getValue());
                 if (entry.getValue().authenticated && !entry.getValue().protocolMismatch) {
-                    maybeSendSelfState(entry.getKey(), entry.getValue(), true);
+                    maybeSendFeaturePolicy(entry.getKey(), entry.getValue());
+                    if (api.isClosed()) return false;
+                    if (current(entry.getKey(), entry.getValue())) maybeSendSelfState(entry.getKey(), entry.getValue(), true);
                 }
             }
+            if (api.isClosed()) return false;
             reconcileVisuals();
+            if (api.hasStateListeners()) {
+                for (var entry : List.copyOf(sessions.entrySet())) {
+                    if (api.isClosed()) return false;
+                    if (sessions.get(entry.getKey()) != entry.getValue()) continue;
+                    if (writable(entry.getKey())) {
+                        api.notifyStateChangeIfChanged(entry.getKey(), entry.getValue(), StateChange.Cause.CONFIG, false);
+                    }
+                }
+            }
         }
+        if (api.isClosed()) return false;
         message = success ? DirtyMessages.reloaded(translator(uuid)) : DirtyMessages.reloadFailed(translator(uuid));
         reply.accept(message);
         return success;
@@ -1350,36 +1706,71 @@ public final class DirtyShoeServerCore {
 
     // 处理指令帮助请求
     public boolean commandHelp(UUID uuid) {
-        DirtyMessages.Translator tr = translator(uuid);
+        boolean allowedHelp;
+        boolean canSet;
+        boolean showBlood;
+        Session session = sessions.get(uuid);
+        DirtyMessages.Translator tr;
+        List<String> lines;
 
-        if (!sessions.containsKey(uuid)) {
+        if (api.isClosed()) return false;
+        tr = translator(uuid);
+        if (session == null) {
             bridge.sendChatMessage(uuid, DirtyMessages.notInWorld(tr));
             return false;
         }
-        if (!hasPermission(uuid, DirtyPermission.HELP)) {
+        allowedHelp = hasPermission(uuid, DirtyPermission.HELP);
+        if (api.isClosed() || sessions.get(uuid) != session) return false;
+        if (!allowedHelp) {
             bridge.sendChatMessage(uuid, DirtyMessages.denied(tr));
             return false;
         }
-        for (String line : DirtyMessages.help(tr, true, permission -> hasPermission(uuid, permission))) bridge.sendChatMessage(uuid, line);
+        // 复用单次设置权限查询，避免血渍菜单判定与帮助过滤重复查权
+        canSet = hasPermission(uuid, DirtyPermission.SET);
+        if (api.isClosed() || sessions.get(uuid) != session) return false;
+        // 仅向已完成认证并已成功下发授权策略的客户端展示血渍指令帮助
+        showBlood = session.authenticated
+            && !session.loading
+            && !session.protocolMismatch
+            && writable(uuid)
+            && session.featurePolicySent
+            // 客户端声明和已下发策略都必须包含血渍指令位
+            && (session.clientFeatures & DirtyShoeProtocol.Feature.BLOOD_COMMANDS) != 0
+            && (session.sentAllowedFeatures & DirtyShoeProtocol.Feature.BLOOD_COMMANDS) != 0
+            && canSet;
+        lines = DirtyMessages.help(tr, true,
+            permission -> permission == DirtyPermission.SET ? canSet : hasPermission(uuid, permission), showBlood);
+        if (api.isClosed() || sessions.get(uuid) != session) return false;
+        for (String line : lines) {
+            if (api.isClosed()) return false;
+            bridge.sendChatMessage(uuid, line);
+        }
         return true;
     }
 
     // 处理 /dirtyshoe current 输出当前综合倍率、护甲开关、图层数据与手动效果
     public boolean commandCurrent(UUID uuid) {
+        boolean allowedCurrent;
         Session session = sessions.get(uuid);
-        DirtyMessages.Translator tr = translator(uuid);
+        DirtyMessages.Translator tr;
 
+        if (api.isClosed()) return false;
+        tr = translator(uuid);
         if (session == null || session.loading) {
             bridge.sendChatMessage(uuid, session == null ? DirtyMessages.notInWorld(tr) : DirtyMessages.waitSync(tr));
             return false;
         }
-        if (!hasPermission(uuid, DirtyPermission.CURRENT)) {
+        allowedCurrent = hasPermission(uuid, DirtyPermission.CURRENT);
+        if (api.isClosed() || sessions.get(uuid) != session) return false;
+        if (!allowedCurrent) {
             bridge.sendChatMessage(uuid, DirtyMessages.denied(tr));
             return false;
         }
         if (writable(uuid) && syncArmorCheck(session)) publishCommandVisual(session);
+        if (api.isClosed() || sessions.get(uuid) != session) return false;
         for (String line : DirtyMessages.current(tr, session.soil, session.climate,
                 session.simulation.ground, session.simulation.currentMultiplier)) {
+            if (api.isClosed()) return false;
             bridge.sendChatMessage(uuid, line);
         }
         return true;
@@ -1401,46 +1792,64 @@ public final class DirtyShoeServerCore {
         int applied = 0;
         int unavailable = 0;
         int unstained = 0;
+        boolean denied;
         boolean self;
         boolean visualsChanged = false;
         String result = null;
         String failure = null;
         Session session;
-        LinkedHashSet<UUID> unique = new LinkedHashSet<>(targets);
-        DirtyMessages.Translator tr = translator(executor);
+        LinkedHashSet<UUID> unique;
+        DirtyMessages.Translator tr;
+
+        if (api.isClosed()) return false;
+        tr = translator(executor);
+        unique = new LinkedHashSet<>(targets);
 
         if (unique.isEmpty()) {
             reply.accept(tr.tr("dirtyshoe.command.no_targets"));
             return false;
         }
         self = unique.size() == 1 && unique.contains(executor);
-        if (executor != null && (unique.contains(executor) && !hasPermission(executor, base)
-                || unique.stream().anyMatch(target -> !target.equals(executor)) && !hasPermission(executor, others))) {
+        denied = executor != null && (unique.contains(executor) && !hasPermission(executor, base)
+                || unique.stream().anyMatch(target -> !target.equals(executor)) && !hasPermission(executor, others));
+        if (api.isClosed()) return false;
+        if (denied) {
             reply.accept(DirtyMessages.denied(tr));
             return false;
         }
         batchingVisuals = true;
         try {
             for (UUID target : unique) {
+                if (api.isClosed()) return false;
                 session = sessions.get(target);
                 if (session == null || session.loading || session.dead || !bridge.isRealPlayer(target) || !writable(target)) {
                     unavailable++;
                     failure = session != null && session.loading ? DirtyMessages.waitSync(tr) : DirtyMessages.notInWorld(tr);
                     continue;
                 }
+                if (api.isClosed()) return false;
                 result = operation.apply(target, session);
+                if (api.isClosed()) return false;
+                if (!current(target, session) || session.dead) {
+                    unavailable++;
+                    failure = DirtyMessages.notInWorld(tr);
+                    continue;
+                }
                 if (result == null) {
                     unstained++;
                     failure = DirtyMessages.noStain(tr);
                     continue;
                 }
+                // 汇总各目标的视觉变化以便批量同步
                 visualsChanged |= session.visualDirty;
                 applied++;
             }
         } finally {
             batchingVisuals = false;
         }
+        if (api.isClosed()) return false;
         if (visualsChanged) reconcileVisuals();
+        if (api.isClosed()) return false;
         if (unique.size() == 1) {
             result = applied > 0 ? result : failure;
             reply.accept(self ? result : tr.tr("dirtyshoe.command.target_result", bridge.getPlayerName(unique.iterator().next()), result));
@@ -1453,23 +1862,35 @@ public final class DirtyShoeServerCore {
 
     // 设置目标集合的护甲检测覆写并立即同步视觉与存档
     public boolean commandArmorCheck(UUID executor, Collection<UUID> targets, int override, Consumer<String> reply) {
-        DirtyMessages.Translator tr = translator(executor);
+        DirtyMessages.Translator tr;
+
+        if (api.isClosed()) return false;
+        tr = translator(executor);
 
         if (!SoilState.ArmorOverride.valid(override)) {
             reply.accept(DirtyMessages.invalidSyntax(tr));
             return false;
         }
         return applyTargets(executor, targets, DirtyPermission.ARMOR_CHECK, DirtyPermission.ARMOR_CHECK_OTHERS, reply, (target, session) -> {
-            session.soil.armorOverride = override;
-            dirtyPlayers.add(target);
-            syncArmorCheck(session);
-            session.visualDirty = true;
-            publishCommandVisual(session);
-            if (session.authenticated && !session.protocolMismatch) maybeSendSelfState(target, session, true);
+            applyArmorOverride(target, session, override, StateChange.Cause.COMMAND);
             return override == SoilState.ArmorOverride.FOLLOW
                 ? tr.tr("dirtyshoe.command.armor_default", tr.tr(session.soil.armorCheck ? "dirtyshoe.status.enabled" : "dirtyshoe.status.disabled"))
                 : DirtyMessages.armorChanged(tr, session.soil.armorCheck);
         });
+    }
+
+    // 共享护甲检测覆写逻辑供指令与公开 API 复用
+    boolean applyArmorOverride(UUID target, Session session, int override, int cause) {
+        if (session.soil.armorOverride == override) return false;
+        api.syncStateBaseline();
+        session.soil.armorOverride = override;
+        dirtyPlayers.add(target);
+        syncArmorCheck(session);
+        session.visualDirty = true;
+        publishCommandVisual(session);
+        if (session.authenticated && !session.protocolMismatch) maybeSendSelfState(target, session, true);
+        if (api.hasStateListeners()) api.notifyStateChangeIfChanged(target, session, cause, false);
+        return true;
     }
 
     // 保留玩家自身覆盖率入口
@@ -1479,33 +1900,80 @@ public final class DirtyShoeServerCore {
 
     // 为目标集合设置覆盖率
     public boolean commandSetCoverage(UUID executor, Collection<UUID> targets, double ratio, Consumer<String> reply) {
-        DirtyMessages.Translator tr = translator(executor);
+        DirtyMessages.Translator tr;
+
+        if (api.isClosed()) return false;
+        tr = translator(executor);
 
         if (!CommandInput.validRatio(ratio)) {
             reply.accept(DirtyMessages.invalidPercent(tr));
             return false;
         }
         return applyTargets(executor, targets, DirtyPermission.SET, DirtyPermission.SET_OTHERS, reply, (target, session) -> {
-            refreshCommandArmor(target, session);
-            session.soil.setCoverage(ratio);
-            finishSoilCommand(target, session);
+            if (!prepareSoilChange(target, session)) return null;
+            applySetCoverage(target, session, ratio, StateChange.Cause.COMMAND);
             return DirtyMessages.setCoverage(tr, ratio);
         });
     }
 
-    // 指令修改污渍前尽量同步最新穿戴槽位，确保未运行首帧时也能识别无标签护甲
-    private void refreshCommandArmor(UUID uuid, Session session) {
-        PlayerTickInput input = bridge.samplePlayer(uuid);
+    // 共享覆盖率修改逻辑供指令与公开 API 复用，返回是否产生实际图层变化
+    boolean applySetCoverage(UUID target, Session session, double ratio, int cause) {
+        long innerBefore;
+        long outerBefore;
+        long bootsBefore;
+        long leggingsBefore;
+        boolean changed;
 
+        innerBefore = session.soil.inner.version;
+        outerBefore = session.soil.outer.version;
+        bootsBefore = session.soil.boots == null ? -1L : session.soil.boots.version;
+        leggingsBefore = session.soil.leggings == null ? -1L : session.soil.leggings.version;
+        session.soil.setCoverage(ratio);
+        changed = innerBefore != session.soil.inner.version
+            || outerBefore != session.soil.outer.version
+            || bootsBefore != (session.soil.boots == null ? -1L : session.soil.boots.version)
+            || leggingsBefore != (session.soil.leggings == null ? -1L : session.soil.leggings.version);
+        if (!changed) return false;
+        finishSoilCommand(target, session);
+        if (api.hasStateListeners()) api.notifyStateChangeIfChanged(target, session, cause, false);
+        return true;
+    }
+
+    // 平台回调后核对目标仍指向同一会话且具备有效写入租约
+    private boolean current(UUID uuid, Session session) {
+        return sessions.get(uuid) == session && writable(uuid);
+    }
+
+    // 同步状态基线与最新装备绑定，并确认会话未关闭、未替换且未死亡
+    boolean prepareSoilChange(UUID uuid, Session session) {
+        api.syncStateBaseline();
+        return refreshCommandArmor(uuid, session) && !session.dead;
+    }
+
+    // 指令或公开接口修改污渍前同步最新穿戴槽位与裤腿显隐，全程复核当前会话一致性
+    private boolean refreshCommandArmor(UUID uuid, Session session) {
+        boolean maskParts;
+        PlayerTickInput input;
+
+        if (!current(uuid, session)) return false;
+        input = bridge.samplePlayer(uuid);
+        if (!current(uuid, session)) return false;
         if (input != null) {
+            maskParts = bridge.usesSkinMaskParts();
+            if (!current(uuid, session)) return false;
             session.hasBoots = input.hasBoots();
             session.hasLeggings = input.hasLeggings();
+            if (!maskParts) {
+                session.soil.leftOuter = input.leftOuter();
+                session.soil.rightOuter = input.rightOuter();
+            }
         }
         refreshArmorBindings(uuid, session, session.hasBoots, session.hasLeggings);
+        return current(uuid, session);
     }
 
     // 指令完成后同步实际发生变化的皮肤与护甲槽位
-    private void finishSoilCommand(UUID uuid, Session session) {
+    void finishSoilCommand(UUID uuid, Session session) {
         syncArmorSlot(uuid, session, Slot.BOOTS, session.hasBoots);
         syncArmorSlot(uuid, session, Slot.LEGGINGS, session.hasLeggings);
         markSkinChanges(uuid, session);
@@ -1520,18 +1988,43 @@ public final class DirtyShoeServerCore {
 
     // 独立跳过没有污渍的目标并汇总实际修改数量
     public boolean commandSetConcentration(UUID executor, Collection<UUID> targets, double ratio, Consumer<String> reply) {
-        DirtyMessages.Translator tr = translator(executor);
+        DirtyMessages.Translator tr;
+
+        if (api.isClosed()) return false;
+        tr = translator(executor);
 
         if (!CommandInput.validRatio(ratio)) {
             reply.accept(DirtyMessages.invalidPercent(tr));
             return false;
         }
         return applyTargets(executor, targets, DirtyPermission.SET, DirtyPermission.SET_OTHERS, reply, (target, session) -> {
-            refreshCommandArmor(target, session);
-            if (!session.soil.setConcentration(ratio)) return null;
-            finishSoilCommand(target, session);
+            if (!prepareSoilChange(target, session)) return null;
+            if (applySetConcentration(target, session, ratio, StateChange.Cause.COMMAND) < 0) return null;
             return DirtyMessages.setConcentration(tr, ratio);
         });
+    }
+
+    // 共享浓度修改逻辑供指令与公开 API 复用（负值无污渍、零值无变化、正值已修改）
+    int applySetConcentration(UUID target, Session session, double ratio, int cause) {
+        long innerBefore;
+        long outerBefore;
+        long bootsBefore;
+        long leggingsBefore;
+        boolean changed;
+
+        innerBefore = session.soil.inner.version;
+        outerBefore = session.soil.outer.version;
+        bootsBefore = session.soil.boots == null ? -1L : session.soil.boots.version;
+        leggingsBefore = session.soil.leggings == null ? -1L : session.soil.leggings.version;
+        if (!session.soil.setConcentration(ratio)) return -1;
+        changed = innerBefore != session.soil.inner.version
+            || outerBefore != session.soil.outer.version
+            || bootsBefore != (session.soil.boots == null ? -1L : session.soil.boots.version)
+            || leggingsBefore != (session.soil.leggings == null ? -1L : session.soil.leggings.version);
+        if (!changed) return 0;
+        finishSoilCommand(target, session);
+        if (api.hasStateListeners()) api.notifyStateChangeIfChanged(target, session, cause, false);
+        return 1;
     }
 
     // 保留玩家自身手动效果入口
@@ -1543,8 +2036,11 @@ public final class DirtyShoeServerCore {
     public boolean commandEffect(UUID executor, Collection<UUID> targets, boolean wet, int level, double seconds,
                                  boolean hideParticles, Consumer<String> reply) {
         int appliedLevel = seconds == 0.0 ? 0 : level;
-        double appliedSeconds = level == 0 ? 0.0 : seconds;
-        DirtyMessages.Translator tr = translator(executor);
+        double appliedSeconds = appliedLevel == 0 ? 0.0 : seconds;
+        DirtyMessages.Translator tr;
+
+        if (api.isClosed()) return false;
+        tr = translator(executor);
 
         if (level < CommandInput.Const.MIN_LEVEL || level > CommandInput.Const.MAX_LEVEL) {
             reply.accept(DirtyMessages.invalidLevel(tr));
@@ -1555,26 +2051,47 @@ public final class DirtyShoeServerCore {
             return false;
         }
         return applyTargets(executor, targets, DirtyPermission.EFFECT, DirtyPermission.EFFECT_OTHERS, reply, (target, session) -> {
-            (wet ? session.climate.wetCommand : session.climate.dryCommand).set(appliedLevel, appliedSeconds, hideParticles);
-            session.climate.refresh();
-            updateParticles(session);
-            publishCommandVisual(session);
-            dirtyPlayers.add(target);
-            if (session.authenticated && !session.protocolMismatch) maybeSendSelfState(target, session, true);
+            applyEffect(target, session, wet, appliedLevel, appliedSeconds, hideParticles, StateChange.Cause.COMMAND);
             return DirtyMessages.effectResult(tr, wet, appliedLevel, appliedSeconds);
         });
+    }
+
+    // 共享手动气候效果逻辑供指令与公开 API 复用
+    boolean applyEffect(UUID target, Session session, boolean wet, int level, double seconds, boolean hideParticles, int cause) {
+        int appliedLevel = seconds == 0.0 ? 0 : level;
+        double appliedSeconds = appliedLevel == 0 ? 0.0 : seconds;
+        boolean appliedHide = appliedLevel > 0 && hideParticles;
+        Climate.Manual manual = wet ? session.climate.wetCommand : session.climate.dryCommand;
+
+        if (manual.level == appliedLevel
+                && Double.compare(manual.remaining, appliedSeconds) == 0
+                && manual.hideParticles == appliedHide) {
+            return false;
+        }
+        api.syncStateBaseline();
+        manual.set(appliedLevel, appliedSeconds, appliedHide);
+        session.climate.refresh();
+        updateParticles(session);
+        publishCommandVisual(session);
+        dirtyPlayers.add(target);
+        if (session.authenticated && !session.protocolMismatch) maybeSendSelfState(target, session, true);
+        if (api.hasStateListeners()) api.notifyStateChangeIfChanged(target, session, cause, true);
+        return true;
     }
 
     // 玩家死亡时清空皮肤脏污与气候（保留护甲脏污与护甲开关）并清除他人视野中的旧脏污
     public void onPlayerDeath(UUID uuid) {
         Session session = sessions.get(uuid);
 
+        if (api.isClosed()) return;
         if (session == null || session.dead || !session.loading && !writable(uuid)) return;
+        session.abortedStep = true;
         if (session.loading) {
             session.pendingDeath = true;
             session.dead = true;
             return;
         }
+        api.syncStateBaseline();
         session.simulation.clearForDeath();
         updateParticles(session);
         session.lastInnerVersion = session.soil.inner.version;
@@ -1582,22 +2099,28 @@ public final class DirtyShoeServerCore {
         session.dead = true;
         session.visualDirty = true;
         dirtyPlayers.add(uuid);
+        api.onSessionDestroyed(session.sessionId);
         reconcileVisuals();
+        if (api.hasStateListeners()) api.notifyStateChangeIfChanged(uuid, session, StateChange.Cause.DEATH, false);
     }
 
     // 玩家死亡重生后取消屏蔽并重新下发自身状态与视野内视觉包
     public void onPlayerRespawn(UUID uuid) {
         Session session = sessions.get(uuid);
 
+        if (api.isClosed()) return;
         if (session == null || !bridge.isRealPlayer(uuid) || !session.loading && !writable(uuid)) return;
+        session.abortedStep = true;
         session.dead = false;
         if (session.loading) return;
+        api.syncStateBaseline();
         session.simulation.teleport();
         session.visualDirty = true;
         session.selfSentRevision = -1L;
-        refreshArmorBindings(uuid, session, session.hasBoots, session.hasLeggings);
+        if (!refreshCommandArmor(uuid, session)) return;
         if (session.authenticated && !session.protocolMismatch) maybeSendSelfState(uuid, session, true);
         reconcileVisuals();
+        if (api.hasStateListeners()) api.notifyStateChangeIfChanged(uuid, session, StateChange.Cause.RESPAWN, false);
     }
 
     // 玩家切换维度时重置位移参考点并立即触发视觉对账
@@ -1606,7 +2129,9 @@ public final class DirtyShoeServerCore {
         String dimension;
         Set<UUID> targets = tracked.get(uuid);
 
+        if (api.isClosed()) return;
         if (!writable(uuid)) return;
+        session.abortedStep = true;
         session.simulation.teleport();
         dimension = bridge.getDimensionKey(uuid);
         // 切维度通知可能晚于新世界的开始追踪，只清掉已经确认跨维度的旧关系
@@ -1625,9 +2150,11 @@ public final class DirtyShoeServerCore {
         Session session = sessions.remove(uuid);
 
         earlyHellos.remove(uuid);
+        earlyFeatures.remove(uuid);
         tracked.remove(uuid);
         for (Set<UUID> targets : tracked.values()) targets.remove(uuid);
         if (session == null) return;
+        api.onSessionDestroyed(session.sessionId);
         session.pendingMask = null;
         for (var entry : sessions.entrySet()) clearVisual(entry.getKey(), entry.getValue(), uuid);
         if (session.loading) {
@@ -1638,6 +2165,7 @@ public final class DirtyShoeServerCore {
         if (!hasLease(uuid, session)) {
             discardSnapshot(uuid);
             removeEvicted(storage.discardPlayerArmor(uuid));
+            if (session.readyNotified) notifyUnload(uuid);
             return;
         }
         drainPlayerWrites();
@@ -1647,6 +2175,19 @@ public final class DirtyShoeServerCore {
             storage.releasePlayerLockAsync(uuid);
         }
         saveArmorAsync();
+        if (session.readyNotified) notifyUnload(uuid);
+    }
+
+    // 确保同一玩家的全部卸载监听器完成后再执行回调内重入的登录请求
+    private void notifyUnload(UUID uuid) {
+        unloading.put(uuid, false);
+        try {
+            api.onPlayerUnload(uuid);
+        } finally {
+            if (Boolean.TRUE.equals(unloading.remove(uuid))) {
+                onPlayerJoin(uuid);
+            }
+        }
     }
 
     // 玩家登出入口，委托统一离场流程
@@ -1659,19 +2200,16 @@ public final class DirtyShoeServerCore {
         Climate.Snapshot before = session.savedClimate;
         Climate.Snapshot now = session.climate.snapshot();
 
-        return before.rainDecay() != now.rainDecay() || before.dimensionWetValue() != now.dimensionWetValue()
-            || before.dimensionDryValue() != now.dimensionDryValue()
+        return session.climate.sourceChanged(before)
             || before.wetManualHideParticles() != now.wetManualHideParticles()
             || before.dryManualHideParticles() != now.dryManualHideParticles()
             || before.wetManualLevel() != now.wetManualLevel() || before.dryManualLevel() != now.dryManualLevel()
             || before.wetManualRemaining() != now.wetManualRemaining() || before.dryManualRemaining() != now.dryManualRemaining()
-            || before.wasWater() != now.wasWater() || before.wasLava() != now.wasLava()
-            || before.wasRain() != now.wasRain() || before.wasSnow() != now.wasSnow()
             || before.rainBonus() != now.rainBonus() || before.snowBonus() != now.snowBonus()
-            || before.lavaProtection() != now.lavaProtection()
+            || session.climate.heatChanged(before)
             || before.automaticWet() != now.automaticWet() || before.automaticDry() != now.automaticDry()
             || before.waterAge() != now.waterAge() && Math.min(before.waterAge(), now.waterAge()) < Climate.Const.WATER_DECAY_SECONDS
-            || (now.rainBonus() > 0.0 || now.snowBonus() > 0.0 || now.lavaProtection() > 0.0)
+            || (now.rainBonus() > 0.0 || now.snowBonus() > 0.0 || now.lavaProtection() > 0.0 || now.fireProtection() > 0.0)
                 && (before.interval() != now.interval() || before.activity() != now.activity());
     }
 
@@ -1766,7 +2304,7 @@ public final class DirtyShoeServerCore {
 
     // 发送已预编码的字节数组给指定玩家
     private boolean sendRaw(UUID uuid, byte[] encoded) {
-        if (!writable(uuid)) return false;
+        if (api.isClosed() || !writable(uuid)) return false;
         try {
             bridge.sendToPlayer(uuid, encoded);
             return true;

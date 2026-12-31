@@ -83,10 +83,13 @@ public abstract class ClientSession extends ClientSessionState {
         } else if (serverSynced) {
             if (message instanceof DirtyShoeProtocol.SelfState state) {
                 engine.climate.restore(state.climate());
+                engine.climate.setScoped(state.scopedWet(), state.scopedDry());
                 engine.ground = state.ground();
                 engine.currentMultiplier = state.currentMultiplier();
                 engine.dirtRateMultiplier = state.dirtRateMultiplier();
                 engine.showHudEffects = state.showHudEffects();
+            } else if (message instanceof DirtyShoeProtocol.ClientFeaturePolicy policy) {
+                handleFeaturePolicy(policy);
             } else if (message instanceof DirtyShoeProtocol.RemoteVisual visual) {
                 handleRemoteVisual(visual);
             } else if (message instanceof DirtyShoeProtocol.RemoteClear clear) {

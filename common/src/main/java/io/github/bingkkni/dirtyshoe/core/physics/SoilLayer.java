@@ -266,20 +266,30 @@ public final class SoilLayer {
     }
 
     // 干燥跳跃时抖落少量浮尘，不影响已固着灰尘与浑水污渍
-    public void shake() {
+    public void shake(float fraction) {
         float loss;
+        float nextLoose;
+        float nextDepth;
         boolean wasDirty;
 
+        if (!Float.isFinite(fraction) || fraction <= 0.0f) return;
+        // 限制单次抖落比例不超过现有浮尘总量
+        fraction = Math.min(1.0f, fraction);
         if (dirtyCount == 0) return;
         for (int i = 0; i < depth.length; i++) {
             if (loose[i] <= 0.0f || !visible(i)) continue;
             wasDirty = dirty(i);
-            // 按当前剩余浮尘量的固定比例计算单次抖落损失
-            loss = loose[i] * Const.SHAKE_DECAY;
-            loose[i] -= loss;
-            depth[i] -= loss;
+            // 按当前剩余浮尘量的指定比例计算单次抖落损失
+            loss = loose[i] * fraction;
+            // 扣除抖落的浮尘并从总浓度同步扣除相同损失
+            nextLoose = Math.max(0.0f, loose[i] - loss);
+            nextDepth = Math.max(0.0f, depth[i] - loss);
+            if (nextLoose == loose[i] && nextDepth == depth[i]) continue;
+            loose[i] = nextLoose;
+            depth[i] = nextDepth;
             // 抖落后跨过脏污阈值时必须清零残值，防止后续编码计数错位
             if (wasDirty && !dirty(i)) {
+                // 扣减已清洁的像素数
                 dirtyCount--;
                 depth[i] = 0.0f;
                 loose[i] = 0.0f;
@@ -289,22 +299,48 @@ public final class SoilLayer {
         }
     }
 
+    // 统计全部可见脏污像素的平均色调，无脏可见像素时返回 -1
+    public int representativeTint() {
+        int count = 0;
+        int rgb;
+        long rSum = 0L;
+        long gSum = 0L;
+        long bSum = 0L;
+
+        if (dirtyCount == 0) return -1;
+        for (int i = 0; i < depth.length; i++) {
+            if (!visible(i) || !dirty(i)) continue;
+            rgb = tint[i];
+            // 分别累加三通道以便按可见脏像素数求均值
+            rSum += (rgb >> 16) & 255;
+            gSum += (rgb >> 8) & 255;
+            bSum += rgb & 255;
+            count++;
+        }
+        if (count == 0) return -1;
+        // 将三通道均值重新打包为 RGB
+        return ((int) (rSum / count) << 16) | ((int) (gSum / count) << 8) | (int) (bSum / count);
+    }
+
     // 统一设置可见污渍深度，用于整层清除或完全染深
     public void setDepth(float value) {
         value = clamp(value);
         for (int i = 0; i < depth.length; i++) {
-            if (visible(i) && dirty(i)) setPixelDepth(i, value);
+            if (visible(i) && dirty(i)) setPixelDepth(i, value, StainMaterial.Const.DEFAULT_DUST);
         }
     }
 
-    // 按指令增添普通浮尘或调整原污渍深度，不改变其色调和固着比例
-    void setPixelDepth(int i, float value) {
+    // 按指定材质增添新污渍或调整原污渍深度，已脏像素保留原色调与固着比例
+    void setPixelDepth(int i, float value, StainMaterial material) {
+        if (i < 0 || i >= depth.length || !Float.isFinite(value)) return;
+        // 规范化手动浓度到有效区间
+        value = clamp(value);
         if (depth[i] == value) return;
         if (!(value > Const.DIRTY_THRESHOLD)) {
             clear(i);
         } else if (!dirty(i)) {
-            // 新增位置采用普通行走首击的浮尘比例和命中档位
-            restorePixel(i, value, value * Const.LOOSE_RATIO, Const.DEFAULT_TINT_RGB, 1);
+            // 新沾位置采用传入材质的色调与浮尘比例
+            restorePixel(i, value, value * material.looseRatio(), material.tintRgb(), 1);
         } else {
             // 浮尘随总浓度同比缩放，完全固着的沉积物仍不受跳跃影响
             loose[i] = loose[i] / depth[i] * value;

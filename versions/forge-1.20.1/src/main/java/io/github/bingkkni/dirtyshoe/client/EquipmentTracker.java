@@ -181,18 +181,22 @@ public final class EquipmentTracker extends EquipmentCache {
         return tag == null ? "" : ArmorTags.read(tag);
     }
 
-    // 比较同一时刻的物品标签与能力数据，仅在内容变化时重新编码指纹
+    // 比较同一时刻的有效护甲标签与能力数据，仅在内容变化时重新编码指纹
     public static String canonicalSignature(ItemStack stack) {
+        if (!eligible(stack)) return null;
+        return boundSignature(stack, stack.getItem());
+    }
+
+    // 结合指定物品身份与物品栈当前标签计算规范指纹，兼容原栈取空后的标签比对
+    public static String boundSignature(ItemStack stack, Item item) {
         String signature;
-        Item item;
         CompoundTag saved;
         CompoundTag tag;
         Tag capabilities;
         CachedSignature cached;
         WeakHashMap<ItemStack, CachedSignature> cache;
 
-        if (!eligible(stack)) return null;
-        item = stack.getItem();
+        if (stack == null || item == null) return null;
         // ForgeCaps 可在根标签不变时独立增删或修改，必须在查询缓存前重新读取
         saved = stack.save(new CompoundTag());
         tag = saved.getCompound(Const.TAG_KEY);
@@ -205,7 +209,7 @@ public final class EquipmentTracker extends EquipmentCache {
         cached = cache.get(stack);
         if (cached != null && cached.item() == item && cached.tag().equals(tag)
                 && Objects.equals(cached.capabilities(), capabilities)) return cached.signature();
-        // 沿用存档中的规范格式，避免已有本地护甲失去匹配
+        // 沿用存档中的规范格式，使用绑定物品身份与当前规范标签计算指纹
         signature = AtomicFiles.sha256Hex(BuiltInRegistries.ITEM.getKey(item) + "\n" + canonicalTag(tag)
             + "\n" + (capabilities == null ? "" : canonicalTag(capabilities)));
         // 模组能力提供者可能反复返回同一份可变标签，缓存时必须单独拷贝

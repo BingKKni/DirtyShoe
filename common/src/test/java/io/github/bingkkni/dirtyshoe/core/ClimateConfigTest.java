@@ -1,5 +1,6 @@
 package io.github.bingkkni.dirtyshoe.core;
 
+import io.github.bingkkni.dirtyshoe.core.storage.DirtyShoeConfig.ActionSettings;
 import com.google.gson.Gson;
 import com.google.gson.JsonObject;
 import com.google.gson.JsonParser;
@@ -715,25 +716,30 @@ class ClimateConfigTest {
         assertEquals("View current status", messages.format("unknown", "dirtyshoe.menu.current"));
     }
 
-    // 常驻潮湿与岩浆合成，手动效果到期恢复环境水花
+    // 岩浆压制常驻潮湿，手动效果到期恢复环境水花
     @Test
     void climateAndVisibility() {
         Climate climate = new Climate();
         RainSettings settings = new RainSettings();
 
+        assertEquals(0.001, settings.rainWetDecay);
         settings.rainWetGain = 2.5;
         settings.rainWetCap = 2.0;
         settings.rainWetDecay = 0.5;
-        climate.tick(0.25, false, true, false, 0.5, 3.0, 0.5, true, 0.0, settings);
+        climate.tick(0.25, false, true, false, false, false, 0.5, 3.0, 0.5, true, 0.0, settings);
+        assertEquals(0, climate.automaticWet);
+        assertEquals(0, climate.remaining(true));
+        assertEquals(0.8, climate.automaticDry, 1e-8);
+        climate.tick(0.25, false, false, false, false, false, 0.5, 3.0, 0.5, true, 0, settings);
         assertEquals(3.0, climate.automaticWet);
-        assertEquals(0.575, climate.automaticDry, 1e-8);
+        assertEquals(0.4425, climate.snapshot().lavaProtection(), 1e-9);
         assertEquals(Climate.Const.PERMANENT, climate.remaining(true));
         assertEquals(2.0, climate.snapshot().rainBonus());
         assertTrue(climate.snapshot().valid());
         assertEquals(5, climate.wetParticleLevel());
         climate.wetCommand.set(1, 0.25, true);
         assertEquals(0, climate.wetParticleLevel());
-        climate.tick(0.25, false, false, false, 0.0, 0.0, 0.0, true, 0.0, settings);
+        climate.tick(0.25, false, false, false, false, false, 0.0, 0.0, 0.0, true, 0.0, settings);
         assertFalse(climate.wetCommand.hideParticles);
         assertEquals(1.5, climate.automaticWet);
         assertEquals(0.75, climate.remaining(true));
@@ -750,7 +756,7 @@ class ClimateConfigTest {
         settings.thunderDirtMultiplier = 3.0;
         for (double rain : List.of(0.0, 0.5, 1.0)) {
             simulation.step(new PlayerSimulation.StepInput(0, 0, 0, true, false, false, false, false,
-                true, true, true, 1.0, rain, 0.0, 0.0, settings, 1.0, null));
+                true, true, true, 1.0, rain, 0.0, 0.0, settings, new ActionSettings(), 1.0, null, false, PlayerSimulation.RuntimeModifiers.Const.NONE));
             assertEquals(rain == 0.0 ? 1.0 : rain < 1.0 ? 2.0 : 3.0, simulation.currentMultiplier);
         }
     }

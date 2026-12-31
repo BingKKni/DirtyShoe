@@ -1,5 +1,7 @@
 package io.github.bingkkni.dirtyshoe.client;
 
+import io.github.bingkkni.dirtyshoe.client.compat.extragore.BloodCommands;
+import io.github.bingkkni.dirtyshoe.client.compat.extragore.ExtraGoreBridge;
 import io.github.bingkkni.dirtyshoe.network.ClientPacketDispatch;
 import net.minecraft.client.Minecraft;
 import net.minecraftforge.client.event.ClientPlayerNetworkEvent;
@@ -8,6 +10,7 @@ import net.minecraftforge.common.MinecraftForge;
 import net.minecraftforge.event.GameShuttingDownEvent;
 import net.minecraftforge.event.TagsUpdatedEvent;
 import net.minecraftforge.event.TickEvent;
+import net.minecraftforge.eventbus.api.EventPriority;
 import net.minecraftforge.fml.loading.FMLPaths;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -48,9 +51,18 @@ public final class DirtyShoeClient {
         SESSIONS.reset(reason);
     }
 
+    // 在 Extra Gore 默认优先级 tick 结束后推进纯客户端独立血渍采样
+    private static void tickBloodCompat(Minecraft mc) {
+        DirtyShoeEngine engine = SESSIONS.engine();
+
+        if (engine != null) engine.blood.tick(mc);
+    }
+
     // 加载地表规则、挂接收包分发并向 Forge 事件总线注册客户端事件监听
     public static void init() {
         rules = new GroundRules(FMLPaths.CONFIGDIR.get(), LOG);
+        ExtraGoreBridge.init();
+        DirtyCommands.setExtension(BloodCommands.EXTENSION);
         ClientPacketDispatch.register(SESSIONS::receive);
         MinecraftForge.EVENT_BUS.addListener((GameShuttingDownEvent event) -> reset("client stopping"));
         MinecraftForge.EVENT_BUS.addListener((TagsUpdatedEvent event) -> Minecraft.getInstance().execute(rules::invalidateCache));
@@ -60,6 +72,9 @@ public final class DirtyShoeClient {
         MinecraftForge.EVENT_BUS.addListener((ClientPlayerNetworkEvent.LoggingOut event) -> SESSIONS.disconnected(event.getConnection()));
         MinecraftForge.EVENT_BUS.addListener((TickEvent.ClientTickEvent event) -> {
             if (event.phase == TickEvent.Phase.END) SESSIONS.tick(Minecraft.getInstance());
+        });
+        MinecraftForge.EVENT_BUS.addListener(EventPriority.LOWEST, (TickEvent.ClientTickEvent event) -> {
+            if (event.phase == TickEvent.Phase.END) tickBloodCompat(Minecraft.getInstance());
         });
         LOG.info("物理灰尘 / DirtyShoe initialized for Forge 1.20.1");
     }

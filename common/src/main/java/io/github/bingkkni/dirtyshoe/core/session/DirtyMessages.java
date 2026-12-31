@@ -8,6 +8,7 @@ import io.github.bingkkni.dirtyshoe.core.protocol.DirtyPermission;
 import io.github.bingkkni.dirtyshoe.core.server.ServerI18n;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Locale;
 import java.util.function.IntPredicate;
 import java.util.function.Predicate;
 
@@ -36,11 +37,11 @@ public final class DirtyMessages {
 
     // 客户端单边帮助保留全部本地指令
     public static List<String> help(Translator tr, boolean server) {
-        return help(tr, server, permission -> true);
+        return help(tr, server, permission -> true, false);
     }
 
-    // 按执行者实际权限生成可见指令菜单
-    public static List<String> help(Translator tr, boolean server, Predicate<DirtyPermission> allowed) {
+    // 按执行者实际权限与客户端扩展能力生成可见指令菜单
+    public static List<String> help(Translator tr, boolean server, Predicate<DirtyPermission> allowed, boolean showBloodCommands) {
         String targets;
         List<String> lines = new ArrayList<>();
 
@@ -56,6 +57,10 @@ public final class DirtyMessages {
                 ? allowed.test(DirtyPermission.SET) ? "[targets] " : "<targets> " : "";
             lines.add("§a/dirtyshoe set coverage " + targets + "<0%~100%> §7- §f" + tr.tr("dirtyshoe.menu.coverage"));
             lines.add("§a/dirtyshoe set concentration " + targets + "<0%~100%> §7- §f" + tr.tr("dirtyshoe.menu.concentration"));
+        }
+        if (showBloodCommands) {
+            lines.add("§a/dirtyshoe set bloodcoverage <0%~100%> §7- §f" + tr.tr("dirtyshoe.menu.bloodcoverage"));
+            lines.add("§a/dirtyshoe set bloodconcentration <0%~100%> §7- §f" + tr.tr("dirtyshoe.menu.bloodconcentration"));
         }
         if (allowed.test(DirtyPermission.EFFECT) || allowed.test(DirtyPermission.EFFECT_OTHERS)) {
             targets = server && allowed.test(DirtyPermission.EFFECT_OTHERS)
@@ -77,8 +82,8 @@ public final class DirtyMessages {
             "dirtyshoe.status.multiplier",
             SurfaceRules.pct(currentMultiplier * soil.meanColor(Const.ALL_PIXELS)),
             SurfaceRules.number(ground),
-            SurfaceRules.pct(climate.wet),
-            SurfaceRules.pct(climate.dry)
+            climatePercent(climate.effectiveWet()),
+            climatePercent(climate.effectiveDry())
         ));
         lines.add(tr.tr("dirtyshoe.status.armor", tr.tr(soil.armorCheck ? "dirtyshoe.status.enabled" : "dirtyshoe.status.disabled")));
         appendLayer(lines, tr, "dirtyshoe.layer.boots", soil.boots);
@@ -88,6 +93,14 @@ public final class DirtyMessages {
         appendManual(lines, tr, "effect.dirtyshoe.wet", climate.wetCommand);
         appendManual(lines, tr, "effect.dirtyshoe.dry", climate.dryCommand);
         return lines;
+    }
+
+    // 格式化气候百分比并在微量有效正值被常规精度舍入为零时保留有效数字
+    private static String climatePercent(double value) {
+        String text = SurfaceRules.pct(value);
+
+        // 常规舍入为零时改用有效数字形式展示正值
+        return value > 0.0 && "0%".equals(text) ? String.format(Locale.ROOT, "%.2g%%", value * 100.0) : text;
     }
 
     // 追加单个存在有效像素的图层状态行
@@ -125,6 +138,21 @@ public final class DirtyMessages {
     // 浓度修改成功反馈
     public static String setConcentration(Translator tr, double ratio) {
         return tr.tr("dirtyshoe.command.set_concentration", SurfaceRules.pct(ratio));
+    }
+
+    // 血渍覆盖率修改成功反馈
+    public static String setBloodCoverage(Translator tr, double ratio) {
+        return tr.tr("dirtyshoe.command.set_blood_coverage", SurfaceRules.pct(ratio));
+    }
+
+    // 血渍浓度修改成功反馈
+    public static String setBloodConcentration(Translator tr, double ratio) {
+        return tr.tr("dirtyshoe.command.set_blood_concentration", SurfaceRules.pct(ratio));
+    }
+
+    // 无血渍可调节反馈
+    public static String noBlood(Translator tr) {
+        return tr.tr("dirtyshoe.command.no_blood");
     }
 
     // 手动效果设置或清除反馈

@@ -1,5 +1,6 @@
 package io.github.bingkkni.dirtyshoe.client;
 
+import io.github.bingkkni.dirtyshoe.core.storage.DirtyShoeConfig.ActionSettings;
 import io.github.bingkkni.dirtyshoe.core.physics.Climate;
 import io.github.bingkkni.dirtyshoe.core.physics.MediumContact;
 import io.github.bingkkni.dirtyshoe.core.physics.PlayerSimulation;
@@ -20,7 +21,8 @@ final class ContactPhysics {
     }
 
     // 按当前接触介质委托共享步进器执行清洗与浑水沉积
-    void tick(MediumContact contact, boolean spectator, boolean swimming, boolean canMove, double horizontal, double distance) {
-        simulation.tickContacts(contact, spectator, swimming, canMove, horizontal, distance, 1.0);
+    void tick(MediumContact contact, boolean spectator, boolean swimming, boolean canMove, double horizontal, double distance, ActionSettings actions) {
+        simulation.tickContacts(contact, spectator, swimming, canMove, horizontal, distance, 1.0,
+            actions, 1.0, PlayerSimulation.WashPolicy.Const.DEFAULT);
     }
 }

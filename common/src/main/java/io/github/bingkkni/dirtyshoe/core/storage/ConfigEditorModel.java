@@ -6,6 +6,7 @@ import io.github.bingkkni.dirtyshoe.core.server.ServerI18n;
 import io.github.bingkkni.dirtyshoe.core.storage.DirtyShoeConfig.BlockDefaults;
 import io.github.bingkkni.dirtyshoe.core.storage.DirtyShoeConfig.DimensionClimate;
 import io.github.bingkkni.dirtyshoe.core.storage.DirtyShoeConfig.MessageMode;
+import java.math.BigDecimal;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.List;
@@ -89,11 +90,20 @@ public final class ConfigEditorModel {
     // 表单拒绝越界、非有限数和非十进制文本
     public static boolean number(String text, double max, DoubleConsumer write) {
         double value;
+        BigDecimal decimal;
 
-        if (text == null || !Const.NUMBER.matcher(text).matches()) return false;
-        value = Double.parseDouble(text);
-        if (!Double.isFinite(value) || value < 0 || value > max) return false;
-        write.accept(value);
+        if (text == null || text.startsWith("-") || !Const.NUMBER.matcher(text).matches()) return false;
+        try {
+            decimal = new BigDecimal(text);
+        } catch (NumberFormatException ex) {
+            return false;
+        }
+        // 转换前检查精确上界，转换后拒绝非零倍率下溢
+        if (decimal.signum() < 0 || decimal.compareTo(BigDecimal.valueOf(max)) > 0) return false;
+        // 将通过十进制范围校验的倍率转换为运行时精度
+        value = decimal.doubleValue();
+        if (!Double.isFinite(value) || decimal.signum() > 0 && value == 0.0) return false;
+        write.accept(value == 0.0 ? 0.0 : value);
         return true;
     }
 
@@ -154,6 +164,28 @@ public final class ConfigEditorModel {
         return result;
     }
 
+    // 按界面顺序绑定各动作的倍率与校验上限
+    public List<Field> actions() {
+        var actions = draft.actions;
+
+        return List.of(
+            new Field("water_walk_wash", actions.waterWalkWash, DirtyShoeConfig.Const.MAX_WASH_STAIN, value -> actions.waterWalkWash = value),
+            new Field("water_swim_wash", actions.waterSwimWash, DirtyShoeConfig.Const.MAX_WASH_STAIN, value -> actions.waterSwimWash = value),
+            new Field("cauldron_wash", actions.cauldronWash, DirtyShoeConfig.Const.MAX_WASH_STAIN, value -> actions.cauldronWash = value),
+            new Field("lava_wash", actions.lavaWash, DirtyShoeConfig.Const.MAX_WASH_STAIN, value -> actions.lavaWash = value),
+            new Field("fire_wash", actions.fireWash, DirtyShoeConfig.Const.MAX_WASH_STAIN, value -> actions.fireWash = value),
+            new Field("snow_wash", actions.snowWash, DirtyShoeConfig.Const.MAX_WASH_STAIN, value -> actions.snowWash = value),
+            new Field("powder_snow_wash", actions.powderSnowWash, DirtyShoeConfig.Const.MAX_WASH_STAIN, value -> actions.powderSnowWash = value),
+            new Field("dry_jump_shake", actions.dryJumpShake, DirtyShoeConfig.Const.MAX_SHAKE, value -> actions.dryJumpShake = value),
+            new Field("dirty_water_idle_stain", actions.dirtyWaterIdleStain, DirtyShoeConfig.Const.MAX_WASH_STAIN, value -> actions.dirtyWaterIdleStain = value),
+            new Field("dirty_water_walk_stain", actions.dirtyWaterWalkStain, DirtyShoeConfig.Const.MAX_WASH_STAIN, value -> actions.dirtyWaterWalkStain = value),
+            new Field("dirty_water_swim_stain", actions.dirtyWaterSwimStain, DirtyShoeConfig.Const.MAX_WASH_STAIN, value -> actions.dirtyWaterSwimStain = value),
+            new Field("sprint_dirt", actions.sprintDirt, DirtyShoeConfig.Const.MAX_DIRT, value -> actions.sprintDirt = value),
+            new Field("clean_water_walk_dirt", actions.cleanWaterWalkDirt, DirtyShoeConfig.Const.MAX_DIRT, value -> actions.cleanWaterWalkDirt = value),
+            new Field("dry_jump_dirt", actions.dryJumpDirt, DirtyShoeConfig.Const.MAX_DIRT, value -> actions.dryJumpDirt = value)
+        );
+    }
+
     // 降雨参数采用与配置读写相同的上限
     public List<Field> rain() {
         var rain = draft.rain;
@@ -192,10 +224,11 @@ public final class ConfigEditorModel {
 
     // 保存前检查结构与键名，有限数值由配置统一钳制
     public boolean valid() {
-        if (draft.rain == null || draft.blockDefaults == null || draft.blocks == null || draft.blockTags == null
+        if (draft.actions == null || draft.rain == null || draft.blockDefaults == null || draft.blocks == null || draft.blockTags == null
                 || draft.dimensions == null || draft.dirtyWaterBiomes == null || !validLocale(draft.serverLocale)
                 || !(MessageMode.SERVER_ONLY.equals(draft.messageMode) || MessageMode.FOLLOW_CLIENT.equals(draft.messageMode))
                 || !Double.isFinite(draft.dirtRateMultiplier)) return false;
+        for (Field field : actions()) if (!Double.isFinite(field.value()) || field.value() < 0 || field.value() > field.max()) return false;
         for (Field field : rain()) if (!Double.isFinite(field.value())) return false;
         for (Field field : materials()) if (!Double.isFinite(field.value())) return false;
         for (String id : draft.dirtyWaterBiomes) if (!validId(id)) return false;

@@ -6,7 +6,7 @@ import io.github.bingkkni.dirtyshoe.core.physics.SoilLayer;
 import io.github.bingkkni.dirtyshoe.core.physics.SoilState;
 
 // 共享 NativeImage 使用 ABGR 字节序的版本所需的皮肤展开、采样与混色算法
-final class TexturePixels {
+public final class TexturePixels {
     private TexturePixels() {}
 
     // 在 NativeImage 内部 ABGR 小端存储格式与逻辑层 ARGB 格式之间互换红蓝通道
@@ -156,29 +156,81 @@ final class TexturePixels {
             | (int) (bSum / aWeight);
     }
 
-    // 复用画布时从当前原皮重新合成，避免叠加上一次的染色
-    static void composeSkin(NativeImage source, NativeImage target, SoilState state) {
+    // 按 Porter-Duff 规则将上层血渍叠加在普通灰尘之上并打包为 ARGB，无污渍返回零
+    public static int compositeArgb(float baseDepth, int baseTint, float overlayDepth, int overlayTint) {
+        int alpha;
+        int combinedTint;
+        float safeBase = Float.isFinite(baseDepth) && baseDepth > 0.0f ? Math.min(1.0f, baseDepth) : 0.0f;
+        float safeOverlay = Float.isFinite(overlayDepth) && overlayDepth > 0.0f ? Math.min(1.0f, overlayDepth) : 0.0f;
+        float combinedDepth;
+
+        if (safeBase <= 0.0f && safeOverlay <= 0.0f) return 0;
+        // 血渍覆盖灰尘时按标准 Porter-Duff 公式合成总覆盖深度与混色
+        combinedDepth = safeOverlay + safeBase * (1.0f - safeOverlay);
+        combinedTint = safeBase <= 0.0f
+            ? (overlayTint & 0xffffff)
+            : safeOverlay <= 0.0f
+                ? (baseTint & 0xffffff)
+                : SoilLayer.mix(baseTint, overlayTint, safeOverlay / combinedDepth);
+        // 将合成深度量化为非零可见透明度字节
+        alpha = Math.max(1, Math.min(255, Math.round(combinedDepth * 255.0f)));
+        // 将透明度字节与合成色彩重新打包为 ARGB
+        return (alpha << 24) | combinedTint;
+    }
+
+    // 复用画布时从当前原皮重新合成普通灰尘层
+    public static void composeSkin(NativeImage source, NativeImage target, SoilState state) {
+        composeSkin(source, target, state, null);
+    }
+
+    // 复用画布时从当前原皮一次性合成普通灰尘与叠加血渍层，避免多次上传或残留旧染色
+    public static void composeSkin(NativeImage source, NativeImage target, SoilState ordinary, SoilState overlay) {
         LegPixel pixel;
 
         target.copyFrom(source);
         for (int i = 0; i < LegPixel.Const.COUNT; i++) {
             pixel = LegPixel.ALL.get(i);
-            // 将腿部逻辑像素映射到皮肤内外层各自的纹理坐标
-            blend(target, pixel.skinU(false), pixel.skinV(false), state.inner, i);
-            blend(target, pixel.skinU(true), pixel.skinV(true), state.outer, i);
+            // 将腿部逻辑像素映射到皮肤内外层各自的纹理坐标并一次性混色
+            blend(
+                target,
+                pixel.skinU(false),
+                pixel.skinV(false),
+                ordinary == null ? null : ordinary.inner,
+                overlay == null ? null : overlay.inner,
+                i
+            );
+            blend(
+                target,
+                pixel.skinU(true),
+                pixel.skinV(true),
+                ordinary == null ? null : ordinary.outer,
+                overlay == null ? null : overlay.outer,
+                i
+            );
         }
     }
 
-    // 将单个逻辑像素的污渍混合写入目标皮肤贴图对应的全部子像素，并完成 ARGB/ABGR 通道互转
-    private static void blend(NativeImage image, int u, int v, SoilLayer layer, int i) {
+    // 将单个逻辑像素的灰尘与叠层污渍按 Porter-Duff 规则写入目标皮肤贴图全部子像素
+    private static void blend(NativeImage image, int u, int v, SoilLayer ordinary, SoilLayer overlay, int i) {
         int x0;
         int x1;
         int y0;
         int y1;
         int original;
+        int combinedTint;
         int mixed;
+        float baseDepth = ordinary != null && ordinary.dirty(i) && ordinary.exists(i) ? Math.min(1.0f, ordinary.depth[i]) : 0.0f;
+        float overlayDepth = overlay != null && overlay.dirty(i) && overlay.exists(i) ? Math.min(1.0f, overlay.depth[i]) : 0.0f;
+        float combinedDepth;
 
-        if (!layer.dirty(i) || !layer.exists(i)) return;
+        if (baseDepth <= 0.0f && overlayDepth <= 0.0f) return;
+        // 计算上层血渍覆盖普通灰尘后的有效浓度与混合色调
+        combinedDepth = overlayDepth + baseDepth * (1.0f - overlayDepth);
+        combinedTint = baseDepth <= 0.0f
+            ? overlay.tint[i]
+            : overlayDepth <= 0.0f
+                ? ordinary.tint[i]
+                : SoilLayer.mix(ordinary.tint[i], overlay.tint[i], overlayDepth / combinedDepth);
         // 将逻辑 UV 单元格映射到贴图子像素矩形
         x0 = u * image.getWidth() / 64;
         x1 = Math.min(image.getWidth(), Math.max(x0 + 1, (u + 1) * image.getWidth() / 64));
@@ -188,8 +240,8 @@ final class TexturePixels {
             for (int x = x0; x < x1; x++) {
                 original = swapRedBlue(image.getPixelRGBA(x, y));
                 if ((original >>> 24) != 0) {
-                    // 保留原像素透明度，按污渍深度混合底色与灰尘颜色
-                    mixed = (original & 0xff000000) | SoilLayer.mix(original, layer.tint[i], layer.depth[i]);
+                    // 保留原像素透明度，按合成污渍深度混合底色与污渍色调
+                    mixed = (original & 0xff000000) | SoilLayer.mix(original, combinedTint, combinedDepth);
                     image.setPixelRGBA(x, y, swapRedBlue(mixed));
                 }
             }

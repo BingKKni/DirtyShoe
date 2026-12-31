@@ -52,7 +52,7 @@ public final class DirtyShoeNetwork {
         CHANNEL.addListener(DirtyShoeNetwork::handleClientbound);
     }
 
-    // 仅允许客户端握手和皮肤遮罩上行，消息体由核心在主线程严格解码
+    // 仅允许握手、皮肤遮罩和扩展能力声明上行，消息体由核心在主线程严格解码
     private static void handleServerbound(NetworkEvent.ClientCustomPayloadEvent event) {
         byte[] data;
         NetworkEvent.Context context = event.getSource().get();
@@ -103,8 +103,10 @@ public final class DirtyShoeNetwork {
     private static boolean validFrame(int size, int opcode, int flag, boolean serverbound) {
         if (flag > DirtyShoeProtocol.Const.COMPRESS_ON) return false;
         return switch (opcode) {
-            case Opcode.CLIENT_HELLO, Opcode.SKIN_UPDATE -> serverbound && size < DirtyShoeProtocol.Const.MAX_C2S_BYTES;
-            case Opcode.SERVER_HELLO, Opcode.SELF_STATE, Opcode.REMOTE_VISUAL, Opcode.REMOTE_CLEAR -> !serverbound && size <= Const.MAX_S2C_BYTES;
+            case Opcode.CLIENT_HELLO, Opcode.SKIN_UPDATE, Opcode.CLIENT_FEATURES ->
+                serverbound && size < DirtyShoeProtocol.Const.MAX_C2S_BYTES;
+            case Opcode.SERVER_HELLO, Opcode.SELF_STATE, Opcode.REMOTE_VISUAL, Opcode.REMOTE_CLEAR,
+                Opcode.CLIENT_FEATURE_POLICY -> !serverbound && size <= Const.MAX_S2C_BYTES;
             default -> false;
         };
     }

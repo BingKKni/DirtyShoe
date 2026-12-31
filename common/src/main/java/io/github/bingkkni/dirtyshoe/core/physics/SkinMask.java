@@ -67,6 +67,20 @@ public final class SkinMask {
         return new SkinMask(inner, outer, state.leftOuter, state.rightOuter);
     }
 
+    // 按当前采样结果逐像素对比，未变化时避免重复构造遮罩数组
+    public boolean matches(SoilState state) {
+        int outerState;
+
+        if (state == null || leftOuter != state.leftOuter || rightOuter != state.rightOuter) return false;
+        for (int i = 0; i < LegPixel.Const.COUNT; i++) {
+            if (innerTiers[i] != tierOf(state.inner.original[i])) return false;
+            // 透明像素使用保留档位，存在的外层像素顺延编码
+            outerState = state.outer.exists(i) ? tierOf(state.outer.original[i]) + 1 : OuterState.TRANSPARENT;
+            if (outerStates[i] != outerState) return false;
+        }
+        return true;
+    }
+
     // 将任意 ARGB 原色映射为对应的显脏倍率档位
     public static byte tierOf(int argb) {
         double multiplier = SoilLayer.colorMultiplier(argb);

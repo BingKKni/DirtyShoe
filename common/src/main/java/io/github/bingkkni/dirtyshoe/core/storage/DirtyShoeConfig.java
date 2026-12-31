@@ -36,6 +36,10 @@ public final class DirtyShoeConfig {
         public static final String FILE_NAME = "dirtyshoe.json"; // 配置文件名
         public static final List<String> DEFAULT_DIRTY_BIOMES = List.of("minecraft:swamp", "minecraft:mangrove_swamp"); // 默认浑水群系列表
 
+        public static final double MAX_WASH_STAIN = 1000.0; // 清洗与浸染倍率上限
+        public static final double MAX_SHAKE = 200.0; // 浮尘抖落倍率上限
+        public static final double MAX_DIRT = 100.0; // 移动沾灰倍率上限
+
         private Const() {}
     }
 
@@ -105,6 +109,42 @@ public final class DirtyShoeConfig {
         }
     }
 
+    // 各动作相对基础速度或强度的倍率
+    public static final class ActionSettings {
+        public double waterWalkWash = 1.0;
+        public double waterSwimWash = 1.0;
+        public double cauldronWash = 1.0;
+        public double lavaWash = 1.0;
+        public double fireWash = 1.0;
+        public double snowWash = 1.0;
+        public double powderSnowWash = 1.0;
+        public double dryJumpShake = 1.0;
+        public double dirtyWaterIdleStain = 1.0;
+        public double dirtyWaterWalkStain = 1.0;
+        public double dirtyWaterSwimStain = 1.0;
+        public double sprintDirt = 1.0;
+        public double cleanWaterWalkDirt = 1.0;
+        public double dryJumpDirt = 1.0;
+
+        // 非有限值恢复默认倍率，各类动作分别限制上限
+        public void sanitize() {
+            waterWalkWash = limit(waterWalkWash, Const.MAX_WASH_STAIN, 1.0);
+            waterSwimWash = limit(waterSwimWash, Const.MAX_WASH_STAIN, 1.0);
+            cauldronWash = limit(cauldronWash, Const.MAX_WASH_STAIN, 1.0);
+            lavaWash = limit(lavaWash, Const.MAX_WASH_STAIN, 1.0);
+            fireWash = limit(fireWash, Const.MAX_WASH_STAIN, 1.0);
+            snowWash = limit(snowWash, Const.MAX_WASH_STAIN, 1.0);
+            powderSnowWash = limit(powderSnowWash, Const.MAX_WASH_STAIN, 1.0);
+            dryJumpShake = limit(dryJumpShake, Const.MAX_SHAKE, 1.0);
+            dirtyWaterIdleStain = limit(dirtyWaterIdleStain, Const.MAX_WASH_STAIN, 1.0);
+            dirtyWaterWalkStain = limit(dirtyWaterWalkStain, Const.MAX_WASH_STAIN, 1.0);
+            dirtyWaterSwimStain = limit(dirtyWaterSwimStain, Const.MAX_WASH_STAIN, 1.0);
+            sprintDirt = limit(sprintDirt, Const.MAX_DIRT, 1.0);
+            cleanWaterWalkDirt = limit(cleanWaterWalkDirt, Const.MAX_DIRT, 1.0);
+            dryJumpDirt = limit(dryJumpDirt, Const.MAX_DIRT, 1.0);
+        }
+    }
+
     // 降雨与雷暴参数
     public static final class RainSettings {
         public double rainWetGain = Climate.Const.RAIN_GAIN;
@@ -139,6 +179,7 @@ public final class DirtyShoeConfig {
     public Map<String, Double> blockTags = new LinkedHashMap<>();
     public Map<String, Double> blocks = new LinkedHashMap<>();
     public Map<String, DimensionClimate> dimensions = defaultDimensions();
+    public ActionSettings actions = new ActionSettings();
     public RainSettings rain = new RainSettings();
     public String messageMode = MessageMode.FOLLOW_CLIENT;
     public String serverLocale = ServerI18n.Const.FALLBACK_LOCALE;
@@ -354,6 +395,7 @@ public final class DirtyShoeConfig {
         this.blockDefaults = fresh.blockDefaults;
         this.blockTags = fresh.blockTags;
         this.dimensions = fresh.dimensions;
+        this.actions = fresh.actions;
         this.rain = fresh.rain;
         this.messageMode = fresh.messageMode;
         this.serverLocale = fresh.serverLocale;
@@ -375,7 +417,7 @@ public final class DirtyShoeConfig {
         Map<String, DimensionClimate> result = new LinkedHashMap<>();
 
         result.put("minecraft:the_nether", new DimensionClimate(0.0, 0.65));
-        result.put("minecraft:the_end", new DimensionClimate(0.0, 0.6));
+        result.put("minecraft:the_end", new DimensionClimate(0.0, 0.4));
         return result;
     }
 
@@ -446,6 +488,8 @@ public final class DirtyShoeConfig {
         dimensions = climates;
         if (rain == null) rain = new RainSettings();
         rain.sanitize();
+        if (actions == null) actions = new ActionSettings();
+        actions.sanitize();
         if (!MessageMode.SERVER_ONLY.equals(messageMode)) messageMode = MessageMode.FOLLOW_CLIENT;
         serverLocale = ServerI18n.normalizeLocale(serverLocale);
         dirtyWaterBiomes = new LinkedHashSet<>(dirtyWaterBiomes == null ? Const.DEFAULT_DIRTY_BIOMES : dirtyWaterBiomes);
@@ -482,7 +526,7 @@ public final class DirtyShoeConfig {
                 });
                 changed = true;
             } else if (existing.isJsonObject() && entry.getValue().isJsonObject()
-                    && (depth > 0 || Set.of("blockDefaults", "rain").contains(entry.getKey()))) {
+                    && (depth > 0 || Set.of("blockDefaults", "rain", "actions").contains(entry.getKey()))) {
                 changed |= fillMissing(existing.getAsJsonObject(), entry.getValue().getAsJsonObject(), depth + 1);
             }
         }
@@ -513,6 +557,21 @@ public final class DirtyShoeConfig {
             case "dimensions" -> new String[]{"Persistent dimension wet and dry intensity.", "维度常驻潮湿与干燥强度。"};
             case "wet" -> new String[]{"Persistent wet intensity.", "常驻潮湿强度。"};
             case "dry" -> new String[]{"Persistent dry intensity.", "常驻干燥强度。"};
+            case "actions" -> new String[]{"Action multipliers relative to normal rates. Use 1.0 for normal and 0 to disable each action.", "动作倍率相对于基础速度或强度，1.0 为默认，0 关闭对应动作。"};
+            case "waterWalkWash" -> new String[]{"Washing speed while walking in clean water.", "在清水中行走时的清洗速度。"};
+            case "waterSwimWash" -> new String[]{"Washing speed while swimming in clean water.", "在清水中游泳时的清洗速度。"};
+            case "cauldronWash" -> new String[]{"Washing speed while moving or jumping in a water cauldron.", "在装水炼药锅中移动或跳跃时的清洗速度。"};
+            case "lavaWash" -> new String[]{"Washing speed while moving or swimming in lava.", "在岩浆中移动或游泳时的清洗速度。"};
+            case "fireWash" -> new String[]{"Washing speed while moving through fire or a lit campfire.", "在火焰或点燃的营火中移动时的清洗速度。"};
+            case "snowWash" -> new String[]{"Washing speed while moving through snow.", "在积雪中移动时的清洗速度。"};
+            case "powderSnowWash" -> new String[]{"Washing speed while moving through powder snow.", "在细雪中移动时的清洗速度。"};
+            case "dryJumpShake" -> new String[]{"Fraction of loose dust shaken off on landing after a dry jump.", "干燥跳跃落地时抖落浮尘的比例。"};
+            case "dirtyWaterIdleStain" -> new String[]{"Staining over time while soaking in dirty water.", "浸泡在浑水中随时间增加的污渍量。"};
+            case "dirtyWaterWalkStain" -> new String[]{"Extra staining while walking in dirty water.", "在浑水中行走时额外增加的污渍量。"};
+            case "dirtyWaterSwimStain" -> new String[]{"Extra staining while swimming in dirty water.", "在浑水中游泳时额外增加的污渍量。"};
+            case "sprintDirt" -> new String[]{"Ground dust picked up while sprinting.", "疾跑时的地面沾灰量。"};
+            case "cleanWaterWalkDirt" -> new String[]{"Ground dust picked up while wading in clean water.", "浅涉清水时的地面沾灰量。"};
+            case "dryJumpDirt" -> new String[]{"Ground dust picked up on dry landings, independent of shake-off.", "干燥跳跃落地时的地面沾灰量，与抖落独立。"};
             case "rain" -> new String[]{"Weather wet gain, decay, caps and extra dirt multipliers.", "降雨与雷暴每步潮湿增减、潮湿上限及额外沾灰倍率。"};
             case "rainWetGain" -> new String[]{"Wet gain per rain step.", "降雨每步潮湿增量。"};
             case "thunderWetGain" -> new String[]{"Wet gain per thunderstorm step.", "雷暴每步潮湿增量。"};

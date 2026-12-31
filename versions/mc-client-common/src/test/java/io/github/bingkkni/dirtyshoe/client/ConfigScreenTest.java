@@ -1,6 +1,7 @@
 package io.github.bingkkni.dirtyshoe.client;
 
 import io.github.bingkkni.dirtyshoe.client.DirtyShoeConfigScreen.Layout;
+import io.github.bingkkni.dirtyshoe.client.DirtyShoeConfigScreen.PagePositions;
 import io.github.bingkkni.dirtyshoe.client.DirtyShoeConfigScreen.Pager;
 import io.github.bingkkni.dirtyshoe.client.DirtyShoeConfigScreen.SaveResult;
 import io.github.bingkkni.dirtyshoe.core.storage.ConfigEditorModel;
@@ -12,9 +13,13 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
 import java.util.concurrent.CompletableFuture;
 import net.minecraft.client.gui.components.Button;
 import net.minecraft.client.gui.components.events.AbstractContainerEventHandler;
+import net.minecraft.client.gui.components.tabs.Tab;
+import net.minecraft.client.gui.components.tabs.TabManager;
+import net.minecraft.client.gui.components.tabs.TabNavigationBar;
 import net.minecraft.client.gui.screens.Screen;
 import net.minecraft.network.chat.Component;
 import org.junit.jupiter.api.Test;
@@ -119,24 +124,138 @@ class ConfigScreenTest {
     @Test
     void smallWindows() {
         int top;
+        int spacing;
         Layout layout;
 
-        for (int[] size : List.of(new int[]{120, 240}, new int[]{214, 90}, new int[]{96, 80}, new int[]{28, 240})) {
-            layout = Layout.fit(size[0], size[1]);
-            assertFalse(layout.fits());
-            assertTrue(layout.span() > 2 && layout.span() <= size[0]);
-            assertTrue(layout.step() > 2 && layout.step() <= size[1]);
+        // 窗口宽度需计入表单左右外边距
+        assertTrue(Layout.fit(DirtyShoeConfigScreen.Const.SIZE_HINT_WIDTH + 9, 200, false).compactHint());
+        // 补入两侧留白后应能显示完整提示
+        assertFalse(Layout.fit(DirtyShoeConfigScreen.Const.SIZE_HINT_WIDTH + 10, 200, false).compactHint());
+        for (boolean authority : List.of(false, true)) {
+            for (int height = 80; height <= 360; height++) {
+                assertFalse(Layout.fit(249, height, authority).fits());
+                layout = Layout.fit(250, height, authority);
+                assertEquals(height >= (authority ? 171 : 157), layout.fits());
+                if (!layout.fits()) continue;
+                for (int headers = 0; headers <= 3; headers++) {
+                    // 检查最拥挤页和额外留白页的最终控件边界
+                    top = DirtyShoeConfigScreen.Const.TOP + headers * layout.step();
+                    spacing = headers == 0 ? DirtyShoeConfigScreen.Const.GAP : 0;
+                    // 按完整行数推算末行下沿，排除末尾行距
+                    assertTrue(top + layout.capacity(top, spacing) * (layout.step() + spacing) - spacing <= layout.end());
+                }
+            }
         }
-        for (int height = 134; height <= 360; height++) {
-            layout = Layout.fit(250, height);
-            assertTrue(layout.fits());
-            assertTrue(layout.span() - layout.step() * 5 > 2);
-            assertTrue(layout.span() / 5 > 4 && layout.step() > 4);
-            for (int headers = 1; headers <= 5; headers++) {
-                // 计算各分区表头之后的首行位置
-                top = 3 + headers * layout.step();
-                assertTrue(layout.capacity(top) >= 1);
-                assertTrue(top + layout.capacity(top) * layout.step() <= layout.footer());
+    }
+
+    // 同一帧连续选页时同步替换表单，旧栏与保存期间的点击均无效
+    @Test
+    void immediateTabSwitch() {
+        List<Component> titles = List.of(Component.literal("A"), Component.literal("B"));
+        List<Integer> changes = new ArrayList<>();
+        ConfigTabScreen.Navigation first = new ConfigTabScreen.Navigation(420, titles, 0, false, changes::add);
+        ConfigTabScreen.Navigation second;
+        ConfigTabScreen.Navigation locked;
+        Tab selected;
+
+        assertTrue(changes.isEmpty());
+        first.bar().selectTab(1, false);
+        assertEquals(List.of(1), changes);
+        first.detach();
+        second = new ConfigTabScreen.Navigation(420, titles, 1, false, changes::add);
+        first.bar().selectTab(0, false);
+        assertEquals(List.of(1), changes);
+        second.bar().selectTab(0, false);
+        assertEquals(List.of(1, 0), changes);
+        locked = new ConfigTabScreen.Navigation(420, titles, 1, true, changes::add);
+        selected = locked.getCurrentTab();
+        locked.bar().selectTab(0, false);
+        assertSame(selected, locked.getCurrentTab());
+        assertEquals(List.of(1, 0), changes);
+    }
+
+    // 对比原版按钮滚动文字与页码控件在奇偶行高下的字形起点
+    @Test
+    void pageBaseline() {
+        int height;
+        int footer;
+        int buttonY;
+
+        for (int window = 157; window <= 400; window++) {
+            // 按布局还原按钮和文字控件的实际边界
+            footer = Layout.fit(400, window, false).footer();
+            // 从行高扣除按钮留白得到控件高度
+            height = Layout.fit(400, window, false).step() - 2;
+            // 按原版按钮上下边界和字形高度计算文字基线
+            buttonY = (footer + footer + height - 9) / 2 + 1;
+            // 对比页码居中后的字形位置与按钮基线
+            assertEquals(buttonY, PagePositions.textY(footer) + (height - 9) / 2);
+        }
+    }
+
+    // 搜索提交后鼠标已转移时，刷新只能恢复实际获焦的字段
+    @Test
+    void searchFocus() {
+        Object search = new Object();
+        Object rule = new Object();
+        Map<String, Object> controls = Map.of("search", search, "rule", rule);
+
+        assertTrue(DirtyShoeConfigScreen.needsRefresh(false, true, false, false));
+        assertEquals("search", DirtyShoeConfigScreen.focusedKey(controls, search));
+        assertEquals("rule", DirtyShoeConfigScreen.focusedKey(controls, rule));
+        assertNull(DirtyShoeConfigScreen.focusedKey(controls, null));
+    }
+
+    // 握手完成和断线均触发提示刷新，写盘时保持控件冻结
+    @Test
+    void authorityRefresh() {
+        for (boolean displayed : List.of(true, false)) {
+            assertTrue(DirtyShoeConfigScreen.needsRefresh(false, false, displayed, !displayed));
+            assertFalse(DirtyShoeConfigScreen.needsRefresh(false, false, displayed, displayed));
+            assertFalse(DirtyShoeConfigScreen.needsRefresh(true, true, displayed, !displayed));
+        }
+    }
+
+    // 实例化目标版本的原版控件，逐项检查标签与管理器的一致性
+    @Test
+    void nativeTabSelection() {
+        List<Component> titles = DirtyShoeConfigScreen.Const.TABS.stream().<Component>map(Component::literal).toList();
+        Tab[] tabs = new Tab[titles.size()];
+        TabManager manager = new TabManager(widget -> {}, widget -> {});
+        TabNavigationBar bar = ConfigTabs.create(manager, 420, titles, tabs);
+
+        assertEquals(titles.size(), bar.children().size());
+        for (int i = 0; i < titles.size(); i++) {
+            bar.selectTab(i, false);
+            assertSame(tabs[i], manager.getCurrentTab());
+        }
+    }
+
+    // 检查每个目标实际链接的原版标签栏和页码位置
+    @Test
+    void tabsAndCenteredPager() throws IOException {
+        int step = 22;
+        PagePositions positions;
+        Pager pager = new Pager();
+
+        assertEquals(List.of("general", "multiplayer", "rain", "dimensions", "biomes", "blocks", "actions"),
+            DirtyShoeConfigScreen.Const.TABS);
+        assertTrue(resource("ConfigTabs.class").contains("TabNavigationBar"));
+        assertFalse(resource("DirtyShoeConfigScreen.class").contains("status"));
+        assertEquals(14, new ConfigEditorModel(new DirtyShoeConfig()).actions().size());
+        pager.resize(new ConfigEditorModel(new DirtyShoeConfig()).actions().size(), Layout.fit(400, 240, false).capacity(DirtyShoeConfigScreen.Const.TOP, 0));
+        assertEquals(3, pager.pages);
+        assertTrue(pager.flip(1));
+        for (int width : List.of(320, 427, 854)) {
+            for (int pixels : List.of(15, 22, 75)) {
+                // 按实际字宽计算翻页栏坐标
+                positions = PagePositions.center(width, step, pixels);
+                // 两侧按钮内缘的中点与页码中心相差至多半个像素
+                assertEquals((width - pixels) / 2, positions.text());
+                // 检查两侧按钮内缘相对窗口中心对称
+                assertTrue(Math.abs(positions.previous() + step - 2 + positions.next() - width) <= 1);
+                // 比较页码中心和按钮间隙中心，允许像素取整误差
+                assertTrue(Math.abs(positions.text() * 2 + pixels - positions.previous() - step + 2 - positions.next()) <= 1);
             }
         }
     }

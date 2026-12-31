@@ -9,7 +9,7 @@ displayName="DirtyShoe"
 authors="BingKKni"
 logoFile="assets/dirtyshoe/icon.png"
 displayTest="IGNORE_ALL_VERSION"
-description='''Simulates natural dust and stain buildup on feet, legs, and armor, washed away by water and snow. Type /dirtyshoe for commands.'''
+description='''Simulates dust buildup on feet and leg armor and washing by water and snow.'''
 
 [[dependencies.dirtyshoe]]
 modId="forge"

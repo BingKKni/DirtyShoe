@@ -28,6 +28,8 @@ class ManualSoilTest {
     void coverageFollowsWalkingFromSoleToKnee() {
         int seeds = 24;
         int target;
+        // 按单次沾灰预算反推步长，避免跨过目标覆盖面积
+        double step = SoilState.Const.WALK_DIVISOR / SoilState.Const.COLOR_MAX_MULTIPLIER;
         double[] walked = new double[5];
         double[] manual = new double[5];
         SoilState walk;
@@ -41,7 +43,7 @@ class ManualSoilTest {
             for (int seed = 0; seed < seeds; seed++) {
                 walk = new SoilState(seed);
                 command = new SoilState(seed);
-                for (int n = 0; n < 4096 && walk.inner.dirtyCount() < target; n++) walk.walk(30.0, 1.0);
+                for (int n = 0; n < 4096 && walk.inner.dirtyCount() < target; n++) walk.walk(step, 1.0);
                 command.setCoverage(ratio);
                 assertEquals(target, walk.inner.dirtyCount());
                 assertEquals(target, command.inner.dirtyCount());
@@ -239,7 +241,7 @@ class ManualSoilTest {
             assertEquals(version, state.inner.version);
         }
         assertArrayEquals(original.depth, state.inner.depth, 1e-4f);
-        state.shake();
+        state.shake(1.0);
         assertEquals(0.01, state.inner.depth[0], 1e-4);
         assertTrue(state.inner.depth[2] < 0.99f);
     }

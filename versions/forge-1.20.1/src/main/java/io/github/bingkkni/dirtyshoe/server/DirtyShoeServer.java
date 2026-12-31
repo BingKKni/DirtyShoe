@@ -78,14 +78,15 @@ public final class DirtyShoeServer extends ServerAdapter {
 
     // 记录单个在线玩家上一 tick 位移与推算摆腿相位，用于服务端起跳与双腿运动学投影
     private static final class MotionState {
-        boolean initialized;
-        boolean wasOnGround = true;
-        boolean lastJumping;
+        int lastTick = Integer.MIN_VALUE;
+        float walkPos;
+        float walkSpeed;
         double prevX;
         double prevY;
         double prevZ;
-        float walkPos;
-        float walkSpeed;
+        boolean initialized;
+        boolean wasOnGround = true;
+        boolean lastJumping;
     }
 
     private static final Map<MinecraftServer, DirtyShoeServer> INSTANCES = new IdentityHashMap<>(); // 运行中服务端适配器映射表
@@ -232,6 +233,7 @@ public final class DirtyShoeServer extends ServerAdapter {
 
         if (adapter != null) {
             adapter.core.saveAll();
+            adapter.core.close();
             adapter.dimensions.clear();
             adapter.motions.clear();
             adapter.factorCache.clear();
@@ -252,7 +254,10 @@ public final class DirtyShoeServer extends ServerAdapter {
     // 玩家登出时清理辅助状态并通知核心提交离场快照
     public void leave(ServerPlayer player) {
         UUID uuid = player.getUUID();
+        ServerPlayer current = player(uuid);
 
+        // 忽略同一玩家旧连接的迟到离场事件
+        if (current != null && current != player) return;
         armorIds.forget(uuid);
         dimensions.remove(uuid);
         motions.remove(uuid);
@@ -484,7 +489,7 @@ public final class DirtyShoeServer extends ServerAdapter {
         onGround = p.onGround();
         inWater = p.isInWater();
         motion = motions.computeIfAbsent(uuid, ignored -> new MotionState());
-        if (inTick) {
+        if (inTick && motion.lastTick != serverTicks) {
             if (motion.initialized) {
                 dx = x - motion.prevX;
                 dy = y - motion.prevY;
@@ -513,6 +518,7 @@ public final class DirtyShoeServer extends ServerAdapter {
             motion.prevZ = z;
             motion.wasOnGround = onGround;
             motion.lastJumping = jumping;
+            motion.lastTick = serverTicks;
         } else {
             jumping = motion.lastJumping;
         }
@@ -522,7 +528,7 @@ public final class DirtyShoeServer extends ServerAdapter {
         rain = level.isRainingAt(samplePos) ? (level.isThundering() ? Const.RAIN_THUNDER : Const.RAIN_NORMAL) : 0.0;
         canMove = !p.isPassenger() && !p.getAbilities().flying && !p.isFallFlying()
             && !p.isSpectator() && !p.isSleeping();
-        checkFluid = inWater || p.isInLava() || hasWaterCauldronNearby(level, box);
+        checkFluid = inWater || p.isInLava() || ContactBlocks.nearby(level, box, samplePos);
         checkSnow = !p.isSpectator() && (p.isInPowderSnow || hasSnowNearby(level, box));
         hasBoots = eligibleForSlot(p.getItemBySlot(EquipmentSlot.FEET), EquipmentSlot.FEET);
         hasLeggings = eligibleForSlot(p.getItemBySlot(EquipmentSlot.LEGS), EquipmentSlot.LEGS);
@@ -535,8 +541,8 @@ public final class DirtyShoeServer extends ServerAdapter {
             p.isModelPartShown(PlayerModelPart.LEFT_PANTS_LEG),
             p.isModelPartShown(PlayerModelPart.RIGHT_PANTS_LEG),
             p.getSwimAmount(1.0f), 1.0f,
-            groundFactor, rain, dimension.wet, dimension.dry, config.rain,
-            checkFluid, checkSnow, hasBoots, hasLeggings, lookup, inWater, p.isVisuallySwimming()
+            groundFactor, rain, dimension.wet, dimension.dry, config.rain, config.actions,
+            checkFluid, checkSnow, hasBoots, hasLeggings, lookup, inWater, p.isVisuallySwimming(), p.isOnFire()
         );
     }
 
@@ -574,41 +580,17 @@ public final class DirtyShoeServer extends ServerAdapter {
         return false;
     }
 
-    // 粗扫玩家包围盒附近是否存在装水炼药锅
-    private boolean hasWaterCauldronNearby(ServerLevel level, AABB box) {
-        int minX;
-        int maxX;
-        int minY;
-        int maxY;
-        int minZ;
-        int maxZ;
-        BlockState state;
-
-        if (!bounded(box.minX, box.maxX) || !bounded(box.minY, box.maxY) || !bounded(box.minZ, box.maxZ)) return false;
-        minX = Mth.floor(box.minX - 0.05);
-        maxX = Mth.floor(box.maxX + 0.05);
-        minY = Mth.floor(box.minY - 0.05);
-        maxY = Mth.floor(box.maxY);
-        minZ = Mth.floor(box.minZ - 0.05);
-        maxZ = Mth.floor(box.maxZ + 0.05);
-        for (int y = minY; y <= maxY; y++) {
-            for (int z = minZ; z <= maxZ; z++) {
-                for (int x = minX; x <= maxX; x++) {
-                    state = level.getBlockState(samplePos.set(x, y, z));
-                    if (state.is(Blocks.WATER_CAULDRON) && state.getValue(LayeredCauldronBlock.LEVEL) > 0) return true;
-                }
-            }
-        }
-        return false;
-    }
-
     // 在服务端无客户端依赖环境下读取单格积雪、流体、装水炼药锅与浑水群系信息
     private void fillMediumCell(ServerLevel level, int bx, int by, int bz, LegKinematics.Cell out) {
         int cauldronLevel;
+        int defaultColor;
+        boolean defaultDirty;
+        String dim;
         BlockState state = level.getBlockState(samplePos.set(bx, by, bz));
         FluidState fluid = state.getFluidState();
         Holder<Biome> biome;
 
+        if (ContactBlocks.isFire(state)) out.setFire(by);
         if (state.is(Blocks.POWDER_SNOW)) {
             out.powderSnow = true;
             out.snowTop = by + 1.0;
@@ -635,9 +617,14 @@ public final class DirtyShoeServer extends ServerAdapter {
             out.fluid = LegKinematics.Medium.LAVA;
         } else if (fluid.is(FluidTags.WATER)) {
             biome = level.getBiome(samplePos);
-            if (isDirtyBiome(biome)) {
+            defaultDirty = isDirtyBiome(biome);
+            defaultColor = defaultDirty ? biome.value().getWaterColor() : 0;
+            if (core.hasWaterRules()) {
+                dim = level.dimension().location().toString();
+                core.applyWaterDecision(dim, dim, bx, by, bz, defaultDirty, defaultColor, out);
+            } else if (defaultDirty) {
                 out.fluid = LegKinematics.Medium.WATER | LegKinematics.Medium.DIRTY_WATER;
-                out.waterColor = biome.value().getWaterColor();
+                out.waterColor = defaultColor;
             } else {
                 out.fluid = LegKinematics.Medium.WATER;
             }

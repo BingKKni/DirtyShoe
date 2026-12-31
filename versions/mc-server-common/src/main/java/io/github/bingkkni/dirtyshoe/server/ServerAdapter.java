@@ -53,8 +53,8 @@ public abstract class ServerAdapter implements DirtyShoeServerCore.ServerBridge 
         } catch (IOException | RuntimeException ex) {
             logWarn("Unable to load DirtyShoe messages", ex);
         }
-        this.factorCache = new GroundFactors(config);
         this.core = new DirtyShoeServerCore(this, new WorldDirtyStorage(server.getWorldPath(LevelResource.ROOT), this::logWarn));
+        this.factorCache = new GroundFactors(config, this.core::customGroundFactor);
     }
 
     // 仅在服务端主线程查找仍存活的实例并同步刷新配置和方块标签缓存
@@ -77,6 +77,18 @@ public abstract class ServerAdapter implements DirtyShoeServerCore.ServerBridge 
     public final boolean reloadConfig() {
         factorCache.clear();
         return reloadFiles(configDir, config, messages -> i18n = messages, this::logWarn);
+    }
+
+    // 校验当前调用是否位于 Minecraft 服务端主线程
+    @Override
+    public final boolean isPrimaryThread() {
+        return server.isSameThread();
+    }
+
+    // 公开 API 注册或注销静态方块倍率后立即失效缓存
+    @Override
+    public final void invalidateGroundCache() {
+        factorCache.clear();
     }
 
     // 两份文件分别提交，损坏的一方保留旧值并报告整体重载失败

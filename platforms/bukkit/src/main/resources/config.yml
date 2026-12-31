@@ -47,18 +47,66 @@ blocks: {}
 # 维度常驻潮湿与干燥强度（wet/dry），可使用世界注册名或世界文件夹名。
 dimensions:
   'minecraft:the_nether': {wet: 0.0, dry: 0.65}
-  'minecraft:the_end': {wet: 0.0, dry: 0.6}
+  'minecraft:the_end': {wet: 0.0, dry: 0.4}
 
 # Weather wet gain and decay per step, wet caps and extra dirt multipliers.
 # 降雨与雷暴每步潮湿增减、潮湿上限及额外沾灰倍率。
 rain:
-  rainWetGain: 0.03
-  thunderWetGain: 0.04
-  rainWetCap: 1.0
-  thunderWetCap: 1.25
-  rainWetDecay: 0.015
+  rainWetGain: 0.005
+  thunderWetGain: 0.01
+  rainWetCap: 0.75
+  thunderWetCap: 0.75
+  # Base wetness lost per step after leaving rain. Heat can speed up drying.
+  # 避雨后每步自然衰减的潮湿量，热源可加快烘干。
+  rainWetDecay: 0.001
   rainDirtMultiplier: 1.0
   thunderDirtMultiplier: 1.0
+
+# Action multipliers relative to normal rates. Use 1.0 for normal and 0 to disable each action.
+# 动作倍率相对于基础速度或强度，1.0 为默认，0 关闭对应动作。
+actions:
+  # Washing speed while walking in clean water.
+  # 在清水中行走时的清洗速度。
+  waterWalkWash: 1.0
+  # Washing speed while swimming in clean water.
+  # 在清水中游泳时的清洗速度。
+  waterSwimWash: 1.0
+  # Washing speed while moving or jumping in a water cauldron.
+  # 在装水炼药锅中移动或跳跃时的清洗速度。
+  cauldronWash: 1.0
+  # Washing speed while moving or swimming in lava.
+  # 在岩浆中移动或游泳时的清洗速度。
+  lavaWash: 1.0
+  # Washing speed while moving through fire or a lit campfire.
+  # 在火焰或点燃的营火中移动时的清洗速度。
+  fireWash: 1.0
+  # Washing speed while moving through snow.
+  # 在积雪中移动时的清洗速度。
+  snowWash: 1.0
+  # Washing speed while moving through powder snow.
+  # 在细雪中移动时的清洗速度。
+  powderSnowWash: 1.0
+  # Fraction of loose dust shaken off on landing after a dry jump.
+  # 干燥跳跃落地时抖落浮尘的比例。
+  dryJumpShake: 1.0
+  # Staining over time while soaking in dirty water.
+  # 浸泡在浑水中随时间增加的污渍量。
+  dirtyWaterIdleStain: 1.0
+  # Extra staining while walking in dirty water.
+  # 在浑水中行走时额外增加的污渍量。
+  dirtyWaterWalkStain: 1.0
+  # Extra staining while swimming in dirty water.
+  # 在浑水中游泳时额外增加的污渍量。
+  dirtyWaterSwimStain: 1.0
+  # Ground dust picked up while sprinting.
+  # 疾跑时的地面沾灰量。
+  sprintDirt: 1.0
+  # Ground dust picked up while wading in clean water.
+  # 浅涉清水时的地面沾灰量。
+  cleanWaterWalkDirt: 1.0
+  # Ground dust picked up on dry landings, independent of shake-off.
+  # 干燥跳跃落地时的地面沾灰量，与抖落独立。
+  dryJumpDirt: 1.0
 
 # Biomes where water adds dirt instead of washing it away.
 # 玩家在哪些群系的水中行走时会让腿脚更脏？

@@ -20,14 +20,20 @@ public abstract class SkinCache<T> {
 
     private static long serial;
     private long retryAt;
+    long skinVersion = Long.MIN_VALUE;
+    protected long innerVersion = Long.MIN_VALUE;
+    protected long outerVersion = Long.MIN_VALUE;
+    protected long overlayInnerVersion = Long.MIN_VALUE;
+    protected long overlayOuterVersion = Long.MIN_VALUE;
     private Object sourceId;
     private Object sourceTexture;
     private Object captured;
     final Map<String, T> generated = new HashMap<>();
-    long skinVersion = Long.MIN_VALUE;
     NativeImage skin;
     SoilState soilSource;
+    protected SoilState overlaySource;
     SoilState sampledSoil;
+    protected SoilState sampledOverlay;
 
     // 跨引擎重建保持纹理标识唯一，避免外部网格误命中旧缓存
     static String nextPath() {
@@ -52,7 +58,8 @@ public abstract class SkinCache<T> {
         // 下次失败重试按单调时钟限频，换源不受此限制
         retryAt = now + Const.RETRY_NANOS;
         skinVersion = Long.MIN_VALUE;
-        sampledSoil = soilSource = null;
+        innerVersion = outerVersion = overlayInnerVersion = overlayOuterVersion = Long.MIN_VALUE;
+        sampledSoil = soilSource = overlaySource = sampledOverlay = null;
         if (skin != null) skin.close();
         skin = null;
         // 只清理皮肤，不能让换源影响同一玩家的护甲纹理
@@ -72,12 +79,62 @@ public abstract class SkinCache<T> {
         return !deferUpdates || soilSource != state;
     }
 
+    // 判断传入皮肤污渍来源是否包含可见像素
+    private static boolean hasVisible(SoilState state) {
+        return state != null && (state.inner.hasVisibleSoil() || state.outer.hasVisibleSoil());
+    }
+
+    // 双来源皮肤上传检查，任一来源带可见污渍时均允许触发合成
+    protected final boolean prepareSkinUpload(SoilState ordinary, SoilState overlay, boolean deferUpdates) {
+        if (skin == null) return false;
+        if (!hasVisible(ordinary) && !hasVisible(overlay)) {
+            soilSource = null;
+            overlaySource = null;
+            innerVersion = outerVersion = overlayInnerVersion = overlayOuterVersion = Long.MIN_VALUE;
+            return false;
+        }
+        return !deferUpdates || soilSource != ordinary || overlaySource != overlay;
+    }
+
+    // 校验四路独立皮肤版本号与来源引用是否与上次上传完全一致
+    protected final boolean skinVersionsMatch(SoilState ordinary, SoilState overlay) {
+        long ordIn = ordinary == null ? Long.MIN_VALUE : ordinary.inner.version;
+        long ordOut = ordinary == null ? Long.MIN_VALUE : ordinary.outer.version;
+        long ovIn = overlay == null ? Long.MIN_VALUE : overlay.inner.version;
+        long ovOut = overlay == null ? Long.MIN_VALUE : overlay.outer.version;
+
+        return soilSource == ordinary && overlaySource == overlay
+            && innerVersion == ordIn && outerVersion == ordOut
+            && overlayInnerVersion == ovIn && overlayOuterVersion == ovOut;
+    }
+
+    // 记录双来源皮肤合成完成后的来源引用与四路独立版本号
+    protected final void recordSkinUpload(SoilState ordinary, SoilState overlay) {
+        soilSource = ordinary;
+        overlaySource = overlay;
+        innerVersion = ordinary == null ? Long.MIN_VALUE : ordinary.inner.version;
+        outerVersion = ordinary == null ? Long.MIN_VALUE : ordinary.outer.version;
+        overlayInnerVersion = overlay == null ? Long.MIN_VALUE : overlay.inner.version;
+        overlayOuterVersion = overlay == null ? Long.MIN_VALUE : overlay.outer.version;
+        skinVersion = 0L;
+    }
+
     // 重建尚未完成时必须放行原皮肤，不能展示旧图或透明画布
     final <I> I skinOrOriginal(SoilState state, I original, Function<T, I> id) {
         T texture;
 
         if (skin == null || skinVersion == Long.MIN_VALUE || soilSource != state
                 || !state.inner.hasVisibleSoil() && !state.outer.hasVisibleSoil()) return original;
+        texture = generated.get("skin");
+        return texture == null ? original : id.apply(texture);
+    }
+
+    // 双来源皮肤查询，未与当前普通及叠加来源匹配时回退原皮肤
+    protected final <I> I skinOrOriginal(SoilState ordinary, SoilState overlay, I original, Function<T, I> id) {
+        T texture;
+
+        if (skin == null || skinVersion == Long.MIN_VALUE || soilSource != ordinary || overlaySource != overlay
+                || (!hasVisible(ordinary) && !hasVisible(overlay))) return original;
         texture = generated.get("skin");
         return texture == null ? original : id.apply(texture);
     }

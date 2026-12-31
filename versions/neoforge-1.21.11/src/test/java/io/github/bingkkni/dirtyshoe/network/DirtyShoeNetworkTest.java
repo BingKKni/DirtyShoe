@@ -93,33 +93,51 @@ final class DirtyShoeNetworkTest {
     // 通过真实的独立注册表验证上行取玩家、下行转发原始连接、反方向与旧会话被拒绝
     @Test
     void dispatchThroughBothRegistries() throws IOException {
+        byte[] expectedHello;
+        byte[] expectedPolicy;
         DirtyShoePayload client = new DirtyShoePayload(DirtyShoeProtocol.encode(
             new DirtyShoeProtocol.ClientHello(DirtyShoeProtocol.Const.PROTOCOL_VERSION, null)));
+        DirtyShoePayload features = new DirtyShoePayload(DirtyShoeProtocol.encode(
+            new DirtyShoeProtocol.ClientFeatures(DirtyShoeProtocol.Feature.BLOOD_COMMANDS)));
         DirtyShoePayload server = new DirtyShoePayload(DirtyShoeProtocol.encode(
             new DirtyShoeProtocol.ServerHello(DirtyShoeProtocol.Const.PROTOCOL_VERSION)));
+        DirtyShoePayload policy = new DirtyShoePayload(DirtyShoeProtocol.encode(
+            new DirtyShoeProtocol.ClientFeaturePolicy(DirtyShoeProtocol.Feature.BLOOD_COMMANDS, 1)));
         ServerCommonPacketListener sender;
         ClientCommonPacketListener receiver;
         AtomicReference<Connection> received = new AtomicReference<>();
+        AtomicReference<byte[]> receivedBytes = new AtomicReference<>();
 
+        expectedHello = server.data().clone();
+        expectedPolicy = policy.data().clone();
         try (var upstream = new TestConnection(PacketFlow.SERVERBOUND); var downstream = new TestConnection(PacketFlow.CLIENTBOUND)) {
             sender = upstream.bind(ServerCommonPacketListener.class);
             receiver = downstream.bind(ClientCommonPacketListener.class);
             assertEquals(Integer.toString(DirtyShoeProtocol.Const.PROTOCOL_VERSION), ChannelAttributes.getPayloadSetup(upstream).getChannel(ConnectionProtocol.PLAY, DirtyShoePayload.TYPE.id()).chosenVersion());
             ClientPacketDispatch.register((connection, bytes) -> {
-                assertArrayEquals(server.data(), bytes);
                 assertTrue(received.compareAndSet(null, connection));
+                assertTrue(receivedBytes.compareAndSet(null, bytes));
             });
             NetworkRegistry.handleModdedPayload(sender, server.toVanillaServerbound());
+            NetworkRegistry.handleModdedPayload(sender, policy.toVanillaServerbound());
             ClientNetworkRegistry.handleModdedPayload(receiver, client.toVanillaClientbound());
+            ClientNetworkRegistry.handleModdedPayload(receiver, features.toVanillaClientbound());
             assertEquals(0, upstream.playerReads);
             assertNull(received.get());
+            assertNull(receivedBytes.get());
             NetworkRegistry.handleModdedPayload(sender, client.toVanillaServerbound());
-            assertEquals(1, upstream.playerReads);
+            NetworkRegistry.handleModdedPayload(sender, features.toVanillaServerbound());
+            assertEquals(2, upstream.playerReads);
             ClientNetworkRegistry.handleModdedPayload(receiver, server.toVanillaClientbound());
             assertSame(downstream, received.getAndSet(null));
+            assertArrayEquals(expectedHello, receivedBytes.getAndSet(null));
+            ClientNetworkRegistry.handleModdedPayload(receiver, policy.toVanillaClientbound());
+            assertSame(downstream, received.getAndSet(null));
+            assertArrayEquals(expectedPolicy, receivedBytes.getAndSet(null));
             downstream.listener = null;
             ClientNetworkRegistry.handleModdedPayload(receiver, server.toVanillaClientbound());
             assertNull(received.get());
+            assertNull(receivedBytes.get());
         } finally {
             ClientPacketDispatch.register((connection, bytes) -> {});
         }

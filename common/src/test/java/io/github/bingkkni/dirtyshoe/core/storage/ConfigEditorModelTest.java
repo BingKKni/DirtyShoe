@@ -5,6 +5,7 @@ import com.google.gson.JsonObject;
 import com.google.gson.JsonParser;
 import io.github.bingkkni.dirtyshoe.core.physics.Climate;
 import io.github.bingkkni.dirtyshoe.core.physics.SurfaceRules;
+import io.github.bingkkni.dirtyshoe.core.server.ServerI18n;
 import io.github.bingkkni.dirtyshoe.core.storage.ConfigEditorModel.BlockEntry;
 import io.github.bingkkni.dirtyshoe.core.storage.ConfigEditorModel.BlockRow;
 import io.github.bingkkni.dirtyshoe.core.storage.DirtyShoeConfig.DimensionClimate;
@@ -37,6 +38,72 @@ class ConfigEditorModelTest {
     private final DirtyShoeConfig live = new DirtyShoeConfig();
     private final ConfigEditorModel editor = new ConfigEditorModel(live);
 
+    // 各语言的动作提示必须使用编辑器可解析的默认小数格式
+    @Test
+    void actionHints() throws Exception {
+        Path directory = Path.of(getClass().getResource(ServerI18n.Const.LANG_PREFIX).toURI());
+        JsonObject translations;
+
+        try (var files = Files.newDirectoryStream(directory, "*.json")) {
+            for (Path file : files) {
+                translations = JsonParser.parseString(Files.readString(file)).getAsJsonObject();
+                for (var field : editor.actions()) {
+                    assertFalse(translations.get("dirtyshoe.config.tip." + field.key()).getAsString().contains("1,0"), file.toString());
+                }
+            }
+        }
+    }
+
+    // 旧配置补齐动作并按字段合并外部修改，保留自定义注释
+    @Test
+    void actionsMigrateAndMerge() throws IOException {
+        Path path = dir.resolve(DirtyShoeConfig.Const.FILE_NAME);
+        ConfigEditorModel draft;
+        String migrated;
+        String result;
+
+        Files.writeString(path, "{\n  // 保留此处\n  \"actions\": {\"sprintDirt\": 2.0}\n}");
+        assertTrue(live.reload(dir, (message, error) -> { throw new AssertionError(error); }));
+        migrated = Files.readString(path);
+        assertTrue(migrated.contains("// Washing speed while walking in clean water."));
+        assertTrue(migrated.contains("// 在清水中行走时的清洗速度。"));
+        draft = new ConfigEditorModel(live);
+        assertEquals(14, draft.actions().size());
+        assertEquals(2.0, draft.draft().actions.sprintDirt);
+        draft.draft().actions.dryJumpShake = 200;
+        Files.writeString(path, migrated.replace("\"sprintDirt\": 2.0", "\"sprintDirt\": 3.0"));
+        assertTrue(draft.save(dir, Runnable::run).join());
+        result = Files.readString(path);
+        assertTrue(result.contains("// 保留此处"));
+        assertTrue(result.contains("// 在清水中行走时的清洗速度。"));
+        assertTrue(live.reload(dir, (message, error) -> { throw new AssertionError(error); }));
+        assertEquals(3.0, live.actions.sprintDirt);
+        assertEquals(200, live.actions.dryJumpShake);
+        Files.writeString(path, "{\"actions\":{\"lavaWash\":\"2\"}}");
+        assertFalse(live.reload(dir, (message, error) -> {}));
+        assertEquals(3.0, live.actions.sprintDirt);
+    }
+
+    // 逐项校验倍率默认值、非法输入与归一化边界
+    @Test
+    void actionBounds() {
+        for (var field : editor.actions()) {
+            assertEquals(1.0, field.value());
+            field.write().accept(Double.NaN);
+            assertFalse(editor.valid());
+            editor.draft().sanitize();
+            assertTrue(editor.valid());
+            // 构造超过当前字段上限的倍率
+            field.write().accept(field.max() + 1);
+            assertFalse(editor.valid());
+            editor.draft().sanitize();
+            assertEquals(field.max(), editor.actions().stream().filter(item -> item.key().equals(field.key())).findFirst().orElseThrow().value());
+            field.write().accept(-1);
+            editor.draft().sanitize();
+            assertEquals(0, editor.actions().stream().filter(item -> item.key().equals(field.key())).findFirst().orElseThrow().value());
+        }
+    }
+
     // 缺失默认节时编辑器增删改保留默认子字段并跨完整保存保持一致
     @ParameterizedTest
     @ValueSource(booleans = {false, true})
@@ -55,6 +122,7 @@ class ConfigEditorModelTest {
             value -> value.dimensions.get("minecraft:the_nether").wet = 0.75,
             value -> value.dimensions.clear(),
             value -> value.blockDefaults.mud = 2.0,
+            value -> value.actions.sprintDirt = 0.0,
             value -> value.rain.rainWetCap = 2.0
         );
 
@@ -638,7 +706,7 @@ class ConfigEditorModelTest {
     void independentDraft() {
         assertFalse(editor.isDirty());
         editor.draft().dimensionClimate("minecraft:the_end").dry = 0;
-        assertEquals(0.6, live.dimensionClimate("minecraft:the_end").dry);
+        assertEquals(0.4, live.dimensionClimate("minecraft:the_end").dry);
         assertTrue(editor.addBiome("mod:deep/bog"));
         assertFalse(editor.addBiome("mod:deep/bog"));
         assertFalse(editor.addBiome("bad biome"));
@@ -651,7 +719,8 @@ class ConfigEditorModelTest {
     // 表单拒绝不完整和越界文本，禁止无效草稿写盘
     @Test
     void validation() {
-        for (String invalid : List.of("", "-", "1e999", "NaN", "0x2p0", "1f", "-1", "11")) {
+        for (String invalid : List.of("", "-", "1e999", "NaN", "0x2p0", "1f", "-1", "11",
+                "-1e-500", "1e-500", "-0", "-0.0", "10.00000000000000001", "1e999999999999")) {
             assertFalse(ConfigEditorModel.number(invalid, SurfaceRules.Const.MAX_FACTOR, v -> { throw new AssertionError(); }));
         }
         assertTrue(ConfigEditorModel.number("2.5", SurfaceRules.Const.MAX_FACTOR, v -> editor.draft().dirtRateMultiplier = v));

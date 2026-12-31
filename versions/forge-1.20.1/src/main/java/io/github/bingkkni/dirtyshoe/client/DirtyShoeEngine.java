@@ -1,5 +1,8 @@
 package io.github.bingkkni.dirtyshoe.client;
 
+import io.github.bingkkni.dirtyshoe.client.compat.extragore.BloodCommands;
+import io.github.bingkkni.dirtyshoe.client.compat.extragore.BloodStainTracker;
+import io.github.bingkkni.dirtyshoe.client.compat.extragore.ExtraGoreBridge;
 import io.github.bingkkni.dirtyshoe.client.render.DirtyTextures;
 import io.github.bingkkni.dirtyshoe.core.physics.Climate;
 import io.github.bingkkni.dirtyshoe.core.physics.MediumContact;
@@ -31,6 +34,7 @@ public final class DirtyShoeEngine implements AutoCloseable {
     public final PlayerSimulation simulation;
     public final EquipmentTracker equipment = new EquipmentTracker();
     public final DirtyTextures textures = new DirtyTextures();
+    public final BloodStainTracker blood = new BloodStainTracker(this);
     final WetParticles particles = new WetParticles();
     public final Map<UUID, RemotePlayerState> remoteVisuals = particles.visuals;
     public final DirtyShoeSession session = new DirtyShoeSession(this);
@@ -107,6 +111,7 @@ public final class DirtyShoeEngine implements AutoCloseable {
             // 重载回调只置位，配置重读与纹理释放延后至客户端主线程执行
             refreshTextures = false;
             LocalEffects.invalidateResourceCache();
+            ExtraGoreBridge.invalidateAtlasCache();
             rules.reload();
             if (!session.isServerHandled()) {
                 applyLocalArmorCheck(rules.armorCheck());
@@ -149,7 +154,8 @@ public final class DirtyShoeEngine implements AutoCloseable {
             player.isSpectator(), canMove,
             player.isModelPartShown(PlayerModelPart.LEFT_PANTS_LEG),
             player.isModelPartShown(PlayerModelPart.RIGHT_PANTS_LEG),
-            groundFactor, rainLevel, dimension.wet, dimension.dry, rules.config.rain, dirtRateMultiplier, contact
+            groundFactor, rainLevel, dimension.wet, dimension.dry, rules.config.rain, rules.config.actions,
+            dirtRateMultiplier, contact, player.isOnFire(), PlayerSimulation.RuntimeModifiers.Const.NONE
         ));
         syncMetricsFromSimulation();
         session.afterTick();
@@ -159,6 +165,8 @@ public final class DirtyShoeEngine implements AutoCloseable {
     @Override
     public void close() {
         session.saveLocalIfActive();
+        blood.clear();
+        BloodCommands.onPolicyChanged();
         textures.close();
         particles.clear();
         equipment.clear();

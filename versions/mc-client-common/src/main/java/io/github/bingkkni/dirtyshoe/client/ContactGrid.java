@@ -4,6 +4,7 @@ import com.mojang.blaze3d.vertex.PoseStack;
 import io.github.bingkkni.dirtyshoe.core.physics.LegKinematics;
 import io.github.bingkkni.dirtyshoe.core.physics.LegPixel;
 import io.github.bingkkni.dirtyshoe.core.physics.MediumContact;
+import io.github.bingkkni.dirtyshoe.server.ContactBlocks;
 import java.util.function.Predicate;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.model.geom.ModelPart;
@@ -79,12 +80,12 @@ public final class ContactGrid {
             splash,
             checkSnow,
             checkFluid,
-            (bx, by, bz, out) -> fillCell(mc.level, bx, by, bz, out, dirtyBiome)
+            (bx, by, bz, out) -> sampleCell(mc.level, bx, by, bz, out, dirtyBiome)
         );
     }
 
     // 读取单个方块格子的积雪、流体及装水炼药锅高度信息写入运动学槽位
-    private static void fillCell(
+    public static void sampleCell(
         ClientLevel level,
         int bx,
         int by,
@@ -96,6 +97,7 @@ public final class ContactGrid {
         BlockState state = level.getBlockState(POS.set(bx, by, bz));
         FluidState fluid = state.getFluidState();
 
+        if (ContactBlocks.isFire(state)) out.setFire(by);
         if (state.is(Blocks.POWDER_SNOW)) {
             out.powderSnow = true;
             out.snowTop = by + 1.0;
@@ -165,31 +167,8 @@ public final class ContactGrid {
         return false;
     }
 
-    // 仅在包围盒附近存在装水炼药锅时补充触发液体采样
-    public static boolean hasWaterCauldronNearby(Level level, AABB box) {
-        int minX;
-        int maxX;
-        int minY;
-        int maxY;
-        int minZ;
-        int maxZ;
-        BlockState state;
-
-        if (!bounded(box.minX, box.maxX) || !bounded(box.minY, box.maxY) || !bounded(box.minZ, box.maxZ)) return false;
-        minX = Mth.floor(box.minX - 0.05);
-        maxX = Mth.floor(box.maxX + 0.05);
-        minY = Mth.floor(box.minY - 0.05);
-        maxY = Mth.floor(box.maxY);
-        minZ = Mth.floor(box.minZ - 0.05);
-        maxZ = Mth.floor(box.maxZ + 0.05);
-        for (int y = minY; y <= maxY; y++) {
-            for (int z = minZ; z <= maxZ; z++) {
-                for (int x = minX; x <= maxX; x++) {
-                    state = level.getBlockState(POS.set(x, y, z));
-                    if (state.is(Blocks.WATER_CAULDRON) && state.getValue(LayeredCauldronBlock.LEVEL) > 0) return true;
-                }
-            }
-        }
-        return false;
+    // 合并火焰与炼药锅粗扫并复用客户端坐标
+    public static boolean hasFireOrCauldronNearby(Level level, AABB box) {
+        return ContactBlocks.nearby(level, box, POS);
     }
 }

@@ -10,6 +10,7 @@ import java.net.URI;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.HashMap;
+import java.util.IdentityHashMap;
 import java.util.Map;
 import java.util.Set;
 import org.yaml.snakeyaml.LoaderOptions;
@@ -41,6 +42,16 @@ record Settings(DirtyShoeConfig physics, ServerI18n messages, Database database,
         static final int DAYS = 90; // 默认护甲保留期
         static final int MAX_DAYS = 36500; // 护甲保留期上限
 
+        static final Map<String, String> OLD_DEFAULTS = Map.of(
+            "dirtyshoe.command.invalid_level", "§cLevel must be an integer between 0 and 255.",
+            "dirtyshoe.command.invalid_duration", "§cEnter a non-negative whole number of seconds (0 clears the effect) or infinity.",
+            "dirtyshoe.command.targets_result", "§fApplied to §a%1$s§f players; skipped §e%2$s§f unavailable/dead, §e%3$s§f without dirt.",
+            "dirtyshoe.command.targets_failed", "§cNo players changed; skipped %2$s unavailable/dead, %3$s without dirt.",
+            "dirtyshoe.command.save_failed", "§cFailed to save configuration; please check write permissions for plugins/DirtyShoe/config.yml.",
+            "dirtyshoe.menu.effect", "Set Wet/Dry (0 to clear)",
+            "dirtyshoe.menu.effect_arg", "<seconds|infinity>"
+        ); // 主消息文件中历史版本的英文默认值
+
         private Const() {}
     }
 
@@ -59,7 +70,24 @@ record Settings(DirtyShoeConfig physics, ServerI18n messages, Database database,
         options.setAllowDuplicateKeys(false);
         value = new Yaml(new SafeConstructor(options)).load(Files.readString(path));
         if (!(value instanceof Map)) throw new IOException("Expected mapping in " + path);
+        validateYaml(value, new IdentityHashMap<>());
         return Const.JSON.toJsonTree(value).getAsJsonObject();
+    }
+
+    // 转换前拒绝显式空值和循环别名，缺失字段仍由配置模型补齐
+    private static void validateYaml(Object value, IdentityHashMap<Object, Boolean> visiting) {
+        if (value == null) throw new IllegalArgumentException("Unexpected YAML null");
+        if (!(value instanceof Map || value instanceof Iterable)) return;
+        if (visiting.put(value, true) != null) throw new IllegalArgumentException("Recursive YAML alias");
+        if (value instanceof Map<?, ?> map) {
+            for (var entry : map.entrySet()) {
+                if (!(entry.getKey() instanceof String)) throw new IllegalArgumentException("Expected string key");
+                validateYaml(entry.getValue(), visiting);
+            }
+        } else if (value instanceof Iterable<?> items) {
+            for (Object item : items) validateYaml(item, visiting);
+        }
+        visiting.remove(value);
     }
 
     // 限定消息值为字符串，未修改的英文模板沿用核心翻译
@@ -71,7 +99,8 @@ record Settings(DirtyShoeConfig physics, ServerI18n messages, Database database,
         for (var entry : yaml(path).entrySet()) {
             key = entry.getKey();
             value = string(entry.getValue());
-            if (!defaults || !value.equals(ServerI18n.tr("en_us", key))) result.put(key, value);
+            if (defaults && (value.equals(ServerI18n.tr("en_us", key)) || value.equals(Const.OLD_DEFAULTS.get(key)))) continue;
+            result.put(key, value);
         }
         return result;
     }

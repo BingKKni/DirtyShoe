@@ -32,24 +32,24 @@ import net.minecraft.client.renderer.texture.OverlayTexture;
 import net.minecraft.nbt.CompoundTag;
 import net.minecraft.resources.ResourceLocation;
 import net.minecraft.world.entity.EquipmentSlot;
+import net.minecraft.world.entity.LivingEntity;
 import net.minecraft.world.item.ArmorItem;
 import net.minecraft.world.item.DyeableLeatherItem;
 import net.minecraft.world.item.Item;
 import net.minecraft.world.item.ItemStack;
-import net.minecraft.world.entity.LivingEntity;
 import net.minecraftforge.client.ForgeHooksClient;
 
 // Forge 1.20.1 皮肤与护甲动态脏污贴图管理器：处理 ABGR 字节序转换、皮肤递归锁、旧版皮肤归一化及模组护甲兼容
 public final class DirtyTextures implements AutoCloseable {
     // 渲染槽位、贴图缓存键、上传节流间隔与护甲外扩系数常量
     public static final class Const {
+        public static final int EVICTION_TICKS = 100; // 定期清理已离场玩家贴图缓存的间隔 tick 数
+        public static final long SKIN_UPLOAD_INTERVAL_NANOS = 100_000_000L; // 本地皮肤显存重传最小节流间隔纳秒
+        public static final float ARMOR_SCALE_XZ = 1.004f; // 水平方向轻微外扩系数，防止与护甲表面共面闪烁
+        public static final float ARMOR_SCALE_Y = 1.001f; // 竖直方向轻微外扩系数，防止与护甲顶底共面闪烁
         public static final EquipmentSlot[] ARMOR_SLOTS = {EquipmentSlot.FEET, EquipmentSlot.LEGS}; // 参与渲染的护甲槽位
         public static final String[] FEET_KEYS = {"feet/0", "feet/1"}; // 左右脚靴子动态贴图缓存键
         public static final String[] LEGS_KEYS = {"legs/0", "legs/1"}; // 左右腿护腿动态贴图缓存键
-        public static final long SKIN_UPLOAD_INTERVAL_NANOS = 100_000_000L; // 本地皮肤显存重传最小节流间隔纳秒
-        public static final int EVICTION_TICKS = 100; // 定期清理已离场玩家贴图缓存的间隔 tick 数
-        public static final float ARMOR_SCALE_XZ = 1.004f; // 水平方向轻微外扩系数，防止与护甲表面共面闪烁
-        public static final float ARMOR_SCALE_Y = 1.001f; // 竖直方向轻微外扩系数，防止与护甲顶底共面闪烁
 
         private Const() {}
     }
@@ -62,24 +62,28 @@ public final class DirtyTextures implements AutoCloseable {
 
     // 单槽位护甲原色采样复用状态，避免未换装时每 tick 重复查询 Forge 贴图钩子与遍历像素
     private static final class PreparedArmor {
+        int lastDye;
+        long syncedOverlayMaskVersion = Long.MIN_VALUE;
+        boolean standardModel = true;
+        String lastPieceId;
+        String lastResolved;
+        String lastOverlay;
         ItemStack lastStack;
         Item lastItem;
         CompoundTag lastTagRef;
-        String lastPieceId;
         SoilLayer lastSoil;
-        int lastDye;
-        String lastResolved;
-        String lastOverlay;
-        boolean standardModel = true;
+        SoilLayer syncedOverlaySoil;
     }
 
     // 单张已注册到 TextureManager 的动态贴图及其脏污版本追踪记录
     private static final class Generated {
+        long version = Long.MIN_VALUE;
+        long overlayVersion = Long.MIN_VALUE;
         final ResourceLocation id;
         final DynamicTexture texture;
-        long version = Long.MIN_VALUE;
         String owner;
         SoilLayer layer;
+        SoilLayer overlayLayer;
 
         // 绑定动态贴图资源 ID 与纹理实例
         Generated(ResourceLocation id, DynamicTexture texture) {
@@ -90,10 +94,12 @@ public final class DirtyTextures implements AutoCloseable {
 
     // 单个玩家对应的原皮肤缓存、护甲采样状态与已生成动态贴图集合
     private static final class PlayerRenderEntry extends SkinCache<Generated> {
-        final PreparedArmor[] preparedArmor = {new PreparedArmor(), new PreparedArmor()};
         long lastSkinUploadNanos;
+        final PreparedArmor[] preparedArmor = {new PreparedArmor(), new PreparedArmor()};
     }
 
+    private int evictTicks;
+    private long skinGeneration;
     // 重入锁标志：防止 prepareSkin 调用 player.getSkinTextureLocation() 时再次触发 AbstractClientPlayerMixin 形成无限递归
     private static boolean readingOriginalSkin;
 
@@ -101,8 +107,6 @@ public final class DirtyTextures implements AutoCloseable {
     private final Map<ArmorItem, String[]> defaultArmorTextures = new IdentityHashMap<>();
     private final Map<UUID, PlayerRenderEntry> players = new HashMap<>();
     private final Map<ResourceLocation, RenderType> armorTypes = new HashMap<>();
-    private int evictTicks;
-    private long skinGeneration;
 
     // 返回本地玩家皮肤遮罩重采样的递增版本号，供权威模式按需上报 SkinUpdate
     public long skinGeneration() {
@@ -134,6 +138,10 @@ public final class DirtyTextures implements AutoCloseable {
         PlayerRenderEntry entry;
         ItemStack stack;
         EquipmentTracker.Piece piece;
+        DirtyShoeEngine engine;
+        SoilState blood;
+        SoilLayer bloodArmor;
+        String bloodOwner;
 
         if (mc.player == null) return;
         selfId = mc.player.getUUID();
@@ -147,16 +155,52 @@ public final class DirtyTextures implements AutoCloseable {
                 }
             }
         }
+        engine = DirtyShoeClient.engine();
+        blood = engine == null ? null : engine.blood.skinBlood(selfId);
         entry = players.computeIfAbsent(selfId, k -> new PlayerRenderEntry());
         prepareSkin(entry, originalSkinLocation(mc.player), state);
-        if (rebuild && entry.prepareSkinUpload(state, false)) rebuildSkin(entry, state);
+        if (blood != null) syncSkinOverlayMask(entry, state, blood);
+        if (rebuild && entry.prepareSkinUpload(state, blood, false)) rebuildSkin(entry, state, blood);
         for (EquipmentSlot slot : Const.ARMOR_SLOTS) {
             stack = mc.player.getItemBySlot(slot);
             piece = tracker.equipped(stack);
+            bloodArmor = engine == null ? null : engine.blood.armorBlood(selfId, slot, stack);
             if (slot == EquipmentSlot.FEET) state.boots = piece == null ? null : piece.soil();
             else state.leggings = piece == null ? null : piece.soil();
-            if (piece != null) prepareEquipment(entry, mc.player, stack, piece.id(), piece.soil(), slot);
+            if (piece != null) {
+                if (prepareEquipment(entry, mc.player, stack, piece.id(), piece.soil(), slot) && bloodArmor != null) {
+                    syncArmorOverlayMask(entry.preparedArmor[slot == EquipmentSlot.FEET ? 0 : 1], piece.soil(), bloodArmor);
+                }
+            } else if (bloodArmor != null) {
+                bloodOwner = "blood/" + slot.getName() + "/" + System.identityHashCode(bloodArmor);
+                prepareEquipment(entry, mc.player, stack, bloodOwner, bloodArmor, slot);
+            }
         }
+    }
+
+    // 同步已采样的皮肤原图透明遮罩到叠加血渍层，仅在来源变更时复制
+    private static void syncSkinOverlayMask(PlayerRenderEntry entry, SoilState source, SoilState overlay) {
+        if (overlay == null || source == null || !source.inner.sampled || !source.outer.sampled) return;
+        overlay.leftOuter = source.leftOuter;
+        overlay.rightOuter = source.rightOuter;
+        if (entry.sampledOverlay == overlay && overlay.inner.sampled && overlay.outer.sampled) return;
+        System.arraycopy(source.inner.original, 0, overlay.inner.original, 0, LegPixel.Const.COUNT);
+        System.arraycopy(source.outer.original, 0, overlay.outer.original, 0, LegPixel.Const.COUNT);
+        overlay.inner.sampled = overlay.outer.sampled = true;
+        entry.sampledOverlay = overlay;
+    }
+
+    // 同步已采样的护甲透明遮罩到叠加血渍层，仅在遮罩变化时更新血渍版本
+    private static void syncArmorOverlayMask(PreparedArmor prep, SoilLayer source, SoilLayer overlay) {
+        if (overlay == null || source == null) return;
+        if (prep.syncedOverlaySoil == overlay && prep.syncedOverlayMaskVersion == source.version && overlay.sampled) return;
+        if (!Arrays.equals(overlay.original, source.original)) {
+            System.arraycopy(source.original, 0, overlay.original, 0, LegPixel.Const.COUNT);
+            overlay.version++;
+        }
+        overlay.sampled = source.sampled;
+        prep.syncedOverlaySoil = overlay;
+        prep.syncedOverlayMaskVersion = source.version;
     }
 
     // 加载并归一化玩家皮肤底图（优先取 HttpTextureMixin 拦截的在线皮肤副本），并采样腿部内外层底色
@@ -309,6 +353,7 @@ public final class DirtyTextures implements AutoCloseable {
             return false;
         }
         overlay = overlayResolved == null ? null : image(safeLocation(overlayResolved));
+        // 按护甲画布尺寸和宽高比排除不兼容的叠加层
         if (overlay != null && (overlay.getWidth() < 64 || overlay.getHeight() < 32 || overlay.getWidth() != overlay.getHeight() * 2)) {
             overlay = null;
         }
@@ -371,19 +416,16 @@ public final class DirtyTextures implements AutoCloseable {
         }
     }
 
-    // 仅对同一皮肤的连续沾灰限制显存上传频率
-    private void rebuildSkin(PlayerRenderEntry entry, SoilState state) {
-        long version;
+    // 仅对相同双来源皮肤的连续更新限制显存上传频率，四路版本号独立比对杜绝碰撞
+    private void rebuildSkin(PlayerRenderEntry entry, SoilState ordinary, SoilState overlay) {
         long now;
         Generated g;
 
-        // 组合皮肤内外层版本号作为脏重绘标记
-        version = state.inner.version * 31L + state.outer.version;
-        if (entry.skinVersion == version && entry.soilSource == state) return;
+        if (entry.skinVersionsMatch(ordinary, overlay)) return;
         g = entry.generated.get("skin");
         now = System.nanoTime();
-        // 换皮或洗净会清除来源标记，首次沾灰不受上传间隔限制
-        if (g != null && entry.soilSource == state
+        // 换皮、首次沾血或洗净都会改变来源引用，首次可见变更不受上传间隔限制
+        if (g != null && entry.soilSource == ordinary && entry.overlaySource == overlay
                 && now - entry.lastSkinUploadNanos < Const.SKIN_UPLOAD_INTERVAL_NANOS) {
             return;
         }
@@ -395,19 +437,20 @@ public final class DirtyTextures implements AutoCloseable {
             g = null;
         }
         if (g == null) g = make(entry, "skin", entry.skin.getWidth(), entry.skin.getHeight());
-        TexturePixels.composeSkin(entry.skin, g.texture.getPixels(), state);
+        TexturePixels.composeSkin(entry.skin, g.texture.getPixels(), ordinary, overlay);
         g.texture.upload();
-        entry.skinVersion = version;
-        entry.soilSource = state;
+        entry.recordSkinUpload(ordinary, overlay);
         entry.lastSkinUploadNanos = now;
     }
 
-    // 供 PlayerRendererMixin 与 AbstractClientPlayerMixin 拦截皮肤查询：仅在主线程且带污渍时返回动态贴图 ID
+    // 供 PlayerRendererMixin 与 AbstractClientPlayerMixin 拦截皮肤查询：双来源任一带污渍时合成动态贴图
     public ResourceLocation skin(AbstractClientPlayer player, ResourceLocation original) {
         boolean hasDirt;
         Minecraft mc;
         DirtyShoeEngine engine;
-        SoilState soil;
+        SoilState ordinary;
+        SoilState blood;
+        SoilState sampleTarget;
         RemotePlayerState remote;
         PlayerRenderEntry entry;
 
@@ -417,23 +460,29 @@ public final class DirtyTextures implements AutoCloseable {
         if (!mc.isSameThread()) return original;
         engine = DirtyShoeClient.engine();
         if (engine == null) return original;
+        blood = engine.blood.skinBlood(player.getUUID());
         if (player == mc.player) {
-            soil = engine.soil;
+            ordinary = engine.soil;
         } else {
             remote = engine.remoteVisuals.get(player.getUUID());
-            if (remote == null) {
-                removePlayer(player.getUUID());
+            ordinary = remote == null ? null : remote.soil;
+            if (ordinary == null && blood == null) {
+                // 仅复位皮肤合成状态，保留该玩家仍在使用的护甲纹理缓存
+                entry = players.get(player.getUUID());
+                if (entry != null) entry.prepareSkinUpload(null, null, false);
                 return original;
             }
-            soil = remote.soil;
         }
-        hasDirt = !soil.inner.isEmpty() || !soil.outer.isEmpty();
+        hasDirt = (ordinary != null && (!ordinary.inner.isEmpty() || !ordinary.outer.isEmpty()))
+            || (blood != null && (!blood.inner.isEmpty() || !blood.outer.isEmpty()));
         // 未曾合成的干净远端玩家无需读图，已有缓存仍需检查是否换源
         if (!hasDirt && player != mc.player && !players.containsKey(player.getUUID())) return original;
         entry = players.computeIfAbsent(player.getUUID(), k -> new PlayerRenderEntry());
-        prepareSkin(entry, original, soil);
-        if (entry.prepareSkinUpload(soil, false)) rebuildSkin(entry, soil);
-        return entry.skinOrOriginal(soil, original, texture -> texture.id);
+        sampleTarget = ordinary != null ? ordinary : blood;
+        prepareSkin(entry, original, sampleTarget);
+        if (ordinary != null && blood != null) syncSkinOverlayMask(entry, ordinary, blood);
+        if (entry.prepareSkinUpload(ordinary, blood, false)) rebuildSkin(entry, ordinary, blood);
+        return entry.skinOrOriginal(ordinary, blood, original, texture -> texture.id);
     }
 
     // 分配透明画布并向 TextureManager 注册一张新的动态贴图
@@ -451,7 +500,7 @@ public final class DirtyTextures implements AutoCloseable {
         return result;
     }
 
-    // 供 HumanoidArmorLayerMixin 在原版护甲绘制完成后叠加半透明腿部灰尘层
+    // 供 HumanoidArmorLayerMixin 在原版护甲绘制完成后一次性叠加合成灰尘与血渍层
     public void armor(
         LivingEntity entity,
         EquipmentSlot slot,
@@ -460,16 +509,28 @@ public final class DirtyTextures implements AutoCloseable {
         MultiBufferSource buffers,
         int light
     ) {
-        int alpha;
+        int argb;
+        long ordinaryVersion;
+        long bloodVersion;
         float oldX;
         float oldY;
         float oldZ;
-        String pieceId;
+        float baseDepth;
+        float bloodDepth;
+        boolean armorCheck;
+        boolean ordinaryVisible;
+        boolean bloodVisible;
+        String pieceId = null;
+        String sampleOwner;
+        String tmpId;
         String[] keys;
         Minecraft mc;
         DirtyShoeEngine engine;
         ItemStack stack;
-        SoilLayer soil;
+        SoilLayer ordinarySoil = null;
+        SoilLayer bloodSoil;
+        SoilLayer sampleSoil;
+        SoilLayer tmpSoil;
         EquipmentTracker.Piece piece;
         RemotePlayerState remote;
         Model actual;
@@ -488,45 +549,78 @@ public final class DirtyTextures implements AutoCloseable {
         if (engine == null) return;
         mc = Minecraft.getInstance();
         if (player == mc.player) {
-            if (!engine.soil.armorCheck) return;
+            armorCheck = engine.soil.armorCheck;
+            if (!armorCheck) return;
             piece = engine.equipment.equipped(stack);
-            if (piece == null) return;
-            pieceId = piece.id();
-            soil = piece.soil();
+            if (piece != null) {
+                pieceId = piece.id();
+                ordinarySoil = piece.soil();
+            }
         } else {
             remote = engine.remoteVisuals.get(player.getUUID());
-            if (remote == null || !remote.soil.armorCheck) return;
-            soil = slot == EquipmentSlot.FEET ? remote.soil.boots : remote.soil.leggings;
-            pieceId = slot == EquipmentSlot.FEET ? remote.bootsId : remote.leggingsId;
-            if (soil == null || pieceId == null || !EquipmentTracker.matches(stack, pieceId)) return;
+            armorCheck = remote != null ? remote.soil.armorCheck : engine.soil.armorCheck;
+            if (!armorCheck) return;
+            if (remote != null) {
+                tmpSoil = slot == EquipmentSlot.FEET ? remote.soil.boots : remote.soil.leggings;
+                tmpId = slot == EquipmentSlot.FEET ? remote.bootsId : remote.leggingsId;
+                if (tmpSoil != null && tmpId != null && EquipmentTracker.matches(stack, tmpId)) {
+                    ordinarySoil = tmpSoil;
+                    pieceId = tmpId;
+                }
+            }
         }
+        bloodSoil = engine.blood.armorBlood(player.getUUID(), slot, stack);
+        if (ordinarySoil == null && bloodSoil == null) return;
         // 通过 Forge 钩子获取模组实际使用的护甲模型，非标准 HumanoidModel 直接跳过以防崩毁或错位
         actual = ForgeHooksClient.getArmorModel(entity, stack, slot, model);
         if (!(actual instanceof HumanoidModel<?> hm)) return;
         entry = players.computeIfAbsent(player.getUUID(), k -> new PlayerRenderEntry());
-        if (!prepareEquipment(entry, entity, stack, pieceId, soil, slot) || !soil.hasVisibleSoil()) return;
+        sampleSoil = ordinarySoil != null ? ordinarySoil : bloodSoil;
+        sampleOwner = ordinarySoil != null ? pieceId : ("blood/" + slot.getName() + "/" + System.identityHashCode(bloodSoil));
+        if (!prepareEquipment(entry, entity, stack, sampleOwner, sampleSoil, slot)) return;
+        if (ordinarySoil != null && bloodSoil != null) {
+            syncArmorOverlayMask(entry.preparedArmor[slot == EquipmentSlot.FEET ? 0 : 1], ordinarySoil, bloodSoil);
+        }
+        ordinaryVisible = ordinarySoil != null && ordinarySoil.hasVisibleSoil();
+        bloodVisible = bloodSoil != null && bloodSoil.hasVisibleSoil();
+        if (!ordinaryVisible && !bloodVisible) return;
+        ordinaryVersion = ordinarySoil == null ? Long.MIN_VALUE : ordinarySoil.version;
+        bloodVersion = bloodSoil == null ? Long.MIN_VALUE : bloodSoil.version;
         keys = slot == EquipmentSlot.FEET ? Const.FEET_KEYS : Const.LEGS_KEYS;
         for (int leg = 0; leg < 2; leg++) {
             part = leg == 0 ? hm.rightLeg : hm.leftLeg;
             if (part == null || !part.visible) continue;
             g = entry.generated.get(keys[leg]);
             if (g == null) g = make(entry, keys[leg], 64, 32);
-            // 仅当脏污版本、所属护甲 ID 或图层实例变动时重绘并上传护甲灰尘贴图
-            if (g.version != soil.version || !pieceId.equals(g.owner) || g.layer != soil) {
+            // 仅当任意来源脏污版本、所属护甲标识或图层实例变动时重绘并上传单张护甲贴图
+            if (g.version != ordinaryVersion || g.overlayVersion != bloodVersion
+                    || !Objects.equals(sampleOwner, g.owner) || g.layer != ordinarySoil || g.overlayLayer != bloodSoil) {
                 pixels = g.texture.getPixels();
                 pixels.fillRect(0, 16, 16, 16, 0);
+                // 按腿侧索引划定对应单腿逻辑像素起止范围
                 for (int i = leg * LegPixel.Const.PER_LEG; i < (leg + 1) * LegPixel.Const.PER_LEG; i++) {
-                    if (soil.exists(i) && soil.dirty(i)) {
+                    baseDepth = ordinarySoil != null && ordinarySoil.exists(i) && ordinarySoil.dirty(i) ? ordinarySoil.depth[i] : 0.0f;
+                    bloodDepth = bloodSoil != null && bloodSoil.exists(i) && bloodSoil.dirty(i) ? bloodSoil.depth[i] : 0.0f;
+                    if (baseDepth <= 0.0f && bloodDepth <= 0.0f) continue;
+                    // 一次性按 Porter-Duff 规则将血渍叠加在普通灰尘上并转为 ABGR 写入画布
+                    argb = TexturePixels.compositeArgb(
+                        baseDepth,
+                        ordinarySoil == null ? 0 : ordinarySoil.tint[i],
+                        bloodDepth,
+                        bloodSoil == null ? 0 : bloodSoil.tint[i]
+                    );
+                    if (argb != 0) {
                         pixel = LegPixel.ALL.get(i);
-                        // 将像素浓度映射为半透明 Alpha 并转为 NativeImage 使用的 ABGR 字节序
-                        alpha = Math.max(1, Math.min(255, Math.round(soil.depth[i] * 255.0f)));
-                        pixels.setPixelRGBA(pixel.armorU(), pixel.v() + 16, TexturePixels.swapRedBlue((alpha << 24) | soil.tint[i]));
+                        // 将腿部逻辑坐标映射到护甲画布并转换为原生图像字节序
+                        pixels.setPixelRGBA(pixel.armorU(), pixel.v() + 16, TexturePixels.swapRedBlue(argb));
                     }
                 }
                 g.texture.upload();
-                g.version = soil.version;
-                g.owner = pieceId;
-                g.layer = soil;
+                g.version = ordinaryVersion;
+                g.overlayVersion = bloodVersion;
+                g.owner = sampleOwner;
+                g.layer = ordinarySoil;
+                g.overlayLayer = bloodSoil;
             }
             pose.pushPose();
             // 轻微外扩骨骼缩放以防止灰尘层与护甲模型表面共面闪烁

@@ -67,9 +67,9 @@ public final class LocalEffects {
 
         if (mc.player == null || mc.player.isSpectator() || engine == null || !(engine.session.serverSynced ? engine.showHudEffects : engine.rules.showHudEffects())) return original;
         climate = engine.climate;
-        // 取自动气候等级与手动指令等级的较大值作为展示等级
-        wetLevel = Math.max(Climate.level(climate.automaticWet), climate.wetCommand.level);
-        dryLevel = Math.max(Climate.level(climate.automaticDry), climate.dryCommand.level);
+        // 取自动气候、手动指令与临时区域气候的最大展示等级
+        wetLevel = climate.effectiveWetLevel();
+        dryLevel = climate.effectiveDryLevel();
         if (wetLevel == 0 && dryLevel == 0) return original;
         result = new ArrayList<>(original.size() + 2);
         result.addAll(original);

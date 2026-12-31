@@ -1,5 +1,6 @@
 package io.github.bingkkni.dirtyshoe.bukkit;
 
+import io.github.bingkkni.dirtyshoe.api.DirtyShoeApi;
 import io.github.bingkkni.dirtyshoe.core.protocol.DirtyPermission;
 import io.github.bingkkni.dirtyshoe.core.protocol.DirtyShoeProtocol;
 import io.github.bingkkni.dirtyshoe.core.server.DirtyShoeServerCore;
@@ -28,6 +29,8 @@ import org.bukkit.event.player.PlayerQuitEvent;
 import org.bukkit.event.player.PlayerRegisterChannelEvent;
 import org.bukkit.event.player.PlayerRespawnEvent;
 import org.bukkit.event.player.PlayerUnregisterChannelEvent;
+import org.bukkit.event.server.PluginDisableEvent;
+import org.bukkit.plugin.ServicePriority;
 import org.bukkit.plugin.java.JavaPlugin;
 import org.bukkit.plugin.messaging.PluginMessageListener;
 
@@ -65,6 +68,7 @@ public final class DirtyShoePlugin extends JavaPlugin implements Listener, Plugi
         }
         core = new DirtyShoeServerCore(bridge, storage);
         bridge.core = core;
+        Bukkit.getServicesManager().register(DirtyShoeApi.class, core.api(), this, ServicePriority.Normal);
         Bukkit.getMessenger().registerIncomingPluginChannel(this, DirtyShoeProtocol.Const.CHANNEL_ID, this);
         Bukkit.getMessenger().registerOutgoingPluginChannel(this, DirtyShoeProtocol.Const.CHANNEL_ID);
         Bukkit.getPluginManager().registerEvents(this, this);
@@ -94,10 +98,11 @@ public final class DirtyShoePlugin extends JavaPlugin implements Listener, Plugi
         core.tick();
     }
 
-    // 先停止事件和任务，再同步等待当前插件实例刷盘
+    // 先停止事件、服务和任务，再同步等待当前插件实例刷盘
     public void onDisable() {
         Bukkit.getScheduler().cancelTasks(this);
         HandlerList.unregisterAll((Listener) this);
+        Bukkit.getServicesManager().unregisterAll(this);
         Bukkit.getMessenger().unregisterIncomingPluginChannel(this);
         if (database != null) database.beginShutdown();
         else if (core != null) AtomicFiles.beginShutdown();
@@ -107,9 +112,16 @@ public final class DirtyShoePlugin extends JavaPlugin implements Listener, Plugi
                 core.saveAll();
             }
         } finally {
+            if (core != null) core.close();
             if (database != null) database.close();
             else if (core != null) AtomicFiles.shutdown();
         }
+    }
+
+    // 卸载其他插件时自动回收其注册的 API 回调与环境规则
+    @EventHandler(priority = EventPriority.MONITOR)
+    public void pluginDisable(PluginDisableEvent event) {
+        if (core != null) core.api().unregisterOwner(event.getPlugin());
     }
 
     // 背包点击包括快捷键换装

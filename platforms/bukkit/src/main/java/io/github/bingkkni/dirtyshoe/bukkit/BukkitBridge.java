@@ -1,5 +1,13 @@
 package io.github.bingkkni.dirtyshoe.bukkit;
 
+import io.github.bingkkni.dirtyshoe.api.event.StateChange;
+import io.github.bingkkni.dirtyshoe.api.event.WashContext;
+import io.github.bingkkni.dirtyshoe.api.event.WashDecision;
+import io.github.bingkkni.dirtyshoe.api.state.PlayerSnapshot;
+import io.github.bingkkni.dirtyshoe.bukkit.event.DirtyShoePlayerReadyEvent;
+import io.github.bingkkni.dirtyshoe.bukkit.event.DirtyShoePlayerUnloadEvent;
+import io.github.bingkkni.dirtyshoe.bukkit.event.DirtyShoeStateChangeEvent;
+import io.github.bingkkni.dirtyshoe.bukkit.event.DirtyShoeWashEvent;
 import io.github.bingkkni.dirtyshoe.core.protocol.DirtyPermission;
 import io.github.bingkkni.dirtyshoe.core.protocol.DirtyShoeProtocol;
 import io.github.bingkkni.dirtyshoe.core.server.DirtyShoeServerCore.PlayerTickInput;
@@ -90,7 +98,7 @@ final class BukkitBridge implements DirtyShoeServerCore.ServerBridge {
     BukkitBridge(Plugin plugin, Settings settings) {
         this.plugin = plugin;
         this.settings = settings;
-        environment = new Environment(settings.physics());
+        environment = new Environment(settings.physics(), () -> core);
     }
 
     // 退出或切换世界时重置位移
@@ -199,6 +207,99 @@ final class BukkitBridge implements DirtyShoeServerCore.ServerBridge {
         return player == null ? null : player.getWorld().getUID().toString();
     }
 
+    // 返回供公开 API 使用的语义维度标识
+    @Override
+    public String getSemanticDimensionKey(UUID id) {
+        Player player = Bukkit.getPlayer(id);
+
+        return player == null ? null : semanticDimension(player.getWorld());
+    }
+
+    // 将 Bukkit 世界映射为稳定语义维度键
+    static String semanticDimension(World world) {
+        String key = PlatformApi.key(world);
+
+        if (key != null && !key.isBlank() && key.indexOf(':') >= 0) return key;
+        return switch (world.getEnvironment()) {
+            case NETHER -> "minecraft:the_nether";
+            case THE_END -> "minecraft:the_end";
+            default -> "minecraft:overworld";
+        };
+    }
+
+    // 校验当前调用是否处于 Bukkit 主线程
+    @Override
+    public boolean isPrimaryThread() {
+        return Bukkit.isPrimaryThread();
+    }
+
+    // 静态方块覆写变动后立即清空环境倍率缓存
+    @Override
+    public void invalidateGroundCache() {
+        environment.clearCache();
+    }
+
+    // 检查是否存在原生清洗事件监听器
+    @Override
+    public boolean hasPlatformWashListeners() {
+        return DirtyShoeWashEvent.getHandlerList().getRegisteredListeners().length > 0;
+    }
+
+    // 在存在监听器时派发原生清洗事件并转换决策
+    @Override
+    public WashDecision firePlatformWash(WashContext context) {
+        Player player = Bukkit.getPlayer(context.playerId());
+        DirtyShoeWashEvent event;
+
+        if (player == null || !hasPlatformWashListeners()) return WashDecision.Const.DEFAULT;
+        event = new DirtyShoeWashEvent(player, context);
+        Bukkit.getPluginManager().callEvent(event);
+        return event.isCancelled() ? WashDecision.Const.CANCEL : WashDecision.scale(event.getMultiplier());
+    }
+
+    // 检查是否存在原生状态变化事件监听器
+    @Override
+    public boolean hasPlatformStateListeners() {
+        return DirtyShoeStateChangeEvent.getHandlerList().getRegisteredListeners().length > 0;
+    }
+
+    // 在存在监听器时派发原生状态变化事件
+    @Override
+    public void firePlatformStateChange(StateChange change) {
+        Player player = Bukkit.getPlayer(change.current().playerId());
+
+        if (player == null || !hasPlatformStateListeners()) return;
+        Bukkit.getPluginManager().callEvent(new DirtyShoeStateChangeEvent(player, change));
+    }
+
+    // 检查是否存在原生玩家就绪事件监听器
+    @Override
+    public boolean hasPlatformReadyListeners() {
+        return DirtyShoePlayerReadyEvent.getHandlerList().getRegisteredListeners().length > 0;
+    }
+
+    // 在存在监听器时派发原生玩家就绪事件
+    @Override
+    public void firePlatformPlayerReady(UUID playerId, PlayerSnapshot snapshot) {
+        Player player = Bukkit.getPlayer(playerId);
+
+        if (player == null || !hasPlatformReadyListeners()) return;
+        Bukkit.getPluginManager().callEvent(new DirtyShoePlayerReadyEvent(player, snapshot));
+    }
+
+    // 检查是否存在原生玩家卸载事件监听器
+    @Override
+    public boolean hasPlatformUnloadListeners() {
+        return DirtyShoePlayerUnloadEvent.getHandlerList().getRegisteredListeners().length > 0;
+    }
+
+    // 在存在监听器时派发原生玩家卸载事件
+    @Override
+    public void firePlatformPlayerUnload(UUID playerId) {
+        if (!hasPlatformUnloadListeners()) return;
+        Bukkit.getPluginManager().callEvent(new DirtyShoePlayerUnloadEvent(playerId, Bukkit.getPlayer(playerId)));
+    }
+
     // 为基础服距离对账提供位置
     public double[] getPlayerPos(UUID id) {
         Player player = Bukkit.getPlayer(id);
@@ -257,10 +358,10 @@ final class BukkitBridge implements DirtyShoeServerCore.ServerBridge {
         return new PlayerTickInput(loc.getX(), loc.getY(), loc.getZ(), PlatformApi.yaw(player, loc.getYaw()), loc.getPitch(),
             motion.phase, motion.speed, ground, motion.jumping, player.isSprinting(), player.isSwimming(), player.isSneaking(),
             spectator, mobile, player.isDead(), (pants & 1) != 0, (pants & 2) != 0, motion.swim, PlatformApi.scale(player),
-            environment.ground(loc), Environment.rain(world, new Location(world, loc.getX(), player.getBoundingBox().getMaxY(), loc.getZ()), PlatformApi.raining(player)), climate.wet, climate.dry, getConfig().rain,
+            environment.ground(loc), Environment.rain(world, new Location(world, loc.getX(), player.getBoundingBox().getMaxY(), loc.getZ()), PlatformApi.raining(player)), climate.wet, climate.dry, getConfig().rain, getConfig().actions,
             !spectator, !spectator, ArmorItems.slot(inventory.getBoots()) == EquipmentSlot.FEET,
             ArmorItems.slot(inventory.getLeggings()) == EquipmentSlot.LEGS,
-            (x, y, z, cell) -> environment.fill(world, x, y, z, cell), player.isInWater(), prone);
+            (x, y, z, cell) -> environment.fill(world, x, y, z, cell), player.isInWater(), prone, player.getFireTicks() > 0);
     }
 
     // 读取客户端语言
@@ -310,7 +411,7 @@ final class BukkitBridge implements DirtyShoeServerCore.ServerBridge {
                 logInfo("Storage and Redis changes require a restart.");
             }
             settings = next;
-            environment = new Environment(next.physics());
+            environment = new Environment(next.physics(), () -> core);
             return true;
         } catch (IOException | RuntimeException ex) {
             logWarn("Cannot reload configuration", ex);

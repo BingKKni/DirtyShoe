@@ -1,5 +1,8 @@
 package io.github.bingkkni.dirtyshoe.client;
 
+import io.github.bingkkni.dirtyshoe.client.compat.extragore.BloodCommands;
+import io.github.bingkkni.dirtyshoe.client.compat.extragore.ExtraGoreBridge;
+import io.github.bingkkni.dirtyshoe.core.protocol.DirtyShoeProtocol;
 import io.github.bingkkni.dirtyshoe.network.DirtyShoeNetwork;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.player.LocalPlayer;
@@ -44,6 +47,20 @@ public final class DirtyShoeSession extends ClientSession {
     @Override
     void checkTransport(Connection connection) {
         DirtyShoeNetwork.mismatchedTransport(connection).ifPresent(this::protocolMismatch);
+    }
+
+    // 仅在加载兼容版 Extra Gore 时向服务端声明血渍指令扩展能力
+    @Override
+    protected int declaredClientFeatures() {
+        return ExtraGoreBridge.isAvailable()
+            ? DirtyShoeProtocol.Feature.BLOOD_COMMANDS
+            : DirtyShoeProtocol.Feature.NONE;
+    }
+
+    // 服务端授权能力变更或会话重置时刷新动态血渍指令状态
+    @Override
+    protected void onFeaturePolicyChanged(int allowedFlags, int revision) {
+        BloodCommands.onPolicyChanged();
     }
 
     // 清除显示缓存时同步作废已上报的遮罩代际

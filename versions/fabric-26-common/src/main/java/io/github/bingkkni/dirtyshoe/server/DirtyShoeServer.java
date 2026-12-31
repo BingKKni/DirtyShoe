@@ -61,7 +61,6 @@ public final class DirtyShoeServer extends ServerAdapter {
         public static final double THUNDER_LEVEL = 1.0; // 雷暴降雨潮湿强度
         public static final double SNOW_SCAN_XZ = 0.15; // 积雪粗扫水平外扩距离
         public static final double SCAN_DOWN = 0.05; // 粗扫向下外扩距离
-        public static final double CAULDRON_SCAN_XZ = 0.05; // 炼药锅粗扫水平外扩距离
         public static final int MAX_SCAN_SPAN = 16; // 单轴允许粗扫的最大方块跨度
         public static final TagKey<Biome> SWAMPS = TagKey.create(Registries.BIOME, Identifier.fromNamespaceAndPath("c", "is_swamp")); // 通用沼泽群系标签
         public static final TagKey<Biome> DIRTY_WATER = TagKey.create(Registries.BIOME, Identifier.fromNamespaceAndPath("dirtyshoe", "dirty_water")); // 自定义浑水群系标签
@@ -144,6 +143,7 @@ public final class DirtyShoeServer extends ServerAdapter {
 
         if (adapter != null) {
             adapter.core.saveAll();
+            adapter.core.close();
             adapter.dimensions.clear();
             adapter.motions.clear();
             adapter.pendingJoins.clear();
@@ -162,7 +162,10 @@ public final class DirtyShoeServer extends ServerAdapter {
     // 玩家离场时移除待握手、运动学与维度缓存并委托核心落盘
     public void leave(ServerPlayer player) {
         UUID uuid = player.getUUID();
+        ServerPlayer current = player(uuid);
 
+        // 防止旧连接的迟到离场回调清除同 UUID 的新重连会话
+        if (current != null && current != player) return;
         armorIds.forget(uuid);
         pendingJoins.remove(uuid);
         dimensions.remove(uuid);
@@ -170,9 +173,12 @@ public final class DirtyShoeServer extends ServerAdapter {
         core.onPlayerLeave(uuid);
     }
 
-    // 将客户端上行裸字节包交由权威核心按方向白名单校验分发
+    // 将客户端上行裸字节包交由权威核心校验分发，忽略非当前实体的旧连接
     public void onPayload(ServerPlayer player, byte[] data) {
-        core.onPayload(player.getUUID(), data);
+        UUID uuid = player.getUUID();
+
+        if (player(uuid) != player) return;
+        core.onPayload(uuid, data);
     }
 
     // 处理玩家死亡重生，清理重复护甲 ID 与位移追踪状态并通知核心恢复会话
@@ -303,41 +309,17 @@ public final class DirtyShoeServer extends ServerAdapter {
         return false;
     }
 
-    // 检查包围盒附近是否存在含水炼药锅
-    private boolean hasWaterCauldronNearby(ServerLevel level, AABB box) {
-        int minX;
-        int maxX;
-        int minY;
-        int maxY;
-        int minZ;
-        int maxZ;
-        BlockState state;
-
-        if (!bounded(box.minX, box.maxX) || !bounded(box.minY, box.maxY) || !bounded(box.minZ, box.maxZ)) return false;
-        minX = Mth.floor(box.minX - Const.CAULDRON_SCAN_XZ);
-        maxX = Mth.floor(box.maxX + Const.CAULDRON_SCAN_XZ);
-        minY = Mth.floor(box.minY - Const.SCAN_DOWN);
-        maxY = Mth.floor(box.maxY);
-        minZ = Mth.floor(box.minZ - Const.CAULDRON_SCAN_XZ);
-        maxZ = Mth.floor(box.maxZ + Const.CAULDRON_SCAN_XZ);
-        for (int y = minY; y <= maxY; y++) {
-            for (int z = minZ; z <= maxZ; z++) {
-                for (int x = minX; x <= maxX; x++) {
-                    state = level.getBlockState(queryPos.set(x, y, z));
-                    if (state.is(Blocks.WATER_CAULDRON) && state.getValue(LayeredCauldronBlock.LEVEL) > 0) return true;
-                }
-            }
-        }
-        return false;
-    }
-
     // 在服务端读取单个方块格子的积雪、流体及装水炼药锅信息写入运动学槽位
     private void fillMediumCell(ServerLevel level, int bx, int by, int bz, LegKinematics.Cell out) {
         int cauldronLevel;
+        int defaultColor;
+        boolean defaultDirty;
+        String dim;
         BlockState state = level.getBlockState(queryPos.set(bx, by, bz));
         FluidState fluid = state.getFluidState();
         Holder<Biome> biome;
 
+        if (ContactBlocks.isFire(state)) out.setFire(by);
         if (state.is(Blocks.POWDER_SNOW)) {
             out.powderSnow = true;
             out.snowTop = by + 1.0;
@@ -363,10 +345,15 @@ public final class DirtyShoeServer extends ServerAdapter {
             out.fluid = LegKinematics.Medium.LAVA;
         } else if (fluid.is(FluidTags.WATER)) {
             biome = level.getBiome(queryPos);
-            if (isDirtyBiome(biome)) {
+            defaultDirty = isDirtyBiome(biome);
+            // 服务端直接读取群系水色，不依赖客户端着色工具
+            defaultColor = defaultDirty ? biome.value().getWaterColor() : 0;
+            if (core.hasWaterRules()) {
+                dim = level.dimension().identifier().toString();
+                core.applyWaterDecision(dim, dim, bx, by, bz, defaultDirty, defaultColor, out);
+            } else if (defaultDirty) {
                 out.fluid = LegKinematics.Medium.WATER | LegKinematics.Medium.DIRTY_WATER;
-                // 服务端直接读取群系水色，不依赖客户端着色工具
-                out.waterColor = biome.value().getWaterColor();
+                out.waterColor = defaultColor;
             } else {
                 out.fluid = LegKinematics.Medium.WATER;
             }
@@ -571,7 +558,7 @@ public final class DirtyShoeServer extends ServerAdapter {
         canMove = !p.isPassenger() && !p.getAbilities().flying && !p.isFallFlying() && !spectator && !p.isSleeping();
         queryPos.set(Mth.floor(x), Mth.floor(box.maxY), Mth.floor(z));
         rain = level.isRainingAt(queryPos) ? (level.isThundering() ? Const.THUNDER_LEVEL : Const.RAIN_LEVEL) : 0.0;
-        checkFluid = inWater || p.isInLava() || hasWaterCauldronNearby(level, box);
+        checkFluid = inWater || p.isInLava() || ContactBlocks.nearby(level, box, queryPos);
         checkSnow = !spectator && (p.isInPowderSnow || hasSnowNearby(level, box));
         hasBoots = eligibleForSlot(p.getItemBySlot(EquipmentSlot.FEET), EquipmentSlot.FEET);
         hasLeggings = eligibleForSlot(p.getItemBySlot(EquipmentSlot.LEGS), EquipmentSlot.LEGS);
@@ -585,8 +572,8 @@ public final class DirtyShoeServer extends ServerAdapter {
             p.isModelPartShown(PlayerModelPart.RIGHT_PANTS_LEG),
             p.getSwimAmount(1.0f), p.getScale(),
             factorCache.factor(resolveGroundState(level, p)),
-            rain, dimension.wet, dimension.dry, config.rain,
-            checkFluid, checkSnow, hasBoots, hasLeggings, lookup, inWater, p.isVisuallySwimming()
+            rain, dimension.wet, dimension.dry, config.rain, config.actions,
+            checkFluid, checkSnow, hasBoots, hasLeggings, lookup, inWater, p.isVisuallySwimming(), p.isOnFire()
         );
     }
 }

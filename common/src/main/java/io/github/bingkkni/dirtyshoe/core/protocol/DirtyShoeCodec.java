@@ -30,6 +30,9 @@ public final class DirtyShoeCodec {
     public static final class Const {
         public static final int MAGIC = 0x44534831; // 存档文件魔数头
         public static final int FORMAT_VERSION = 1; // 二进制存档格式版本号
+        private static final int STORED_CLIMATE = -1; // 从存档流中读取布局标记
+        public static final int THUNDER_CLIMATE_MARKER = 0x7d; // 含有效雷暴标志的存档布局
+        public static final int FIRE_CLIMATE_MARKER = 0x7e; // 含火焰余热和着火标志的存档布局
         public static final int EXTENDED_CLIMATE_MARKER = 0x7f; // 与旧版护甲布尔位互斥的存档标记
         public static final int MAX_DECOMPRESSED_BYTES = 2 * 1024 * 1024; // 解压后最大允许字节数
         public static final int MAX_ENCODED_BYTES = MAX_DECOMPRESSED_BYTES + 65536; // 压缩后最大允许字节数
@@ -415,24 +418,28 @@ public final class DirtyShoeCodec {
         out.writeDouble(s.wetManualRemaining());
         out.writeInt(s.dryManualLevel());
         out.writeDouble(s.dryManualRemaining());
-        if (persistent) out.writeByte(Const.EXTENDED_CLIMATE_MARKER);
+        if (persistent) out.writeByte(Const.THUNDER_CLIMATE_MARKER);
         out.writeDouble(s.dimensionWetValue());
         out.writeDouble(s.dimensionDryValue());
         out.writeBoolean(s.wetManualHideParticles());
         out.writeBoolean(s.dryManualHideParticles());
         out.writeDouble(s.rainDecay());
+        out.writeDouble(s.fireProtection());
+        out.writeBoolean(s.wasFire());
+        out.writeBoolean(s.wasOnFire());
+        out.writeBoolean(s.wasThunder());
     }
 
     // 反序列化气候快照并校验物理范围及手动时长
     public static Climate.Snapshot readClimate(DataInput in) throws IOException {
-        return readClimateFields(in, false).climate();
+        return readClimateFields(in, Const.THUNDER_CLIMATE_MARKER).climate();
     }
 
     // 旧版存档的护甲开关同时承担布局判别职责
     private record ClimateFields(Climate.Snapshot climate, boolean armorCheck, boolean legacy) {}
 
-    // 网络固定读取完整气候，存档按首个扩展字节唯一确定布局
-    private static ClimateFields readClimateFields(DataInput in, boolean persistent) throws IOException {
+    // 网络固定读取完整气候字段，存档按首个扩展字节唯一确定布局
+    private static ClimateFields readClimateFields(DataInput in, int layout) throws IOException {
         int wetLevel;
         int dryLevel;
         int next;
@@ -450,11 +457,14 @@ public final class DirtyShoeCodec {
         double dryRemaining;
         double dimensionWet;
         double dimensionDry;
+        boolean persistent = layout == Const.STORED_CLIMATE;
         boolean wasWater = readFlag(in);
         boolean wasLava = readFlag(in);
         boolean wasRain = readFlag(in);
         boolean wasSnow = readFlag(in);
         boolean legacy;
+        boolean hasFire;
+        boolean hasThunder;
         Climate.Snapshot snapshot;
 
         automaticWet = readFinite(in);
@@ -465,16 +475,19 @@ public final class DirtyShoeCodec {
         wetRemaining = readFinite(in);
         dryLevel = in.readInt();
         dryRemaining = readFinite(in);
-        next = persistent ? in.readUnsignedByte() : Const.EXTENDED_CLIMATE_MARKER;
+        next = persistent ? in.readUnsignedByte() : layout;
+        hasThunder = next == Const.THUNDER_CLIMATE_MARKER;
+        hasFire = hasThunder || next == Const.FIRE_CLIMATE_MARKER;
         legacy = next == 0 || next == 1;
-        if (!legacy && next != Const.EXTENDED_CLIMATE_MARKER) throw new IOException("Invalid climate marker");
+        if (!legacy && !hasFire && next != Const.EXTENDED_CLIMATE_MARKER) throw new IOException("Invalid climate marker");
         dimensionWet = legacy ? 0.0 : readFinite(in);
         // 旧档只在自动干燥明显超过岩浆分量时恢复常驻维度源
         dimensionDry = legacy ? automaticDry > lavaProtection + Climate.Const.DIMENSION_EPSILON ? automaticDry : 0.0 : readFinite(in);
         snapshot = new Climate.Snapshot(waterAge, rainBonus, snowBonus, lavaProtection, interval, activity,
             wasWater, wasLava, wasRain, wasSnow, automaticWet, automaticDry, wet, dry,
             wetLevel, wetRemaining, dryLevel, dryRemaining, dimensionWet, dimensionDry,
-            !legacy && readFlag(in), !legacy && readFlag(in), legacy ? Climate.Const.RAIN_DECAY : readFinite(in));
+            !legacy && readFlag(in), !legacy && readFlag(in), legacy ? Climate.Const.RAIN_DECAY : readFinite(in),
+            hasFire ? readFinite(in) : 0.0, hasFire && readFlag(in), hasFire && readFlag(in), hasThunder && readFlag(in));
         if (!snapshot.valid()) throw new IOException("Invalid climate");
         return new ClimateFields(snapshot, legacy ? next == 1 : persistent && readFlag(in), legacy);
     }
@@ -505,7 +518,7 @@ public final class DirtyShoeCodec {
     public static PlayerPersistenceData readPlayerData(DataInput in) throws IOException {
         SoilLayer inner = readLayerFull(in);
         SoilLayer outer = readLayerFull(in);
-        ClimateFields fields = readClimateFields(in, true);
+        ClimateFields fields = readClimateFields(in, Const.STORED_CLIMATE);
         PlayerPersistenceData data = new PlayerPersistenceData(
             inner, outer, fields.climate(), fields.armorCheck(),
             fields.legacy() ? (fields.armorCheck() ? SoilState.ArmorOverride.ENABLE : SoilState.ArmorOverride.DISABLE) : in.readUnsignedByte(),

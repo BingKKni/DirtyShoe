@@ -18,6 +18,7 @@
     "JumpMixin",
     "PositionMixin",
     "CommandSendMixin",
+    "CommandSuggestionsMixin",
     "UnsignedCommandMixin",
     "TextureReloadMixin"
   ],

@@ -1,5 +1,6 @@
 package io.github.bingkkni.dirtyshoe.core;
 
+import io.github.bingkkni.dirtyshoe.core.storage.DirtyShoeConfig.ActionSettings;
 import io.github.bingkkni.dirtyshoe.core.physics.Climate;
 import io.github.bingkkni.dirtyshoe.core.physics.LegKinematics;
 import io.github.bingkkni.dirtyshoe.core.physics.LegPixel;
@@ -63,7 +64,7 @@ class LegContactTest {
             contact = sampler.sample(pose, movingSplash && sim.isMovingTo(0.5, y, 0.5), false, y < 1.05, lookup);
             sim.step(new PlayerSimulation.StepInput(
                 0.5, y, 0.5, y == floor, tick == 1, false, false, false, true, true, true,
-                1.0, 0.0, 0.0, 0.0, null, 1.0, contact
+                1.0, 0.0, 0.0, 0.0, null, new ActionSettings(), 1.0, contact, false, PlayerSimulation.RuntimeModifiers.Const.NONE
             ));
             if (!airborne) {
                 assertTrue(sim.inWater);
@@ -91,7 +92,7 @@ class LegContactTest {
         PlayerSimulation sim = new PlayerSimulation(new SoilState(1L), new Climate(), 2L);
         PlayerSimulation.StepInput origin = new PlayerSimulation.StepInput(
             0, 0, 0, true, false, false, false, false, true, true, true,
-            1, 0, 0.0, 0.0, null, 1, MediumContact.Const.EMPTY
+            1, 0, 0.0, 0.0, null, new ActionSettings(), 1, MediumContact.Const.EMPTY, false, PlayerSimulation.RuntimeModifiers.Const.NONE
         );
 
         assertFalse(sim.isMovingTo(1, 0, 0));
@@ -128,18 +129,18 @@ class LegContactTest {
         });
         assertTrue(contact.hasWater && contact.hasDirty && contact.cauldron[0]);
         assertFalse(contact.cauldron[1] || contact.cauldron[2]);
-        sim.tickContacts(contact, false, false, true, 0.0, 0.5, 1.0);
+        sim.tickContacts(contact, false, false, true, 0.0, 0.5, 1.0, new ActionSettings(), 1.0, PlayerSimulation.WashPolicy.Const.DEFAULT);
         assertEquals(0.475f, soil.inner.depth[0], 1e-6);
         assertEquals(0.5f, soil.inner.depth[1]);
         assertEquals(0.5f, soil.inner.depth[2]);
         assertEquals(0.0, soil.stainBudget(SoilState.Const.CHANNEL_HIGH));
-        sim.tickContacts(contact, false, false, true, 0.5, 0.5, 1.0);
+        sim.tickContacts(contact, false, false, true, 0.5, 0.5, 1.0, new ActionSettings(), 1.0, PlayerSimulation.WashPolicy.Const.DEFAULT);
         assertEquals(0.45f, soil.inner.depth[0], 1e-6);
         assertEquals(0.475f, soil.inner.depth[1], 1e-6);
         assertEquals(0.5f, soil.inner.depth[2]);
-        sim.tickContacts(contact, false, false, true, 0.0, 0.4, 1.0);
-        sim.tickContacts(MediumContact.Const.EMPTY, false, false, true, 0.0, 0.0, 1.0);
-        sim.tickContacts(contact, false, false, true, 0.0, 0.1, 1.0);
+        sim.tickContacts(contact, false, false, true, 0.0, 0.4, 1.0, new ActionSettings(), 1.0, PlayerSimulation.WashPolicy.Const.DEFAULT);
+        sim.tickContacts(MediumContact.Const.EMPTY, false, false, true, 0.0, 0.0, 1.0, new ActionSettings(), 1.0, PlayerSimulation.WashPolicy.Const.DEFAULT);
+        sim.tickContacts(contact, false, false, true, 0.0, 0.1, 1.0, new ActionSettings(), 1.0, PlayerSimulation.WashPolicy.Const.DEFAULT);
         assertEquals(0.45f, soil.inner.depth[0], 1e-6);
     }
 
@@ -232,5 +233,31 @@ class LegContactTest {
             assertEquals(pixel.v() < 4 ? pixel.armorU() >= 8 : pixel.v() >= 10, boots.exists(i));
             assertEquals(pixel.v() < 4 ? pixel.armorU() < 8 : pixel.v() <= 12, leggings.exists(i));
         }
+    }
+
+    // 营火顶面上的脚底像素仍在火格内，离格后缓存不能残留
+    @Test
+    void campfireContact() {
+        // 为每个腿部像素分配世界坐标分量
+        double[] points = new double[LegPixel.Const.COUNT * 3];
+        LegKinematics.Cell cell = new LegKinematics.Cell();
+        MediumContact contact;
+
+        // 将脚底放在营火碰撞面上，另一像素高于火焰
+        points[1] = 7.0 / 16.0;
+        points[4] = 1.01;
+        points[7] = 1.0;
+        contact = LegKinematics.sampleProjected(0, points, 0.2, false, true, (x, y, z, out) -> {
+            if (y == 0) out.setFire(y);
+        });
+        assertFalse(contact.isEmpty());
+        assertTrue(contact.hasFire);
+        assertTrue(contact.fire[0]);
+        assertFalse(contact.fire[1]);
+        assertTrue(contact.fire[2]);
+        cell.setFire(0);
+        cell.reset();
+        assertFalse(cell.fire);
+        assertEquals(0, cell.fireTop);
     }
 }

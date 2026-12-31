@@ -67,8 +67,8 @@ public final class LocalEffects {
         }
     }
 
-    public static final MobEffect WET = new VisualEffect("wet", Const.WET_COLOR);
-    public static final MobEffect DRY = new VisualEffect("dry", Const.DRY_COLOR);
+    public static final MobEffect WET = new VisualEffect("wet", Const.WET_COLOR); // 本地潮湿效果
+    public static final MobEffect DRY = new VisualEffect("dry", Const.DRY_COLOR); // 本地干燥效果
     private static volatile Boolean classicEffectStyle;
 
     private LocalEffects() {}
@@ -95,9 +95,9 @@ public final class LocalEffects {
                 return original;
             }
             climate = engine.climate;
-            // 取自动气候等级与手动指令等级的较大值作为展示等级
-            wetLevel = Math.max(Climate.level(climate.automaticWet), climate.wetCommand.level);
-            dryLevel = Math.max(Climate.level(climate.automaticDry), climate.dryCommand.level);
+            // 取自动气候、手动指令与临时区域气候的最大展示等级
+            wetLevel = climate.effectiveWetLevel();
+            dryLevel = climate.effectiveDryLevel();
             if (wetLevel == 0 && dryLevel == 0) return original;
             result = new ArrayList<>(original.size() + 2);
             result.addAll(original);

@@ -18,6 +18,7 @@ public abstract class ClientSessionState {
     public static final class Const {
         public static final int LOCAL_LOAD_DELAY_TICKS = 20; // 等待服务端握手后再载入本地记录的延迟
         public static final int LOCAL_AUTOSAVE_TICKS = 600; // 单边模式异步落盘间隔
+        private static final long REVISION_MODULUS = (long) Integer.MAX_VALUE + 1L; // 非负修订号完整取值总数
 
         private Const() {}
     }
@@ -42,19 +43,25 @@ public abstract class ClientSessionState {
         }
     }
 
-    private final ClientLocalStorage storage;
-    private final SoilState soil;
-    private final Climate climate;
-    private final PluginArmorMemory armor;
     private int ticks;
+    private int declaredFeatures;
+    private int allowedFeatures;
+    private int featurePolicyRevision;
     public boolean serverSynced;
     public boolean protocolMismatch;
     private boolean helloPending = true;
+    private boolean featuresSent;
+    private boolean withdrawalPending;
+    private boolean receivedFeaturePolicy;
     private boolean dead;
     private boolean resetArmorOverrideOnLoad;
     private String address;
     private UUID uuid;
     private SkinMask lastSentMask;
+    private final ClientLocalStorage storage;
+    private final SoilState soil;
+    private final Climate climate;
+    private final PluginArmorMemory armor;
 
     // 绑定本次连接使用的玩家状态和本地记录存储
     protected ClientSessionState(ClientLocalStorage storage, SoilState soil, Climate climate, PluginArmorMemory armor) {
@@ -75,6 +82,25 @@ public abstract class ClientSessionState {
 
     // 将对端协议号交给客户端区分高低版本提示
     protected abstract void warnMismatch(int serverProtocol);
+
+    // 子类覆写以声明当前客户端支持的可选扩展能力位
+    protected int declaredClientFeatures() {
+        return DirtyShoeProtocol.Feature.NONE;
+    }
+
+    // 服务端授权能力位变更或会话重置时通知子类刷新状态
+    protected void onFeaturePolicyChanged(int allowedFlags, int revision) {}
+
+    // 判断当前会话是否已获得服务端授予的指定可选能力位
+    public final boolean hasAllowedFeature(int flag) {
+        // 检查所需能力位是否全部获得授权
+        return flag != DirtyShoeProtocol.Feature.NONE && (allowedFeatures & flag) == flag;
+    }
+
+    // 返回最近一次生效的服务端能力策略修订号
+    public final int featurePolicyRevision() {
+        return featurePolicyRevision;
+    }
 
     // 服务端已接管或协议不兼容时都禁用本地模拟
     public final boolean isServerHandled() {
@@ -108,7 +134,8 @@ public abstract class ClientSessionState {
         SkinMask mask;
 
         if (!helloPending || !canSend()) return;
-        mask = currentMask();
+        // 主动敲门只发送公共版本头，确认服务端兼容后再附带皮肤遮罩
+        mask = serverSynced ? currentMask() : null;
         if (send(new DirtyShoeProtocol.ClientHello(DirtyShoeProtocol.Const.PROTOCOL_VERSION, mask))) {
             helloPending = false;
             lastSentMask = mask;
@@ -119,13 +146,71 @@ public abstract class ClientSessionState {
     public final boolean sendSkinMaskIfChanged() {
         SkinMask mask;
 
-        if (!serverSynced || helloPending) return false;
-        mask = currentMask();
-        if (mask == null) return false;
-        if (mask.equals(lastSentMask)) return true;
-        if (!canSend() || !send(new DirtyShoeProtocol.SkinUpdate(mask))) return false;
+        if (!serverSynced || helloPending || !soil.inner.sampled || !soil.outer.sampled) return false;
+        if (lastSentMask != null && lastSentMask.matches(soil)) return true;
+        if (!canSend()) return false;
+        mask = SkinMask.capture(soil);
+        if (!send(new DirtyShoeProtocol.SkinUpdate(mask))) return false;
         lastSentMask = mask;
         return true;
+    }
+
+    // 优先收缩本地已失效授权，再按通道与握手状态同步能力声明
+    public final void sendClientFeaturesIfNeeded() {
+        int flags;
+        int retained;
+
+        if (!serverSynced) return;
+        flags = declaredClientFeatures();
+        // 非法声明整体失效，不能截断为部分合法能力
+        if ((flags & ~DirtyShoeProtocol.Feature.KNOWN_MASK) != 0) {
+            flags = DirtyShoeProtocol.Feature.NONE;
+        }
+        // 只要已声明能力被撤回即标记待冲刷，防止在途授权绕过或恢复后被服务端去重忽略
+        retained = allowedFeatures & flags;
+        if ((declaredFeatures & ~flags) != 0 || retained != allowedFeatures) {
+            withdrawalPending = true;
+        }
+        // 撤回能力时无视发送门控立刻收敛本地已获授权
+        if (retained != allowedFeatures) {
+            allowedFeatures = retained;
+            onFeaturePolicyChanged(retained, featurePolicyRevision);
+        }
+        if (withdrawalPending) flags = DirtyShoeProtocol.Feature.NONE;
+        if (flags != declaredFeatures) featuresSent = false;
+        if (helloPending || featuresSent) return;
+        if (flags == DirtyShoeProtocol.Feature.NONE && declaredFeatures == DirtyShoeProtocol.Feature.NONE) {
+            featuresSent = true;
+            return;
+        }
+        if (!canSend()) return;
+        if (send(new DirtyShoeProtocol.ClientFeatures(flags))) {
+            withdrawalPending = false;
+            declaredFeatures = flags;
+            featuresSent = true;
+        }
+    }
+
+    // 仅接受当前会话已声明能力的有效新策略，拦截过期修订号与未声明能力
+    protected final void handleFeaturePolicy(DirtyShoeProtocol.ClientFeaturePolicy policy) {
+        int revision;
+        long delta;
+
+        if (policy == null || !serverSynced || protocolMismatch
+                || withdrawalPending || declaredFeatures == DirtyShoeProtocol.Feature.NONE) return;
+        revision = policy.revision();
+        if (revision < 0) return;
+        // 拒绝服务端授予客户端未声明的能力位
+        if ((policy.allowedFlags() & ~declaredFeatures) != 0) return;
+        if (receivedFeaturePolicy) {
+            // 在完整非负修订号环上识别重复与过期策略（兼容上限回绕）
+            delta = Math.floorMod((long) revision - featurePolicyRevision, Const.REVISION_MODULUS);
+            if (delta == 0L || delta >= Const.REVISION_MODULUS / 2L) return;
+        }
+        allowedFeatures = policy.allowedFlags();
+        featurePolicyRevision = revision;
+        receivedFeaturePolicy = true;
+        onFeaturePolicyChanged(allowedFeatures, revision);
     }
 
     // 每个兼容通告都需要独立应答，重复通告不清除已收到的权威快照
@@ -135,13 +220,15 @@ public abstract class ClientSessionState {
             protocolMismatch(hello.protocolVersion());
             return;
         }
-        // 重新收到通告时不能沿用先前敲门成功的标记
+        // 重复兼容通告需要应答，但同一已同步会话保留既得授权
         helloPending = true;
+        featuresSent = false;
         if (!serverSynced) {
             serverSynced = true;
             resetForServer();
         }
         sendHello();
+        sendClientFeaturesIfNeeded();
     }
 
     // 失配只暂停本次 PLAY，重复或错序通告不能重启握手或重复提示
@@ -171,12 +258,20 @@ public abstract class ClientSessionState {
         Arrays.fill(soil.inner.original, SoilLayer.Const.DEFAULT_ORIGINAL_ARGB);
         Arrays.fill(soil.outer.original, 0);
         climate.clear();
+        declaredFeatures = DirtyShoeProtocol.Feature.NONE;
+        allowedFeatures = DirtyShoeProtocol.Feature.NONE;
+        featurePolicyRevision = 0;
+        receivedFeaturePolicy = false;
+        featuresSent = false;
+        withdrawalPending = false;
         resetDisplay();
+        onFeaturePolicyChanged(DirtyShoeProtocol.Feature.NONE, 0);
     }
 
-    // 先补发握手，只有远端服等待超时且尚未载入时才需要本地记录
+    // 先补发握手与能力声明，只有远端服等待超时且尚未载入时才需要本地记录
     protected final boolean needsLocalLoad(boolean singleplayer) {
         sendHello();
+        sendClientFeaturesIfNeeded();
         if (isServerHandled() || singleplayer) return false;
         ticks++;
         return uuid == null && ticks >= Const.LOCAL_LOAD_DELAY_TICKS;

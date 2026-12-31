@@ -41,8 +41,10 @@ final class ClientSessionStateTest {
     private static final class Session extends ClientSessionState {
         private final List<DirtyShoeProtocol.Message> sent = new ArrayList<>();
         private final List<Integer> warnings = new ArrayList<>();
+        private final List<String> policyChanges = new ArrayList<>();
         private final PluginArmorMemory armor;
         private int resets;
+        private int features;
         private boolean ready;
         private boolean failed;
 
@@ -76,6 +78,18 @@ final class ClientSessionStateTest {
         @Override
         protected void warnMismatch(int serverProtocol) {
             warnings.add(serverProtocol);
+        }
+
+        // 返回测试配置的可选客户端能力位
+        @Override
+        protected int declaredClientFeatures() {
+            return features;
+        }
+
+        // 记录能力策略变更序列
+        @Override
+        protected void onFeaturePolicyChanged(int allowedFlags, int revision) {
+            policyChanges.add(allowedFlags + ":" + revision);
         }
     }
 
@@ -395,6 +409,261 @@ final class ClientSessionStateTest {
         assertTrue(soil.inner.dirty(0));
         assertTrue(soil.inner.dirty(1));
         assertFalse(next.isServerHandled());
+    }
+
+    // 声明可选能力的会话会在握手应答成功后上报并在重试与重置期间维护授权修订号
+    @Test
+    void clientFeaturesDeclareRetryAndReset() {
+        Session featureSession = new Session(temp, soil, climate, armor);
+        Session plainSession = new Session(temp, soil, climate, armor);
+
+        featureSession.features = DirtyShoeProtocol.Feature.BLOOD_COMMANDS;
+        plainSession.ready = true;
+        plainSession.handleServerHello(Const.HELLO);
+        assertEquals(1, plainSession.sent.size());
+        assertInstanceOf(DirtyShoeProtocol.ClientHello.class, plainSession.sent.get(0));
+
+        featureSession.ready = true;
+        featureSession.failed = true;
+        featureSession.handleServerHello(Const.HELLO);
+        assertTrue(featureSession.sent.isEmpty());
+        assertEquals(List.of("0:0"), featureSession.policyChanges);
+        featureSession.failed = false;
+        assertFalse(featureSession.needsLocalLoad(true));
+        assertEquals(2, featureSession.sent.size());
+        assertInstanceOf(DirtyShoeProtocol.ClientHello.class, featureSession.sent.get(0));
+        assertEquals(new DirtyShoeProtocol.ClientFeatures(DirtyShoeProtocol.Feature.BLOOD_COMMANDS), featureSession.sent.get(1));
+
+        featureSession.handleFeaturePolicy(new DirtyShoeProtocol.ClientFeaturePolicy(DirtyShoeProtocol.Feature.BLOOD_COMMANDS, 2));
+        assertTrue(featureSession.hasAllowedFeature(DirtyShoeProtocol.Feature.BLOOD_COMMANDS));
+        assertEquals(2, featureSession.featurePolicyRevision());
+        assertEquals(List.of("0:0", "1:2"), featureSession.policyChanges);
+
+        featureSession.handleServerHello(Const.LOWER);
+        assertFalse(featureSession.hasAllowedFeature(DirtyShoeProtocol.Feature.BLOOD_COMMANDS));
+        assertEquals(0, featureSession.featurePolicyRevision());
+        assertEquals(List.of("0:0", "1:2", "0:0"), featureSession.policyChanges);
+    }
+
+    // 主动敲门不携带遮罩，重复兼容握手保留授权，未声明能力或过期策略均被拦截
+    @Test
+    void probeOmitsMaskDuplicateHelloKeepsGrantAndInvalidPoliciesAreRejected() {
+        Session session = new Session(temp, soil, climate, armor);
+        DirtyShoeProtocol.ClientHello probe;
+
+        soil.inner.sampled = soil.outer.sampled = true;
+        session.features = DirtyShoeProtocol.Feature.BLOOD_COMMANDS;
+        session.ready = true;
+        session.sendHello();
+        probe = assertInstanceOf(DirtyShoeProtocol.ClientHello.class, session.sent.get(0));
+        assertNull(probe.skinMask());
+
+        // 未完成同步与能力声明前拒绝任何授权策略
+        session.handleFeaturePolicy(new DirtyShoeProtocol.ClientFeaturePolicy(DirtyShoeProtocol.Feature.BLOOD_COMMANDS, 1));
+        assertFalse(session.hasAllowedFeature(DirtyShoeProtocol.Feature.BLOOD_COMMANDS));
+        assertEquals(0, session.featurePolicyRevision());
+
+        session.failed = true;
+        session.handleServerHello(Const.HELLO);
+        session.handleFeaturePolicy(new DirtyShoeProtocol.ClientFeaturePolicy(DirtyShoeProtocol.Feature.BLOOD_COMMANDS, 1));
+        assertFalse(session.hasAllowedFeature(DirtyShoeProtocol.Feature.BLOOD_COMMANDS));
+
+        session.failed = false;
+        assertFalse(session.needsLocalLoad(true));
+        session.handleFeaturePolicy(new DirtyShoeProtocol.ClientFeaturePolicy(3, 1));
+        session.handleFeaturePolicy(new DirtyShoeProtocol.ClientFeaturePolicy(DirtyShoeProtocol.Feature.BLOOD_COMMANDS, -1));
+        assertFalse(session.hasAllowedFeature(DirtyShoeProtocol.Feature.BLOOD_COMMANDS));
+
+        session.handleFeaturePolicy(new DirtyShoeProtocol.ClientFeaturePolicy(DirtyShoeProtocol.Feature.BLOOD_COMMANDS, 5));
+        assertTrue(session.hasAllowedFeature(DirtyShoeProtocol.Feature.BLOOD_COMMANDS));
+        assertEquals(5, session.featurePolicyRevision());
+
+        // 过期、重复及倒退修订号不得覆盖既有策略
+        session.handleFeaturePolicy(new DirtyShoeProtocol.ClientFeaturePolicy(DirtyShoeProtocol.Feature.NONE, 5));
+        session.handleFeaturePolicy(new DirtyShoeProtocol.ClientFeaturePolicy(DirtyShoeProtocol.Feature.NONE, 4));
+        assertTrue(session.hasAllowedFeature(DirtyShoeProtocol.Feature.BLOOD_COMMANDS));
+        assertEquals(5, session.featurePolicyRevision());
+
+        // 重复兼容握手应保留当前会话已获授权
+        session.handleServerHello(Const.HELLO);
+        assertTrue(session.hasAllowedFeature(DirtyShoeProtocol.Feature.BLOOD_COMMANDS));
+        assertEquals(5, session.featurePolicyRevision());
+
+        // 后续合法修订号仍可正常更新与回收授权，并支持跨越上限回绕
+        session.handleFeaturePolicy(new DirtyShoeProtocol.ClientFeaturePolicy(DirtyShoeProtocol.Feature.NONE, 6));
+        assertFalse(session.hasAllowedFeature(DirtyShoeProtocol.Feature.BLOOD_COMMANDS));
+        assertEquals(6, session.featurePolicyRevision());
+        // 分两步推进至修订号上限，避免单次跨度超过半环被判为过期
+        session.handleFeaturePolicy(new DirtyShoeProtocol.ClientFeaturePolicy(DirtyShoeProtocol.Feature.NONE, Integer.MAX_VALUE / 2 + 1));
+        session.handleFeaturePolicy(new DirtyShoeProtocol.ClientFeaturePolicy(DirtyShoeProtocol.Feature.BLOOD_COMMANDS, Integer.MAX_VALUE));
+        assertTrue(session.hasAllowedFeature(DirtyShoeProtocol.Feature.BLOOD_COMMANDS));
+        assertEquals(Integer.MAX_VALUE, session.featurePolicyRevision());
+        session.handleFeaturePolicy(new DirtyShoeProtocol.ClientFeaturePolicy(DirtyShoeProtocol.Feature.NONE, 0));
+        assertFalse(session.hasAllowedFeature(DirtyShoeProtocol.Feature.BLOOD_COMMANDS));
+        assertEquals(0, session.featurePolicyRevision());
+        // 回绕至零后拒绝重复零与回退上限修订号，并继续接受后续递增修订号
+        session.handleFeaturePolicy(new DirtyShoeProtocol.ClientFeaturePolicy(DirtyShoeProtocol.Feature.BLOOD_COMMANDS, 0));
+        session.handleFeaturePolicy(new DirtyShoeProtocol.ClientFeaturePolicy(DirtyShoeProtocol.Feature.BLOOD_COMMANDS, Integer.MAX_VALUE));
+        assertFalse(session.hasAllowedFeature(DirtyShoeProtocol.Feature.BLOOD_COMMANDS));
+        assertEquals(0, session.featurePolicyRevision());
+        session.handleFeaturePolicy(new DirtyShoeProtocol.ClientFeaturePolicy(DirtyShoeProtocol.Feature.BLOOD_COMMANDS, 1));
+        assertTrue(session.hasAllowedFeature(DirtyShoeProtocol.Feature.BLOOD_COMMANDS));
+        assertEquals(1, session.featurePolicyRevision());
+    }
+
+    // 重复握手时撤回能力会立即撤销授权并上报空声明，未知能力位整体失效不截断
+    @Test
+    void withdrawnOrInvalidDeclaredFeaturesRevokeGrantWithoutTruncation() {
+        Session session = new Session(temp, soil, climate, armor);
+        Session invalid = new Session(temp, soil, climate, armor);
+
+        session.features = DirtyShoeProtocol.Feature.BLOOD_COMMANDS;
+        session.ready = true;
+        session.handleServerHello(Const.HELLO);
+        session.handleFeaturePolicy(new DirtyShoeProtocol.ClientFeaturePolicy(DirtyShoeProtocol.Feature.BLOOD_COMMANDS, 3));
+        assertTrue(session.hasAllowedFeature(DirtyShoeProtocol.Feature.BLOOD_COMMANDS));
+        session.sent.clear();
+        session.policyChanges.clear();
+
+        // 撤回本地声明后收到重复握手，立即清除授权触发回调并发送空能力包
+        session.features = DirtyShoeProtocol.Feature.NONE;
+        session.handleServerHello(Const.HELLO);
+        assertFalse(session.hasAllowedFeature(DirtyShoeProtocol.Feature.BLOOD_COMMANDS));
+        assertEquals(3, session.featurePolicyRevision());
+        assertEquals(List.of("0:3"), session.policyChanges);
+        assertEquals(2, session.sent.size());
+        assertInstanceOf(DirtyShoeProtocol.ClientHello.class, session.sent.get(0));
+        assertEquals(new DirtyShoeProtocol.ClientFeatures(DirtyShoeProtocol.Feature.NONE), session.sent.get(1));
+
+        // 已清空声明后再次重复握手不再重发空能力包
+        session.sent.clear();
+        session.handleServerHello(Const.HELLO);
+        assertEquals(1, session.sent.size());
+        assertInstanceOf(DirtyShoeProtocol.ClientHello.class, session.sent.get(0));
+
+        // 初始声明包含未知能力位时整体按空能力处理，不截断发出合法子集
+        invalid.features = 3;
+        invalid.ready = true;
+        invalid.handleServerHello(Const.HELLO);
+        assertEquals(1, invalid.sent.size());
+        assertInstanceOf(DirtyShoeProtocol.ClientHello.class, invalid.sent.get(0));
+        assertFalse(invalid.hasAllowedFeature(DirtyShoeProtocol.Feature.BLOOD_COMMANDS));
+
+        // 已授权会话若改为包含未知能力位，同样立即撤销授权并上报空声明
+        session.features = DirtyShoeProtocol.Feature.BLOOD_COMMANDS;
+        session.handleServerHello(Const.HELLO);
+        session.handleFeaturePolicy(new DirtyShoeProtocol.ClientFeaturePolicy(DirtyShoeProtocol.Feature.BLOOD_COMMANDS, 4));
+        session.sent.clear();
+        session.policyChanges.clear();
+        session.features = 3;
+        session.handleServerHello(Const.HELLO);
+        assertFalse(session.hasAllowedFeature(DirtyShoeProtocol.Feature.BLOOD_COMMANDS));
+        assertEquals(List.of("0:4"), session.policyChanges);
+        assertEquals(2, session.sent.size());
+        assertInstanceOf(DirtyShoeProtocol.ClientHello.class, session.sent.get(0));
+        assertEquals(new DirtyShoeProtocol.ClientFeatures(DirtyShoeProtocol.Feature.NONE), session.sent.get(1));
+    }
+
+    // 运行时撤回能力应立即收敛本地授权，阻塞期撤回须在恢复后先冲刷空声明再允许重新启用
+    @Test
+    void runtimeFeatureWithdrawalRevokesImmediatelyAndFlushesBeforeRestore() {
+        Session session = new Session(temp, soil, climate, armor);
+
+        session.features = DirtyShoeProtocol.Feature.BLOOD_COMMANDS;
+        session.ready = true;
+        session.handleServerHello(Const.HELLO);
+        session.handleFeaturePolicy(new DirtyShoeProtocol.ClientFeaturePolicy(DirtyShoeProtocol.Feature.BLOOD_COMMANDS, 7));
+        assertTrue(session.hasAllowedFeature(DirtyShoeProtocol.Feature.BLOOD_COMMANDS));
+        session.sent.clear();
+        session.policyChanges.clear();
+
+        // 正常通道下撤回能力会立刻撤销授权并发送空声明
+        session.features = DirtyShoeProtocol.Feature.NONE;
+        session.sendClientFeaturesIfNeeded();
+        assertFalse(session.hasAllowedFeature(DirtyShoeProtocol.Feature.BLOOD_COMMANDS));
+        assertEquals(List.of("0:7"), session.policyChanges);
+        assertEquals(List.of(new DirtyShoeProtocol.ClientFeatures(DirtyShoeProtocol.Feature.NONE)), session.sent);
+
+        // 重新启用并获批后，在通道受阻且等待握手应答期间撤回能力仍应立即撤销本地授权
+        session.features = DirtyShoeProtocol.Feature.BLOOD_COMMANDS;
+        session.sendClientFeaturesIfNeeded();
+        session.handleFeaturePolicy(new DirtyShoeProtocol.ClientFeaturePolicy(DirtyShoeProtocol.Feature.BLOOD_COMMANDS, 8));
+        assertTrue(session.hasAllowedFeature(DirtyShoeProtocol.Feature.BLOOD_COMMANDS));
+        session.ready = false;
+        session.handleServerHello(Const.HELLO);
+        session.sent.clear();
+        session.policyChanges.clear();
+        session.features = DirtyShoeProtocol.Feature.NONE;
+        session.sendClientFeaturesIfNeeded();
+        assertFalse(session.hasAllowedFeature(DirtyShoeProtocol.Feature.BLOOD_COMMANDS));
+        assertEquals(List.of("0:8"), session.policyChanges);
+        assertTrue(session.sent.isEmpty());
+
+        // 通道恢复前重新开启能力，恢复后仍须先补发撤回声明再发送新启用声明
+        session.features = DirtyShoeProtocol.Feature.BLOOD_COMMANDS;
+        session.ready = true;
+        session.sendHello();
+        session.sendClientFeaturesIfNeeded();
+        assertEquals(2, session.sent.size());
+        assertInstanceOf(DirtyShoeProtocol.ClientHello.class, session.sent.get(0));
+        assertEquals(new DirtyShoeProtocol.ClientFeatures(DirtyShoeProtocol.Feature.NONE), session.sent.get(1));
+        session.sendClientFeaturesIfNeeded();
+        assertEquals(3, session.sent.size());
+        assertEquals(new DirtyShoeProtocol.ClientFeatures(DirtyShoeProtocol.Feature.BLOOD_COMMANDS), session.sent.get(2));
+    }
+
+    // 重复兼容握手处于阻塞态时仍须接收当前会话已声明能力的在途授权策略
+    @Test
+    void duplicateHelloWhileBlockedStillAcceptsInFlightFeaturePolicy() {
+        Session session = new Session(temp, soil, climate, armor);
+
+        session.features = DirtyShoeProtocol.Feature.BLOOD_COMMANDS;
+        session.ready = true;
+        session.handleServerHello(Const.HELLO);
+        assertEquals(2, session.sent.size());
+        assertEquals(new DirtyShoeProtocol.ClientFeatures(DirtyShoeProtocol.Feature.BLOOD_COMMANDS), session.sent.get(1));
+        assertFalse(session.hasAllowedFeature(DirtyShoeProtocol.Feature.BLOOD_COMMANDS));
+
+        // 阻塞通道并收到重复兼容通告后，此前发送声明触发的在途策略仍应生效
+        session.ready = false;
+        session.handleServerHello(Const.HELLO);
+        session.handleFeaturePolicy(new DirtyShoeProtocol.ClientFeaturePolicy(DirtyShoeProtocol.Feature.BLOOD_COMMANDS, 1));
+        assertTrue(session.hasAllowedFeature(DirtyShoeProtocol.Feature.BLOOD_COMMANDS));
+        assertEquals(1, session.featurePolicyRevision());
+    }
+
+    // 尚未获批时撤回已声明能力同样必须拦截在途授权，并在恢复声明前先冲刷空声明
+    @Test
+    void ungrantedWithdrawalBounceFlushesNoneBeforeRedeclaring() {
+        Session session = new Session(temp, soil, climate, armor);
+
+        session.features = DirtyShoeProtocol.Feature.BLOOD_COMMANDS;
+        session.ready = true;
+        session.handleServerHello(Const.HELLO);
+        assertEquals(2, session.sent.size());
+        assertEquals(new DirtyShoeProtocol.ClientFeatures(DirtyShoeProtocol.Feature.BLOOD_COMMANDS), session.sent.get(1));
+        assertFalse(session.hasAllowedFeature(DirtyShoeProtocol.Feature.BLOOD_COMMANDS));
+
+        // 未收到任何授权即在阻塞期撤回声明，随后到达的在途策略必须被拒绝
+        session.ready = false;
+        session.sent.clear();
+        session.features = DirtyShoeProtocol.Feature.NONE;
+        session.sendClientFeaturesIfNeeded();
+        session.handleFeaturePolicy(new DirtyShoeProtocol.ClientFeaturePolicy(DirtyShoeProtocol.Feature.BLOOD_COMMANDS, 1));
+        assertFalse(session.hasAllowedFeature(DirtyShoeProtocol.Feature.BLOOD_COMMANDS));
+        assertEquals(0, session.featurePolicyRevision());
+        assertTrue(session.sent.isEmpty());
+
+        // 恢复声明与通道后仍须先发送空声明冲刷撤回，再重新发送启用声明
+        session.features = DirtyShoeProtocol.Feature.BLOOD_COMMANDS;
+        session.ready = true;
+        session.sendClientFeaturesIfNeeded();
+        assertEquals(List.of(new DirtyShoeProtocol.ClientFeatures(DirtyShoeProtocol.Feature.NONE)), session.sent);
+        session.sendClientFeaturesIfNeeded();
+        assertEquals(List.of(
+            new DirtyShoeProtocol.ClientFeatures(DirtyShoeProtocol.Feature.NONE),
+            new DirtyShoeProtocol.ClientFeatures(DirtyShoeProtocol.Feature.BLOOD_COMMANDS)
+        ), session.sent);
     }
 
     // 打开的箱子内维持一对一转移，关闭后的临时窗口编号不能当作容器或物品唯一身份
